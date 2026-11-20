@@ -3103,6 +3103,19 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                              {"components_with": num_far, "components": num})
             print(f"    far way(s) taken back: the net stays open in {num_far} parts with them, "
                   f"{num} without (a far way is kept only where it closes its net)")
+        if stub_via and num > 1:
+            # The late stub pass is all or nothing: a net it does not close
+            # gets its stubs and gap copper taken back, so the later stages
+            # see the board base gives them. Kept, a partial late rescue
+            # shipped long 0.1 mm gap routes on an open rail (stmp157
+            # 1.2V_HDMI 13 -> 7 parts) the reconciliation lap then routed
+            # around until the route stage hit its memory cap.
+            for _r in tap_results + edge_results:
+                remove_route_from_pcb_data(pcb_data, _r)
+            summary['unchanged'].append(net_name)
+            print(f"    late stub pass: {net_name} not closed ({num0} -> "
+                  f"{num} parts), stubs and gap copper taken back")
+            continue
         for _clearance in notes:
             note_clearance_used(pcb_data, _clearance, net_id=net_id,
                                 requested=config.clearance, site='net rescue')
