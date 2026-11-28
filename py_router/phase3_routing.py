@@ -877,6 +877,43 @@ def run_phase3_tap_routing(
     return stats
 
 
+
+def pair_partner_to_rip(pcb_data, blocker_id, routed_results,
+                        diff_pair_by_net_id, ripped_canonical_ids):
+    """KICAD_PAIR_RIP: the P/N partner of a ripped blocker that must come out
+    with it, or None. A pair routed as two single nets (no diff-pair run, or
+    earlier-step copper) is not in diff_pair_by_net_id, so rip_up_net takes
+    one half; that half re-routes against its partner, which hugs its old
+    path, and is restored. Ripping both frees the pair's corridor so they
+    re-route together. The partner is the unique net whose name carries the
+    same base and suffix convention with the other polarity, routed now and
+    not refused."""
+    if not env_knobs.PAIR_RIP or blocker_id in diff_pair_by_net_id:
+        return None
+    from net_queries import extract_diff_pair_base
+    net = pcb_data.nets.get(blocker_id)
+    me = extract_diff_pair_base(net.name if net else None)
+    if me is None:
+        return None
+    hits = []
+    for nid, other in pcb_data.nets.items():
+        if nid == blocker_id or not other.name:
+            continue
+        it = extract_diff_pair_base(other.name)
+        if it and it[0] == me[0] and it[2] == me[2] and it[1] != me[1]:
+            hits.append(nid)
+    if len(hits) != 1:
+        return None
+    partner = hits[0]
+    if partner not in routed_results:
+        return None
+    if get_canonical_net_id(partner, diff_pair_by_net_id) in ripped_canonical_ids:
+        return None
+    if rip_refusal(pcb_data, partner, "phase3 pair rip", diff_pair_by_net_id):
+        return None
+    return partner
+
+
 def try_phase3_ripup(
     net_id, completed_result, failed_edge_blocking, lm_segments, lm_vias,
     pcb_data, config, state, routed_net_ids, remaining_net_ids,
@@ -1090,7 +1127,10 @@ def try_phase3_ripup(
         _lr_cells = (last_retry_blocked_cells if (N > 1 and last_retry_blocked_cells)
                      else [c for _cells, _t in _edge_entries for c in _cells])
         _only = None
-        if LEG_RIP_ENABLED and blocker.net_id not in diff_pair_by_net_id:
+        _partner = pair_partner_to_rip(pcb_data, blocker.net_id, routed_results,
+                                       diff_pair_by_net_id, ripped_canonical_ids)
+        if (LEG_RIP_ENABLED and blocker.net_id not in diff_pair_by_net_id
+                and _partner is None):
             _only = select_blocking_branch(pcb_data, blocker.net_id, _lr_cells,
                                            config, verbose=True)
         saved_result, ripped_ids, was_in_results = rip_up_net(
@@ -1109,6 +1149,22 @@ def try_phase3_ripup(
         ripped_items.append((blocker.net_id, saved_result, ripped_ids, was_in_results))
         ripped_canonical_ids.add(get_canonical_net_id(blocker.net_id, diff_pair_by_net_id))
         ripped_first_writes.extend(_sink_record(child_sinks, ripped_ids, saved_result))
+        if _partner is not None:
+            _pname = pcb_data.nets[_partner].name
+            _ps, _pids, _pin = rip_up_net(
+                _partner, pcb_data, routed_net_ids, routed_net_paths,
+                routed_results, diff_pair_by_net_id, remaining_net_ids,
+                results, config, track_proximity_cache,
+                state.working_obstacles, state.net_obstacles_cache,
+                state.ripped_route_layer_costs, state.ripped_route_via_positions,
+                layer_map)
+            if _ps is not None:
+                print(f"    Pair rip: also ripping {_pname} (net {_partner}), "
+                      f"the partner of {blocker_name}")
+                ripped_items.append((_partner, _ps, _pids, _pin))
+                ripped_canonical_ids.add(get_canonical_net_id(_partner, diff_pair_by_net_id))
+                ripped_first_writes.extend(_sink_record(child_sinks, _pids, _ps))
+                ripped_ids = list(ripped_ids) + list(_pids)
         # Invalidate obstacle cache for ripped nets and record rip events
         for rid in ripped_ids:
             if obstacle_cache is not None:
