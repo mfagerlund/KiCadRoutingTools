@@ -9,7 +9,8 @@ mask resolver turns such a pad into an opening band owned by its net:
   1. the band is the pad copper grown by EXPOSED_PAD_REACH less the
      keep-out's MASK_REGISTRATION, on the pad's copper side;
   2. derive_opening_bands binds every other net to it, not the pad's own;
-  3. a pad with a zero or positive margin, and an unnetted pad, get none.
+  3. a pad with a margin of EXPOSED_PAD_MARGIN (-0.5) or above, and an
+     unnetted pad, get none.
 
     python3 tests/test_exposed_pad_mask_band.py
 """
@@ -64,7 +65,11 @@ BOARD = '''(kicad_pcb
 		(pad "1" smd rect (at -1 0 0) (size 1 1) (layers "F.Cu" "F.Mask")
 			(net 1 "GND") (solder_mask_margin 0.05))
 		(pad "2" smd rect (at 1 0 0) (size 1 1) (layers "F.Cu" "F.Mask")
-			(solder_mask_margin -0.3))
+			(solder_mask_margin -0.8))
+		(pad "3" smd rect (at 3 0 0) (size 0.58 0.58) (layers "F.Cu" "F.Mask")
+			(net 1 "GND") (solder_mask_margin -0.05))
+		(pad "4" smd rect (at 5 0 0) (size 2 2) (layers "F.Cu" "F.Mask")
+			(net 2 "SIG") (solder_mask_margin -0.5))
 	)
 )
 '''

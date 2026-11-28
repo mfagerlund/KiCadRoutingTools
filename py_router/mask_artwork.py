@@ -89,6 +89,9 @@ MASK_REGISTRATION = 0.05
 # 0.18; margins -0.75, -1 and -3.5 the same at 0.17, -0.5 and above clean.
 # The band binds every other net to EXPOSED_PAD_REACH off the pad copper.
 EXPOSED_PAD_REACH = 0.18
+# Only margins below this get the band: -0.5 and above measured clean, so a
+# small pad with a slightly shrunk opening (X2SON GND pad, -0.05) stays free.
+EXPOSED_PAD_MARGIN = -0.5
 _MASK_MARGIN_RE = re.compile(r'\(solder_mask_margin\s+' + _NUM + r'\s*\)')
 _PAD_NUM_RE = re.compile(r'\(pad\s+"((?:[^"\\]|\\.)*)"')
 # Widest stroke-font glyph advance (W, M) in em, generous.
@@ -324,7 +327,7 @@ def _exposed_pad_bands(content: str, footprints) -> List[dict]:
     out: List[dict] = []
     spans = starts = None
     for mm in _MASK_MARGIN_RE.finditer(content):
-        if float(mm.group(1)) >= 0.0:
+        if float(mm.group(1)) >= EXPOSED_PAD_MARGIN:
             continue
         ps = content.rfind('(pad ', 0, mm.start())
         if ps < 0 or find_matching_paren(content, ps) <= mm.start():
