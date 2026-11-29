@@ -1052,12 +1052,68 @@ def _fold_into_result(state, prev, merged):
                               'extends': prev})
 
 
+def _courtyard_move_guard(pcb_data, fp):
+    """#666: ``ok(dx, dy)``, False when ``fp`` moved by (dx, dy) would overlap
+    another footprint's courtyard on the same side that it does not overlap
+    where it stands (KiCad's courtyards_overlap), else True. Outlines are
+    placement's (`extract_courtyard_shapes`, the board file's); without them
+    (no source path, no shapely) every move passes, as before."""
+    try:
+        import _placer_path  # noqa: F401  (placement lives in py_placer/)
+        from placement.parser import extract_courtyard_shapes
+        from shapely import affinity
+        path = getattr(pcb_data, 'source_path', '') or ''
+        shapes = extract_courtyard_shapes(path) if path else {}
+    except Exception:                                          # noqa: BLE001
+        shapes = {}
+
+    def world(key, f):
+        rot = (getattr(f, 'rotation', 0.0) or 0.0) % 360
+        out = {}
+        for side, (geom, _how) in (shapes.get(key) or {}).items():
+            g = geom if abs(rot) < 0.01 else affinity.rotate(geom, -rot, origin=(0, 0))
+            out[side] = affinity.translate(g, f.x, f.y)
+        return out
+
+    key = next((k for k, f in (pcb_data.footprints or {}).items() if f is fp),
+               fp.reference)
+    own = world(key, fp)
+    if not own:
+        return lambda dx, dy: True
+    others = []
+    for k, f in pcb_data.footprints.items():
+        if f is fp or f.reference == fp.reference:
+            continue
+        for side, g in world(k, f).items():
+            if side in own:
+                others.append((side, g))
+
+    def overlaps(a, b):
+        return a.intersects(b) and a.intersection(b).area > 1e-6
+
+    before = {i for i, (side, g) in enumerate(others) if overlaps(own[side], g)}
+
+    def ok(dx, dy):
+        moved = {side: affinity.translate(g, dx, dy) for side, g in own.items()}
+        for i, (side, g) in enumerate(others):
+            if i in before:
+                continue
+            mb, gb = moved[side].bounds, g.bounds
+            if mb[0] > gb[2] or gb[0] > mb[2] or mb[1] > gb[3] or gb[1] > mb[3]:
+                continue
+            if overlaps(moved[side], g):
+                return False
+        return True
+    return ok
+
+
 def _find_cap_relocation(pcb_data, fp, extra_avoid_vias, extra_avoid_segs,
                          clearance, max_disp=3.0, config=None):
     """#666/IO_9: nearest legal position for a 2-pad movable passive whose
     pad conflicts with a rescue via -- minimal displacement, rotation kept,
     exact-checked (pads vs all foreign copper incl. the pending escape
-    copper, other footprints' pads, and drills). Returns (new_x, new_y) or
+    copper, other footprints' pads, and drills; its courtyard opens no
+    overlap with another footprint's on the same side). Returns (new_x, new_y) or
     None. The caller ships the cap-conflicting escape ONLY when this
     relocation exists, so the post-write move can never strand the board
     in a known-illegal state.
@@ -1136,9 +1192,11 @@ def _find_cap_relocation(pcb_data, fp, extra_avoid_vias, extra_avoid_segs,
             return False
         return True
 
+    _crtyd_ok = _courtyard_move_guard(pcb_data, fp)
     for _r, nx, ny in cands:
         dx, dy = nx - fp.x, ny - fp.y
-        if all(_pad_ok(p.global_x + dx, p.global_y + dy, p) for p in fp.pads):
+        if all(_pad_ok(p.global_x + dx, p.global_y + dy, p) for p in fp.pads) \
+                and _crtyd_ok(dx, dy):
             return nx, ny
     return None
 
