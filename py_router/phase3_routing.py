@@ -914,6 +914,54 @@ def pair_partner_to_rip(pcb_data, blocker_id, routed_results,
     return partner
 
 
+def _pair_rip_kept(half, routed_results, state, restores_before):
+    """KICAD_PAIR_RIP: True when the half re-routed in the joint re-route
+    with its partner (routed, and not just its old copper put back open or
+    as an escape stub by that re-route)."""
+    if routed_results.get(half) is None:
+        return False
+    restores = getattr(state, 'terminal_restores', {}) or {}
+    fresh = (restores.get(half) in ('full_open', 'stub')
+             and restores.get(half) != restores_before.get(half))
+    return not fresh
+
+
+def _undo_partner_rip(p_item, p_first_writes, half_name, pcb_data, config,
+                      state, routed_net_ids, remaining_net_ids,
+                      routed_net_paths, routed_results, diff_pair_by_net_id,
+                      results, track_proximity_cache, layer_map, sinks):
+    """KICAD_PAIR_RIP, transactional: take out the copper the partner got in
+    a joint re-route that did not route its half, and restore the partner's
+    saved copper. Returns True when the partner is back on its own copper
+    (a collision-refused restore leaves it ripped for the #134 recovery)."""
+    partner, p_saved, p_ids, p_was_in = p_item
+    pname = pcb_data.nets[partner].name if partner in pcb_data.nets else f"net_{partner}"
+    if partner in routed_results:
+        _s, _ids, _w = rip_up_net(
+            partner, pcb_data, routed_net_ids, routed_net_paths,
+            routed_results, diff_pair_by_net_id, remaining_net_ids,
+            results, config, track_proximity_cache,
+            state.working_obstacles, state.net_obstacles_cache,
+            state.ripped_route_layer_costs, state.ripped_route_via_positions,
+            layer_map)
+        if _s is None:
+            return False
+    restore_net(
+        partner, p_saved, p_ids, p_was_in,
+        pcb_data, routed_net_ids, routed_net_paths,
+        routed_results, diff_pair_by_net_id, remaining_net_ids,
+        results, config, track_proximity_cache, layer_map,
+        state.working_obstacles, state.net_obstacles_cache,
+        state.ripped_route_layer_costs, state.ripped_route_via_positions,
+        refused_sink=getattr(state, 'collision_refused_net_ids', None))
+    ok = partner in routed_results
+    if ok:
+        _sink_unrecord(p_first_writes, routed_results)
+    print(f"    Pair rip: {half_name} still failed with its partner; "
+          f"{pname} {'restored to its own copper' if ok else 'restore refused, left ripped'}")
+    return ok
+
+
 def try_phase3_ripup(
     net_id, completed_result, failed_edge_blocking, lm_segments, lm_vias,
     pcb_data, config, state, routed_net_ids, remaining_net_ids,
@@ -1154,6 +1202,8 @@ def try_phase3_ripup(
         # pair is ripped whole (no leg rip), but its partner stays. Only if
         # the half then fails to re-route against it does the partner come
         # out (_pair_retry below, lazily, after the single-half attempt).
+        _p_first_writes = []
+
         def _rip_partner(_partner, half_name):
             """Rip _partner whole for a re-route with its half; returns the
             ripped item or None."""
@@ -1172,7 +1222,9 @@ def try_phase3_ripup(
             item = (_partner, _ps, _pids, _pin)
             ripped_items.append(item)
             ripped_canonical_ids.add(get_canonical_net_id(_partner, diff_pair_by_net_id))
-            ripped_first_writes.extend(_sink_record(child_sinks, _pids, _ps))
+            _p_first_writes.clear()
+            _p_first_writes.extend(_sink_record(child_sinks, _pids, _ps))
+            ripped_first_writes.extend(_p_first_writes)
             for rid in _pids:
                 if obstacle_cache is not None:
                     invalidate_obstacle_cache(obstacle_cache, rid)
@@ -1304,14 +1356,33 @@ def try_phase3_ripup(
                         if p_item is None:
                             continue
                         stranded = [st for st in stranded if st[0][0] != half]
-                        stranded.extend(_reroute_phase3_ripped_nets(
+                        p_writes = list(_p_first_writes)
+                        _restores_joint = dict(getattr(state, 'terminal_restores', {}) or {})
+                        joint = _reroute_phase3_ripped_nets(
                             [item, p_item], pcb_data, config, state, routed_net_ids,
                             remaining_net_ids, all_unrouted_net_ids, routed_net_paths,
                             routed_results, diff_pair_by_net_id, results,
                             track_proximity_cache, layer_map, base_obstacles, gnd_net_id,
                             reroute_depth=reroute_depth + 1,
                             ancestor_net_ids=exclude_ids,
-                            rip_sinks=child_sinks))
+                            rip_sinks=child_sinks)
+                        if _pair_rip_kept(half, routed_results, state, _restores_joint):
+                            stranded.extend(joint)
+                            continue
+                        # Transactional: the half is still not routed, so the
+                        # partner rip bought nothing. Put the partner back on
+                        # its own copper (it coexisted with everything the
+                        # half had then) instead of leaving it moved or lost.
+                        if _undo_partner_rip(
+                                p_item, p_writes, half_name, pcb_data, config, state,
+                                routed_net_ids, remaining_net_ids, routed_net_paths,
+                                routed_results, diff_pair_by_net_id, results,
+                                track_proximity_cache, layer_map, child_sinks):
+                            ripped_items.remove(p_item)
+                            ripped_canonical_ids.discard(
+                                get_canonical_net_id(partner, diff_pair_by_net_id))
+                            joint = [st for st in joint if st[0][0] != partner]
+                        stranded.extend(joint)
                     return stranded
                 # #803: the add above and the remove below MUST be paired on
                 # every exit path. Control flow between them is currently
