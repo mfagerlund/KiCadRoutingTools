@@ -361,6 +361,7 @@ class _State:
         self.config = None
         self.failed = set()   # dog-bone nets that failed: released at the next begin
         self.dropped = 0      # dog-bone objects a successful route did not use
+        self.yielded = set()  # nets that already had neighbours yield to them (once each)
 
 
 def _lay(pcb_data, st, net_id, config):
@@ -582,6 +583,109 @@ def _used_bones(pcb_data, net_id, objs, result):
         if reached or not touched:
             keep.extend(bone)
     return keep
+
+
+def _rect_d(px, py, pad):
+    """Distance from a point to `pad`'s copper rectangle (0 inside)."""
+    hx, hy = _half_extents(pad)
+    dx = max(abs(px - pad.global_x) - hx, 0.0)
+    dy = max(abs(py - pad.global_y) - hy, 0.0)
+    return math.hypot(dx, dy)
+
+
+def _obj_pad_gap(o, pad):
+    """Edge-to-edge gap between a reserved object (via or stub segment) and
+    `pad`'s copper rectangle."""
+    if _is_via(o):
+        return _rect_d(o.x, o.y, pad) - o.size / 2
+    L = math.hypot(o.end_x - o.start_x, o.end_y - o.start_y)
+    n = max(1, int(L / 0.02))
+    return min(_rect_d(o.start_x + (o.end_x - o.start_x) * k / n,
+                       o.start_y + (o.end_y - o.start_y) * k / n, pad)
+               for k in range(n + 1)) - o.width / 2
+
+
+def corridor_blockers(pcb_data, net_id, config):
+    """KICAD_ESCAPE_YIELD: the unrouted nets whose reserved dog-bone sits in
+    the exit corridor of a bare pad of `net_id` -- closer to the pad's
+    copper than one track of `net_id` plus clearance on both sides, so no
+    track of `net_id` passes between them. Plane nets' bones are their pins'
+    pour connections and never yield. Sorted net ids."""
+    st = getattr(pcb_data, _STATE, None)
+    if st is None or not st.pending:
+        return []
+    bare = [p for p in pcb_data.pads_by_net.get(net_id, [])
+            if not _has_own_copper(pcb_data, p)]
+    if not bare:
+        return []
+    clr = config.get_net_clearance(net_id)
+    live = st.live[0] if st.live is not None else None
+    out = []
+    for nid in sorted(st.pending):
+        if nid == net_id or nid == live or nid in st.plane:
+            continue
+        objs = st.pending[nid]
+        hit = False
+        for p in bare:
+            layer = next((l for l in p.layers if l in config.layers), None)
+            w = config.get_net_track_width(net_id, layer) if layer else config.track_width
+            reach = w + 2 * clr
+            if any(_obj_pad_gap(o, p) < reach - 1e-6 for o in objs
+                   if _is_via(o) or getattr(o, 'layer', None) in p.layers):
+                hit = True
+                break
+        if hit:
+            out.append(nid)
+    return out
+
+
+def yield_corridor(pcb_data, net_id, config):
+    """KICAD_ESCAPE_YIELD: take the reservations of `corridor_blockers` off
+    the board and out of the bound obstacle maps, once per net. Call with
+    the maps balanced (`net_id`'s own entry back in). Returns a token for
+    `unyield` ({net id: objects}), or None when nothing yielded."""
+    st = getattr(pcb_data, _STATE, None)
+    if st is None or st.maps is None or net_id in st.yielded:
+        return None
+    nids = corridor_blockers(pcb_data, net_id, config)
+    if not nids:
+        return None
+    st.yielded.add(net_id)
+    token = {}
+    for nid in nids:
+        token[nid] = st.pending.pop(nid)
+        st.failed.discard(nid)
+        _drop(pcb_data, token[nid])
+    from obstacle_cache import refresh_net_obstacles
+    refresh_net_obstacles(getattr(st.maps, 'working_obstacles', None),
+                          getattr(st.maps, 'net_obstacles_cache', None),
+                          pcb_data, st.config or config, nids)
+    names = ', '.join(pcb_data.nets[n].name if n in pcb_data.nets else str(n)
+                      for n in nids)
+    me = pcb_data.nets[net_id].name if net_id in pcb_data.nets else str(net_id)
+    print(f"  Escape yield: {me} blocked at a bare pad; reservation(s) of "
+          f"{len(nids)} unrouted neighbour(s) released: {names}")
+    return token
+
+
+def unyield(pcb_data, token, config):
+    """Put back the reservations a `yield_corridor` released (the net still
+    failed without them). Call with the maps balanced."""
+    st = getattr(pcb_data, _STATE, None)
+    if st is None or not token:
+        return
+    from pcb_modification import bump_copper_epoch
+    for nid, objs in token.items():
+        for o in objs:
+            (pcb_data.vias if _is_via(o) else pcb_data.segments).append(o)
+        st.pending[nid] = objs
+    bump_copper_epoch(pcb_data)
+    if st.maps is not None:
+        from obstacle_cache import refresh_net_obstacles
+        refresh_net_obstacles(getattr(st.maps, 'working_obstacles', None),
+                              getattr(st.maps, 'net_obstacles_cache', None),
+                              pcb_data, st.config or config, sorted(token))
+    print(f"  Escape yield: still failed; {len(token)} reservation(s) restored")
 
 
 def _pt_seg_d(px, py, ax, ay, bx, by):

@@ -13,6 +13,50 @@ import time
 from typing import List, Tuple, Optional, Any, Dict, Set
 
 
+
+def _yield_retry(pcb_data, net_id, config, cfg_route, state, result,
+                 all_unrouted_net_ids, routed_net_ids, track_proximity_cache,
+                 layer_map, same_net_via_cells, attraction_path,
+                 reverse_direction, unrouted_stubs):
+    """KICAD_ESCAPE_YIELD: the net failed with an unrouted neighbour's
+    reserved dog-bone in a bare pad's exit corridor. Rip-up cannot name a
+    reservation (it is no routed result), so release it and route once more;
+    put it back when the net still fails (transactional: the neighbour loses
+    its reservation only for a net that routes). Returns (result,
+    unrouted_stubs, same_net_via_cells) with the working map prepared for
+    `net_id` again, as the caller had it."""
+    from routing_context import prepare_obstacles_inplace, restore_obstacles_inplace
+
+    def _prep():
+        return prepare_obstacles_inplace(
+            state.working_obstacles, pcb_data, config, net_id,
+            all_unrouted_net_ids, routed_net_ids, track_proximity_cache, layer_map,
+            state.net_obstacles_cache,
+            state.ripped_route_layer_costs, state.ripped_route_via_positions)
+
+    restore_obstacles_inplace(state.working_obstacles, net_id,
+                              state.net_obstacles_cache, same_net_via_cells)
+    token = fine_escape.yield_corridor(pcb_data, net_id, cfg_route)
+    unrouted_stubs, same_net_via_cells = _prep()
+    if not token:
+        return result, unrouted_stubs, same_net_via_cells
+    _fe = fine_escape.begin(pcb_data, net_id, cfg_route)
+    with deferred_diagnostics(config):
+        retry = route_net_with_obstacles(pcb_data, net_id, cfg_route,
+                                         state.working_obstacles,
+                                         attraction_path=attraction_path,
+                                         reverse_direction=reverse_direction)
+    retry = fine_escape.finish(pcb_data, _fe, retry)
+    if retry and not retry.get('failed'):
+        print(f"  Escape yield: routed after the neighbour(s) yielded")
+        return retry, unrouted_stubs, same_net_via_cells
+    restore_obstacles_inplace(state.working_obstacles, net_id,
+                              state.net_obstacles_cache, same_net_via_cells)
+    fine_escape.unyield(pcb_data, token, cfg_route)
+    unrouted_stubs, same_net_via_cells = _prep()
+    return result, unrouted_stubs, same_net_via_cells
+
+
 def _sample_path(path: List[Tuple[int, int, int]], step: int = 1) -> List[Tuple[int, int, int]]:
     """
     Sample along a simplified path to create a denser path for bus attraction.
@@ -867,6 +911,16 @@ def route_single_ended_nets(
                                                   attraction_path=attraction_path,
                                                   reverse_direction=reverse_direction)
         result = fine_escape.finish(pcb_data, _fe, result)
+        if (env_knobs.ESCAPE_YIELD and (result is None or result.get('failed'))
+                and not _olinks and not multipoint_pads
+                and same_net_via_cells is not None
+                and state.working_obstacles is not None
+                and fine_escape.corridor_blockers(pcb_data, net_id, cfg_route)):
+            result, unrouted_stubs, same_net_via_cells = _yield_retry(
+                pcb_data, net_id, config, cfg_route, state, result,
+                all_unrouted_net_ids, routed_net_ids, track_proximity_cache,
+                layer_map, same_net_via_cells, attraction_path,
+                reverse_direction, unrouted_stubs)
 
         elapsed = time.time() - start_time
         total_time += elapsed
