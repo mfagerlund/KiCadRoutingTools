@@ -213,11 +213,12 @@ class _Board:
             if _pad_dist_seg(q, a, b) < hw + clr - 1e-9:
                 return False
         for v in self.vias + [o for o in self.planned if o[0] == 'via']:
-            vx, vy, vsize, _, vnet = (v.x, v.y, v.size, v.drill, v.net_id) \
+            vx, vy, vsize, vdrill, vnet = (v.x, v.y, v.size, v.drill, v.net_id) \
                 if not isinstance(v, tuple) else v[1:]
             if vnet == net_id or abs(vx - a[0]) > span or abs(vy - a[1]) > span:
                 continue
-            if _pt_seg(vx, vy, *a, *b) < vsize / 2 + hw + clr - 1e-9:
+            # Ring at clearance, and the drill at the board's hole floor.
+            if _pt_seg(vx, vy, *a, *b) < max(vsize / 2 + clr, vdrill / 2 + self.hole) + hw - 1e-9:
                 return False
         for s in self.segs + [o for o in self.planned if o[0] == 'seg']:
             if isinstance(s, tuple):
