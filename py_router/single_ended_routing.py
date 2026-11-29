@@ -4760,7 +4760,12 @@ def _route_main_connection(router, obstacles, config, sources, targets, track_ma
         return result + (False, None)
     span_mm = _edge_span_mm(sources, targets, config.grid_step)
     neck_floor = layer_w if power_wide else config.track_width
-    neck_floor = _floored_neck_width(config, net_id, config.layers[0], neck_floor)
+    # The ladder's bottom rung is the LOWEST per-layer floor: each rung is
+    # drawn and priced at its own layer's floor (_neck_margins, the
+    # _apply_neckdown_widths pass), so a layer whose rule minimum sits under
+    # another's still necks all the way down.
+    neck_floor = min(_floored_neck_width(config, net_id, l, neck_floor)
+                     for l in config.layers)
 
     def _pad_entry_neck(prior):
         # #1452: --escalation off refused (or could not use) the ladder.
@@ -8526,17 +8531,21 @@ def _neck_rule_min(config: GridRouteConfig, net_id: int, layer: str) -> float:
     --escalation fab, which may go below rule minimums (as
     config.rule_floors). Cached per (net, layer): the neck pass asks once per
     segment."""
-    cache = config.__dict__.setdefault('_neck_rule_min_cache', {})
+    from fab_tiers import get_escalation_policy
+    rules = config.rules
+    policy = get_escalation_policy()[0]
+    cache = config.__dict__.get('_neck_rule_min_cache')
+    if cache is None or cache.get('_rules') is not rules or cache.get('_policy') != policy:
+        cache = {'_rules': rules, '_policy': policy}
+        config.__dict__['_neck_rule_min_cache'] = cache
     key = (net_id, layer)
     v = cache.get(key)
     if v is None:
         v = 0.0
-        rules = config.rules
         if rules is not None and (getattr(rules, 'rules', None)
                                   or getattr(rules, 'board_min', None)):
             try:
-                from fab_tiers import get_escalation_policy
-                if get_escalation_policy()[0] != 'fab':
+                if policy != 'fab':
                     c = rules.resolve_for_copper(
                         'track_width', rules.item_for_net(net_id, 'track', layer),
                         None, layer)

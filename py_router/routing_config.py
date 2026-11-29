@@ -293,6 +293,12 @@ class GridRouteConfig:
     # check_drc already read min_hole_clearance, so on a board declaring 0.25 the
     # router would happily route into a band its own checker then flagged.
     hole_clearance: float = 0.0
+    # mm - copper-to-hole KiCad grades a VIA's own drill at against foreign
+    # copper (`min_hole_clearance`: the project's, else KiCad's factory 0.25,
+    # when the run writes no project or runs under --escalation off). A pad
+    # whose clearance override is below it still keeps a via's hole this far
+    # off its copper. 0 = unset.
+    via_hole_clearance: float = 0.0
     max_turn_angle: float = 180.0  # Max cumulative turn angle (degrees) before reset, to prevent U-turns
     # Power-tap neck-down (issue #72): when a wide power-net tap edge fails,
     # retry it at the layer's default track width. Within neckdown_length mm
@@ -624,7 +630,16 @@ class GridRouteConfig:
         if rules is None or not (getattr(rules, 'rules', None)
                                  or getattr(rules, 'board_min', None)):
             return w
-        cache = self.__dict__.setdefault('_rule_width_bounds_cache', {})
+        from fab_tiers import get_escalation_policy
+        policy = get_escalation_policy()[0]
+        cache = self.__dict__.get('_rule_width_bounds_cache')
+        # The bounds depend on the rules object and the escalation policy, both
+        # of which a caller may replace on a live config (install_design_rules,
+        # set_escalation_policy): a cache filled under other rules or another
+        # policy is dropped, not consulted.
+        if cache is None or cache.get('_rules') is not rules or cache.get('_policy') != policy:
+            cache = {'_rules': rules, '_policy': policy}
+            self.__dict__['_rule_width_bounds_cache'] = cache
         key = (net_id, layer)
         if key not in cache:
             lo = hi = None
@@ -632,18 +647,19 @@ class GridRouteConfig:
                 c = rules.resolve_for_copper(
                     'track_width', rules.item_for_net(net_id, 'track', layer),
                     None, layer)
-                lo, hi = c.min, c.max
-                from fab_tiers import get_escalation_policy
-                if get_escalation_policy()[0] == 'fab':
+                # KiCad's own minimum, not the fab tier's floor (as _neck_rule_min).
+                lo = c.kicad_min if c.fab_bound else c.min
+                hi = c.max
+                if policy == 'fab':
                     lo = None
             except Exception:                                  # noqa: BLE001
                 pass
             cache[key] = (lo, hi)
         lo, hi = cache[key]
-        if hi is not None and w > hi + 1e-9:
-            w = float(hi)
         if lo is not None and w < lo - 1e-9:
             w = float(lo)
+        if hi is not None and w > hi + 1e-9:      # the maximum binds last
+            w = float(hi)
         return w
 
     def track_floor(self, net_id: int, layer: Optional[str], fab_value: float) -> float:
