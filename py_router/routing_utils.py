@@ -662,10 +662,15 @@ def circle_offsets(block_range: int, effective_sq: float) -> "np.ndarray":
 
 def via_track_cells(coord, dist_mm: float):
     """Via track keep-out radius in cells. Default: rounded up to whole cells,
-    at least one. KICAD_RELAX_VIA_GRID: the exact radius (the disc test
-    `d^2 <= r^2` already blocks every cell centre closer than the rule)."""
+    at least one. KICAD_RELAX_VIA_GRID: the exact step radius. The disc test
+    `d^2 <= r^2` at the bare rule blocks every cell centre closer than it, but
+    a grid step between two free cells passes closer at its middle: a
+    diagonal step whose ends stand r' off the centre passes sqrt(r'^2 - 1/2)
+    cells off it (a straight one sqrt(r'^2 - 1/4)), so r' = sqrt(r^2 + 1/2)
+    keeps every step clear (see `step_corner_buffer` for pad corners)."""
     if env_knobs.RELAX_VIA_GRID:
-        return max(1.0, dist_mm * coord.inv_step)
+        r = dist_mm * coord.inv_step
+        return max(1.0, math.sqrt(r * r + 0.5))
     return max(1, coord.to_grid_dist_safe(dist_mm))
 
 

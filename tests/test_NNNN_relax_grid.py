@@ -12,7 +12,7 @@ Checks (each in a fresh process, the knobs are read at import):
      0.224 mm off the pad corner is free (blocked without the knob); cells
      0.1 mm off the edge and 0.141 mm off the corner stay blocked.
   3. Via track keep-out of 0.23 mm on a 0.1 mm grid: with
-     KICAD_RELAX_VIA_GRID the radius is 2.3 cells (3 without, plus the
+     KICAD_RELAX_VIA_GRID the radius is the step radius sqrt(2.3^2 + 1/2) cells (3 without, plus the
      quarter-cell diagonal margin), and the stamped disc leaves cells 0.3 mm
      and 0.283 mm off the centre free (blocked without) while a cell 0.2 mm
      off stays blocked.
@@ -107,7 +107,8 @@ print("3. via grid")
 on = probe(KICAD_RELAX_VIA_GRID=1)
 check("probe runs", 'error' not in on, on.get('error', ''))
 check("default radius rounds up to 3 cells", off.get('radius') == 3, str(off.get('radius')))
-check("knob radius is the exact 2.3 cells", abs(float(on.get('radius', 0)) - 2.3) < 1e-9,
+check("knob radius is the exact step radius sqrt(2.3^2 + 1/2) cells",
+      abs(float(on.get('radius', 0)) - (2.3 ** 2 + 0.5) ** 0.5) < 1e-9,
       str(on.get('radius')))
 check("default: cell 0.3 mm off is blocked", off.get('via_3') is True, str(off))
 check("knob: cell 0.3 mm off is free", on.get('via_3') is False, str(on))

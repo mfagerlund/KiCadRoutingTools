@@ -6,7 +6,10 @@ must block enough cells that no step between two free cells passes inside
 the margin. A keep-out at the bare margin round a pad's corner lets a 45-degree step clip the corner: both ends clear, its middle
 does not (a 0.127 mm neck-down leaving a 0.4 mm pitch QFN pad's tip at 45
 degrees passed its neighbour's corner 0.169 mm off for a 0.175 mm rule).
-The via keep-out already rounds to whole cells and is held as a guard.
+The via keep-out at its exact radius has the same flaw: a step whose two ends
+sit just outside the disc passes inside it at its middle (sqrt(R^2 - g^2/2)
+on a diagonal); hole-floor reaches swept finely (0.2-0.6 mm) catch it
+(rp2350-pico2-bb48: 12 tracks 0.302 mm off via holes for a 0.304 mm rule).
 
 Checks, each in a fresh process (the knobs are read at import), pads at
 several sizes, corner radii, margins and sub-cell offsets, vias at several
@@ -78,7 +81,7 @@ class _Via:
         self.x, self.y, self.size, self.layers, self.net_id = x, y, 0.3, ['F.Cu'], 1
 
 coord = GridCoord(G)
-for keep in (0.23, 0.3375, 0.4155):
+for keep in [0.23, 0.3375, 0.4155] + [0.2 + 0.0073 * k for k in range(56)]:
     for ox, oy in [(0.0, 0.0), (0.04, 0.0), (0.05, 0.05)]:
         vx, vy = 50 * G + ox, 50 * G + oy
         blocked = [set()]
