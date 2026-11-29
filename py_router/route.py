@@ -18,6 +18,7 @@ from __future__ import annotations
 KRT_TOOL = {'scope': ['routing', 'combined'], 'kind': 'actor'}
 
 import env_knobs
+import order_seed
 import sys
 import os
 import copy
@@ -4237,6 +4238,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # sees them.
     net_ids = filter_routable_nets(pcb_data, net_ids)
 
+    # Bench knob KICAD_ORDERING (mps|bus|inside_out|original) overrides
+    # the strategy for every routing call of a pipeline run.
+    ordering_strategy = order_seed.ordering_override(ordering_strategy)
+
     # Apply net ordering strategy
     if ordering_strategy in ("mps", "bus"):
         # 'bus' = mps base order; the SE loop then moves bus groups to the
@@ -4331,6 +4336,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             print(f"  ({len(_big_ids)} BIG net(s) held OUT of direct-first to cut "
                   f"rip churn: {', '.join(_names[:6])}"
                   f"{', ...' if len(_names) > 6 else ''})")
+
+    # Bench knob KICAD_ORDER_SEED=N: deterministic seeded jitter of the
+    # final order (order portfolio); inert when unset.
+    net_ids = order_seed.jitter_order(net_ids)
 
     net_ids = order_pin_joins_last(net_ids)
 
