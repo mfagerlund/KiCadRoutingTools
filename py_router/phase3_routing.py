@@ -1149,8 +1149,14 @@ def try_phase3_ripup(
         ripped_items.append((blocker.net_id, saved_result, ripped_ids, was_in_results))
         ripped_canonical_ids.add(get_canonical_net_id(blocker.net_id, diff_pair_by_net_id))
         ripped_first_writes.extend(_sink_record(child_sinks, ripped_ids, saved_result))
-        if _partner is not None:
-            _pname = pcb_data.nets[_partner].name
+
+        # KICAD_PAIR_RIP, narrow: a blocker that is one half of a named P/N
+        # pair is ripped whole (no leg rip), but its partner stays. Only if
+        # the half then fails to re-route against it does the partner come
+        # out (_pair_retry below, lazily, after the single-half attempt).
+        def _rip_partner(_partner, half_name):
+            """Rip _partner whole for a re-route with its half; returns the
+            ripped item or None."""
             _ps, _pids, _pin = rip_up_net(
                 _partner, pcb_data, routed_net_ids, routed_net_paths,
                 routed_results, diff_pair_by_net_id, remaining_net_ids,
@@ -1158,13 +1164,22 @@ def try_phase3_ripup(
                 state.working_obstacles, state.net_obstacles_cache,
                 state.ripped_route_layer_costs, state.ripped_route_via_positions,
                 layer_map)
-            if _ps is not None:
-                print(f"    Pair rip: also ripping {_pname} (net {_partner}), "
-                      f"the partner of {blocker_name}")
-                ripped_items.append((_partner, _ps, _pids, _pin))
-                ripped_canonical_ids.add(get_canonical_net_id(_partner, diff_pair_by_net_id))
-                ripped_first_writes.extend(_sink_record(child_sinks, _pids, _ps))
-                ripped_ids = list(ripped_ids) + list(_pids)
+            if _ps is None:
+                return None
+            print(f"    Pair rip: {half_name} failed to re-route alone; also "
+                  f"ripping its partner {pcb_data.nets[_partner].name} "
+                  f"(net {_partner})")
+            item = (_partner, _ps, _pids, _pin)
+            ripped_items.append(item)
+            ripped_canonical_ids.add(get_canonical_net_id(_partner, diff_pair_by_net_id))
+            ripped_first_writes.extend(_sink_record(child_sinks, _pids, _ps))
+            for rid in _pids:
+                if obstacle_cache is not None:
+                    invalidate_obstacle_cache(obstacle_cache, rid)
+                record_net_event(state, rid, "ripped_by", {
+                    "ripping_net_id": net_id, "ripping_net_name": net_name,
+                    "reason": f"Phase 3 pair rip N={N}", "N": N})
+            return item
         # Invalidate obstacle cache for ripped nets and record rip events
         for rid in ripped_ids:
             if obstacle_cache is not None:
@@ -1251,6 +1266,53 @@ def try_phase3_ripup(
                 # Re-route ripped nets IMMEDIATELY (not deferred) to prevent subsequent
                 # Phase 3 nets from routing through the ripped area
                 stranded = []
+                _restores_before = dict(getattr(state, 'terminal_restores', {}) or {})
+
+                def _pair_retry(stranded):
+                    """KICAD_PAIR_RIP, lazy: each direct victim that is a named
+                    pair half and FAILED to re-route alone (no route, or only
+                    its old copper restored open / its escape stub) is ripped
+                    again with its routed partner and both re-route together.
+                    A half that re-routed is left alone, and so is its partner."""
+                    if not env_knobs.PAIR_RIP:
+                        return stranded
+                    restores = getattr(state, 'terminal_restores', {}) or {}
+                    for item in list(ripped_items):
+                        half = item[0]
+                        fresh_restore = (restores.get(half) in ('full_open', 'stub')
+                                         and restores.get(half) != _restores_before.get(half))
+                        if routed_results.get(half) is not None and not fresh_restore:
+                            continue
+                        partner = pair_partner_to_rip(pcb_data, half, routed_results,
+                                                      diff_pair_by_net_id, ripped_canonical_ids)
+                        if partner is None:
+                            continue
+                        half_name = pcb_data.nets[half].name if half in pcb_data.nets else f"net_{half}"
+                        if routed_results.get(half) is not None:
+                            # restored open on its old copper: take it out again
+                            _hs, _hids, _hin = rip_up_net(
+                                half, pcb_data, routed_net_ids, routed_net_paths,
+                                routed_results, diff_pair_by_net_id, remaining_net_ids,
+                                results, config, track_proximity_cache,
+                                state.working_obstacles, state.net_obstacles_cache,
+                                state.ripped_route_layer_costs, state.ripped_route_via_positions,
+                                layer_map)
+                            if _hs is None:
+                                continue
+                            _sink_record(child_sinks, _hids, _hs)
+                        p_item = _rip_partner(partner, half_name)
+                        if p_item is None:
+                            continue
+                        stranded = [st for st in stranded if st[0][0] != half]
+                        stranded.extend(_reroute_phase3_ripped_nets(
+                            [item, p_item], pcb_data, config, state, routed_net_ids,
+                            remaining_net_ids, all_unrouted_net_ids, routed_net_paths,
+                            routed_results, diff_pair_by_net_id, results,
+                            track_proximity_cache, layer_map, base_obstacles, gnd_net_id,
+                            reroute_depth=reroute_depth + 1,
+                            ancestor_net_ids=exclude_ids,
+                            rip_sinks=child_sinks))
+                    return stranded
                 # #803: the add above and the remove below MUST be paired on
                 # every exit path. Control flow between them is currently
                 # straight-line, but the call is a deep recursive reroute -- an
@@ -1269,6 +1331,7 @@ def try_phase3_ripup(
                             ancestor_net_ids=exclude_ids,
                             rip_sinks=child_sinks
                         )
+                        stranded = _pair_retry(stranded)
                 finally:
                     # Remove the temporarily added tap copper. The caller adds it
                     # properly via the obstacle cache update, which ref-counts
