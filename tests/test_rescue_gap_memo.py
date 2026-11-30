@@ -103,3 +103,9 @@ def test_attempt_matches_the_unmemoized_attempt():
     key = lambda r: [(s.start_x, s.start_y, s.end_x, s.end_y, s.width, s.layer)
                      for s in r['new_segments']]
     assert key(a) == key(b)
+
+
+def test_gap_line_marks_a_memo_skip():
+    g = (1.0, 0.0, 0.0, 1.0, 0.0)
+    assert 'memo skip' in net_rescue._gap_line(1, 2, g, 'no route', {'memo': True}, 0.0)
+    assert 'memo skip' not in net_rescue._gap_line(1, 2, g, 'no route', {}, 0.0)

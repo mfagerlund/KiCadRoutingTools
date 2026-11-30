@@ -744,7 +744,8 @@ def _gap_line(k, n, gap, outcome, stats, secs):
     d, ax, ay, bx, by = gap
     return (f"    gap {k}/{n} ({ax:.3f}, {ay:.3f}) -> ({bx:.3f}, {by:.3f}), "
             f"{d:.2f} mm: {outcome}; {stats.get('searches', 0)} search(es), "
-            f"{stats.get('iterations', 0)} iterations, {secs:.1f}s")
+            f"{stats.get('iterations', 0)} iterations, {secs:.1f}s"
+            f"{' (failed before on these inputs: memo skip)' if stats.get('memo') else ''}")
 
 
 # Gap-rescue failure memo. The same hopeless gaps come back in every rescue
