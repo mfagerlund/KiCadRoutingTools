@@ -5,6 +5,7 @@ use numpy::PyReadonlyArray2;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::types::{pack_xy, unpack_xy};
+use crate::ref_grid::RefGrid;
 
 /// Per-layer bitmap of blocked cells (S2, issue #384). A PURE CACHE of
 /// "refcount > 0" for `GridObstacleMap.blocked_cells`: the refcount hashmaps
@@ -119,40 +120,57 @@ impl BlockedBitmap {
     /// would otherwise be invisible to the in-window test path). Refuses to
     /// grow past BITMAP_MAX_CELLS; the caller then falls back to overflow.
     fn grow_to_include(&mut self, gx: i32, gy: i32) {
-        let (new_min_x, new_min_y, new_max_x, new_max_y) = if self.width == 0 {
-            (gx - BITMAP_GROW_MARGIN, gy - BITMAP_GROW_MARGIN,
-             gx + BITMAP_GROW_MARGIN, gy + BITMAP_GROW_MARGIN)
-        } else {
-            (self.min_x.min(gx - BITMAP_GROW_MARGIN),
-             self.min_y.min(gy - BITMAP_GROW_MARGIN),
-             (self.min_x + self.width - 1).max(gx + BITMAP_GROW_MARGIN),
-             (self.min_y + self.height - 1).max(gy + BITMAP_GROW_MARGIN))
-        };
-        let new_w = (new_max_x as i64 - new_min_x as i64 + 1) as i64;
-        let new_h = (new_max_y as i64 - new_min_y as i64 + 1) as i64;
-        if new_w * new_h > BITMAP_MAX_CELLS {
-            return; // caller falls back to the overflow set
+        // Geometric margin (half the current extent, at least
+        // BITMAP_GROW_MARGIN) so a sweep across the board regrows O(log n)
+        // times instead of once per 128 cells; if that exceeds the cap, the
+        // fixed margin; if that does too, the caller falls back to overflow.
+        let mut fit = None;
+        for geometric in [true, false] {
+            let (mx, my) = if geometric {
+                (BITMAP_GROW_MARGIN.max(self.width / 2), BITMAP_GROW_MARGIN.max(self.height / 2))
+            } else {
+                (BITMAP_GROW_MARGIN, BITMAP_GROW_MARGIN)
+            };
+            let (x, y) = (gx as i64, gy as i64);
+            let (a, b, c, d) = if self.width == 0 {
+                (x - mx as i64, y - my as i64, x + mx as i64, y + my as i64)
+            } else {
+                let (ox, oy) = (self.min_x as i64, self.min_y as i64);
+                (ox.min(x - mx as i64), oy.min(y - my as i64),
+                 (ox + self.width as i64 - 1).max(x + mx as i64),
+                 (oy + self.height as i64 - 1).max(y + my as i64))
+            };
+            let (a, b) = (a.max(i32::MIN as i64), b.max(i32::MIN as i64));
+            let (c, d) = (c.min(i32::MAX as i64 - 1), d.min(i32::MAX as i64 - 1));
+            if (c - a + 1) * (d - b + 1) <= BITMAP_MAX_CELLS {
+                fit = Some((a as i32, b as i32, (c - a + 1) as i32, (d - b + 1) as i32));
+                break;
+            }
         }
+        let Some((new_min_x, new_min_y, new_w, new_h)) = fit else {
+            return; // caller falls back to the overflow set
+        };
         let new_w = new_w as i32;
         let new_h = new_h as i32;
         let new_words = ((new_w as usize * new_h as usize) + 63) / 64;
         let mut new_bits = vec![0u64; self.num_layers * new_words];
 
-        // Remap old window bits (word-at-a-time is not worth it: growth is rare
-        // and rows are short; bit-at-a-time keeps this obviously correct).
+        // Remap old window bits: visit set bits only (word scan +
+        // trailing_zeros), so a regrow costs O(words + set bits).
         if self.width > 0 {
+            let ow = self.width as usize;
+            let ox = (self.min_x - new_min_x) as usize;
+            let oy = (self.min_y - new_min_y) as usize;
             for layer in 0..self.num_layers {
                 let old_base = layer * self.words_per_layer;
                 let new_base = layer * new_words;
-                for dy in 0..self.height {
-                    let ny = (self.min_y + dy) - new_min_y;
-                    for dx in 0..self.width {
-                        let i = dy as usize * self.width as usize + dx as usize;
-                        if (self.bits[old_base + (i >> 6)] >> (i & 63)) & 1 != 0 {
-                            let nx = (self.min_x + dx) - new_min_x;
-                            let ni = ny as usize * new_w as usize + nx as usize;
-                            new_bits[new_base + (ni >> 6)] |= 1u64 << (ni & 63);
-                        }
+                for wi in 0..self.words_per_layer {
+                    let mut w = self.bits[old_base + wi];
+                    while w != 0 {
+                        let i = wi * 64 + w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        let ni = (oy + i / ow) * new_w as usize + ox + i % ow;
+                        new_bits[new_base + (ni >> 6)] |= 1u64 << (ni & 63);
                     }
                 }
             }
@@ -196,7 +214,7 @@ impl BlockedBitmap {
 pub struct GridObstacleMap {
     /// Blocked cells per layer: layer -> map of (gx, gy) packed as u64 -> ref count
     /// A cell is blocked if its ref count > 0
-    pub blocked_cells: Vec<FxHashMap<u64, u16>>,
+    pub blocked_cells: RefGrid,
     /// S2: per-layer bitmap CACHE of "blocked_cells refcount > 0". Written only
     /// at 0->1 / 1->0 transitions inside the refcount-mutating functions.
     blocked_bitmap: BlockedBitmap,
@@ -218,7 +236,7 @@ pub struct GridObstacleMap {
     /// map, not per-layer).
     static_via_bitmap: BlockedBitmap,
     /// Blocked via positions: packed (gx, gy) -> ref count
-    pub blocked_vias: FxHashMap<u64, u16>,
+    pub blocked_vias: RefGrid,
     /// #568 / #530: via blocking at every OTHER via geometry a search may use,
     /// one refcounted map per rung, rung r stored at index r-1 (rung 0 is
     /// `blocked_vias`, the configured via). Rung 1 was the single "small fab
@@ -228,7 +246,7 @@ pub struct GridObstacleMap {
     /// query at that rung falls back to `blocked_vias` (conservative for a
     /// smaller via; callers stamping a LARGER via must populate its map), so
     /// existing single-rung callers behave identically.
-    pub blocked_vias_rungs: Vec<FxHashMap<u64, u16>>,
+    pub blocked_vias_rungs: Vec<RefGrid>,
     /// Stub proximity costs: (gx, gy) -> cost
     pub stub_proximity: FxHashMap<u64, i32>,
     /// Layer-specific proximity costs (for track proximity on same layer)
@@ -269,11 +287,11 @@ impl GridObstacleMap {
     #[new]
     pub fn new(num_layers: usize) -> Self {
         Self {
-            blocked_cells: (0..num_layers).map(|_| FxHashMap::default()).collect(),
+            blocked_cells: RefGrid::new(num_layers),
             blocked_bitmap: BlockedBitmap::new(num_layers),
             static_blocked_bitmap: BlockedBitmap::new(num_layers),
             static_via_bitmap: BlockedBitmap::new(1),
-            blocked_vias: FxHashMap::default(),
+            blocked_vias: RefGrid::new(1),
             blocked_vias_rungs: Vec::new(),
             stub_proximity: FxHashMap::default(),
             layer_proximity_costs: (0..num_layers).map(|_| FxHashMap::default()).collect(),
@@ -378,7 +396,7 @@ impl GridObstacleMap {
     /// Returns (blocked_cells_count, blocked_vias_count, stub_proximity_count,
     ///          layer_proximity_count, cross_layer_count, source_target_count, free_vias_count)
     pub fn get_stats(&self) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
-        let blocked_cells_count: usize = self.blocked_cells.iter().map(|m| m.len()).sum();
+        let blocked_cells_count: usize = self.blocked_cells.len();
         let blocked_vias_count = self.blocked_vias.len();
         // #568: small-rung via map appended LAST so positional consumers of the
         // legacy 7-tuple (audit labels, dump harnesses) stay index-compatible.
@@ -407,22 +425,14 @@ impl GridObstacleMap {
     /// frozen base as cheap bits and only the mutable per-net caches as refcount
     /// entries. Cuts the working map's hashmap to just the cache cells.
     pub fn freeze_dynamic_to_static(&mut self) {
-        for layer in 0..self.num_layers {
-            // Take the layer map out to avoid borrowing self while mutating the
-            // static bitmap; the dynamic layer map is left empty.
-            let m = std::mem::take(&mut self.blocked_cells[layer]);
-            for &key in m.keys() {
-                let (gx, gy) = unpack_xy(key);
-                self.static_blocked_bitmap.set(gx, gy, layer);
-            }
-        }
+        // Take the store out to avoid borrowing self while mutating the static
+        // bitmap; the dynamic store is left empty.
+        let m = std::mem::replace(&mut self.blocked_cells, RefGrid::new(self.num_layers));
+        m.for_each(|layer, gx, gy, _| self.static_blocked_bitmap.set(gx, gy, layer));
         // The dynamic bitmap cached exactly these (now-frozen) cells; reset it.
         self.blocked_bitmap = BlockedBitmap::new(self.num_layers);
-        let mv = std::mem::take(&mut self.blocked_vias);
-        for &key in mv.keys() {
-            let (gx, gy) = unpack_xy(key);
-            self.static_via_bitmap.set(gx, gy, 0);
-        }
+        let mv = std::mem::replace(&mut self.blocked_vias, RefGrid::new(1));
+        mv.for_each(|_, gx, gy, _| self.static_via_bitmap.set(gx, gy, 0));
         // #568: the static via bitmap is consulted by EVERY rung, so freezing
         // the full-size cells over-blocks a SMALLER rung exactly as the
         // pre-rung code did -- conservative, never wrong. A LARGER rung's
@@ -430,16 +440,12 @@ impl GridObstacleMap {
         // when it is a subset of what was frozen (#530); otherwise its cells
         // beyond the frozen set are kept as a dynamic overlay.
         for m in self.blocked_vias_rungs.iter_mut() {
-            let extra: Vec<u64> = m.keys().copied()
-                .filter(|k| { let (gx, gy) = unpack_xy(*k); !self.static_via_bitmap.test(gx, gy, 0) })
-                .collect();
-            if extra.is_empty() {
-                m.clear();
-            } else {
-                let mut keep = FxHashMap::default();
-                for k in extra { keep.insert(k, *m.get(&k).unwrap_or(&1)); }
-                *m = keep;
-            }
+            let mut keep = RefGrid::new(1);
+            let svb = &self.static_via_bitmap;
+            m.for_each(|_, gx, gy, c| {
+                if !svb.test(gx, gy, 0) { keep.add(gx, gy, 0, c); }
+            });
+            *m = keep;
         }
     }
 
@@ -451,15 +457,14 @@ impl GridObstacleMap {
         let mut distinct = 0usize;
         let mut ge2 = 0usize;
         let mut maxc = 0usize;
-        for layer in &self.blocked_cells {
-            for &c in layer.values() {
-                distinct += 1;
-                if c >= 2 { ge2 += 1; }
-                if c as usize > maxc { maxc = c as usize; }
-            }
-        }
+        self.blocked_cells.for_each(|_, _, _, c| {
+            distinct += 1;
+            if c >= 2 { ge2 += 1; }
+            if c as usize > maxc { maxc = c as usize; }
+        });
         let vd = self.blocked_vias.len();
-        let vge2 = self.blocked_vias.values().filter(|&&c| c >= 2).count();
+        let mut vge2 = 0usize;
+        self.blocked_vias.for_each(|_, _, _, c| if c >= 2 { vge2 += 1; });
         (distinct, ge2, maxc, vd, vge2)
     }
 
@@ -471,9 +476,7 @@ impl GridObstacleMap {
     /// Shrink all internal collections to fit their contents.
     /// Call this after bulk operations to release excess memory.
     pub fn shrink_to_fit(&mut self) {
-        for layer_map in &mut self.blocked_cells {
-            layer_map.shrink_to_fit();
-        }
+        self.blocked_cells.shrink_to_fit();
         self.blocked_vias.shrink_to_fit();
         self.stub_proximity.shrink_to_fit();
         for layer_map in &mut self.layer_proximity_costs {
@@ -549,10 +552,7 @@ impl GridObstacleMap {
     /// Add a blocked cell (increments reference count)
     pub fn add_blocked_cell(&mut self, gx: i32, gy: i32, layer: usize) {
         if layer < self.num_layers {
-            let key = pack_xy(gx, gy);
-            let cnt = self.blocked_cells[layer].entry(key).or_insert(0);
-            *cnt += 1;
-            if *cnt == 1 {
+            if self.blocked_cells.inc(gx, gy, layer) {
                 self.blocked_bitmap.set(gx, gy, layer); // S2: 0->1 transition
             }
         }
@@ -560,8 +560,7 @@ impl GridObstacleMap {
 
     /// Add a blocked via position (increments reference count)
     pub fn add_blocked_via(&mut self, gx: i32, gy: i32) {
-        let key = pack_xy(gx, gy);
-        *self.blocked_vias.entry(key).or_insert(0) += 1;
+        self.blocked_vias.inc(gx, gy, 0);
     }
 
     /// #568: add/remove a SMALL-rung (rung 1) blocked via (refcounted, mirrors
@@ -599,22 +598,15 @@ impl GridObstacleMap {
 
     pub fn add_blocked_via_rung(&mut self, rung: usize, gx: i32, gy: i32) {
         if rung == 0 { self.add_blocked_via(gx, gy); return; }
-        let key = pack_xy(gx, gy);
-        *self.rung_map_mut(rung).entry(key).or_insert(0) += 1;
+        self.rung_map_mut(rung).inc(gx, gy, 0);
     }
 
     pub fn remove_blocked_via_rung(&mut self, rung: usize, gx: i32, gy: i32) {
-        let key = pack_xy(gx, gy);
         if rung == 0 {
-            if let Some(count) = self.blocked_vias.get_mut(&key) {
-                if *count > 1 { *count -= 1; } else { self.blocked_vias.remove(&key); }
-            }
+            self.blocked_vias.dec(gx, gy, 0);
             return;
         }
-        let m = self.rung_map_mut(rung);
-        if let Some(count) = m.get_mut(&key) {
-            if *count > 1 { *count -= 1; } else { m.remove(&key); }
-        }
+        self.rung_map_mut(rung).dec(gx, gy, 0);
     }
 
     pub fn add_blocked_vias_rung_batch(&mut self, rung: usize, vias: PyReadonlyArray2<i32>) {
@@ -622,8 +614,7 @@ impl GridObstacleMap {
         let arr = vias.as_array();
         let m = self.rung_map_mut(rung);
         for row in arr.rows() {
-            let key = pack_xy(row[0], row[1]);
-            *m.entry(key).or_insert(0) += 1;
+            m.inc(row[0], row[1], 0);
         }
     }
 
@@ -632,10 +623,7 @@ impl GridObstacleMap {
         let arr = vias.as_array();
         let m = self.rung_map_mut(rung);
         for row in arr.rows() {
-            let key = pack_xy(row[0], row[1]);
-            if let Some(count) = m.get_mut(&key) {
-                if *count > 1 { *count -= 1; } else { m.remove(&key); }
-            }
+            m.dec(row[0], row[1], 0);
         }
     }
 
@@ -644,7 +632,7 @@ impl GridObstacleMap {
     /// via cells into a rung of the working map (#530). Sorted, so two maps
     /// stamped identically export identically.
     pub fn blocked_via_cells_at_rung(&self, rung: usize) -> Vec<(i32, i32)> {
-        let src: Option<&FxHashMap<u64, u16>> = if rung == 0 {
+        let src: Option<&RefGrid> = if rung == 0 {
             Some(&self.blocked_vias)
         } else {
             self.blocked_vias_rungs.get(rung - 1)
@@ -652,9 +640,7 @@ impl GridObstacleMap {
         let mut rows: Vec<(i32, i32)> = Vec::new();
         if let Some(m) = src {
             rows.reserve(m.len());
-            for &k in m.keys() {
-                rows.push(unpack_xy(k));
-            }
+            m.for_each(|_, gx, gy, _| rows.push((gx, gy)));
         }
         rows.sort_unstable();
         rows
@@ -669,9 +655,9 @@ impl GridObstacleMap {
         if rung >= 1 {
             if let Some(m) = self.blocked_vias_rungs.get(rung - 1) {
                 if !m.is_empty() {
-                    let key = pack_xy(gx, gy);
-                    if m.contains_key(&key) { return true; }
+                    if m.contains(gx, gy, 0) { return true; }
                     if self.static_via_bitmap.test(gx, gy, 0) { return true; }
+                    let key = pack_xy(gx, gy);
                     for (min_gx, min_gy, max_gx, max_gy) in &self.bga_zones {
                         if gx >= *min_gx && gx <= *max_gx && gy >= *min_gy && gy <= *max_gy {
                             return !self.allowed_cells.contains(&key);
@@ -692,10 +678,7 @@ impl GridObstacleMap {
             let gy = row[1];
             let layer = row[2] as usize;
             if layer < self.num_layers {
-                let key = pack_xy(gx, gy);
-                let cnt = self.blocked_cells[layer].entry(key).or_insert(0);
-                *cnt += 1;
-                if *cnt == 1 {
+                if self.blocked_cells.inc(gx, gy, layer) {
                     self.blocked_bitmap.set(gx, gy, layer); // S2: 0->1 transition
                 }
             }
@@ -725,10 +708,7 @@ impl GridObstacleMap {
                 continue;
             }
             for gy in lo..=hi {
-                let key = pack_xy(gx, gy);
-                let cnt = self.blocked_cells[layer].entry(key).or_insert(0);
-                *cnt += 1;
-                if *cnt == 1 {
+                if self.blocked_cells.inc(gx, gy, layer) {
                     self.blocked_bitmap.set(gx, gy, layer); // S2: 0->1 transition
                 }
             }
@@ -746,8 +726,7 @@ impl GridObstacleMap {
                 continue;
             }
             for gy in lo..=hi {
-                let key = pack_xy(gx, gy);
-                *self.blocked_vias.entry(key).or_insert(0) += 1;
+                self.blocked_vias.inc(gx, gy, 0);
             }
         }
     }
@@ -775,8 +754,7 @@ impl GridObstacleMap {
         for row in arr.rows() {
             let gx = row[0];
             let gy = row[1];
-            let key = pack_xy(gx, gy);
-            *self.blocked_vias.entry(key).or_insert(0) += 1;
+            self.blocked_vias.inc(gx, gy, 0);
         }
     }
 
@@ -855,22 +833,15 @@ impl GridObstacleMap {
     /// Merge blocked cells and vias from another obstacle map into this one
     /// (Adds reference counts from other map to this one)
     pub fn merge_blocked_from(&mut self, other: &GridObstacleMap) {
-        for (layer, other_cells) in other.blocked_cells.iter().enumerate() {
-            if layer < self.num_layers {
-                for (&key, &count) in other_cells.iter() {
-                    let cnt = self.blocked_cells[layer].entry(key).or_insert(0);
-                    let was_zero = *cnt == 0;
-                    *cnt += count;
-                    if was_zero && *cnt > 0 {
-                        let (gx, gy) = unpack_xy(key);
-                        self.blocked_bitmap.set(gx, gy, layer); // S2: 0->1 transition
-                    }
-                }
+        let num_layers = self.num_layers;
+        let (cells, bitmap) = (&mut self.blocked_cells, &mut self.blocked_bitmap);
+        other.blocked_cells.for_each(|layer, gx, gy, count| {
+            if layer < num_layers && cells.add(gx, gy, layer, count) {
+                bitmap.set(gx, gy, layer); // S2: 0->1 transition
             }
-        }
-        for (&key, &count) in other.blocked_vias.iter() {
-            *self.blocked_vias.entry(key).or_insert(0) += count;
-        }
+        });
+        let vias = &mut self.blocked_vias;
+        other.blocked_vias.for_each(|_, gx, gy, count| { vias.add(gx, gy, 0, count); });
     }
 
     /// Remove blocked cells from numpy array (decrements reference count, removes entry when count reaches 0)
@@ -881,15 +852,9 @@ impl GridObstacleMap {
             let gy = row[1];
             let layer = row[2] as usize;
             if layer < self.num_layers {
-                let key = pack_xy(gx, gy);
-                if let Some(count) = self.blocked_cells[layer].get_mut(&key) {
-                    if *count > 1 {
-                        *count -= 1;
-                    } else {
-                        self.blocked_cells[layer].remove(&key);
+                if self.blocked_cells.dec(gx, gy, layer) {
                         self.blocked_bitmap.clear(gx, gy, layer); // S2: 1->0 transition
-                    }
-                }
+                        }
             }
         }
     }
@@ -900,14 +865,7 @@ impl GridObstacleMap {
         for row in arr.rows() {
             let gx = row[0];
             let gy = row[1];
-            let key = pack_xy(gx, gy);
-            if let Some(count) = self.blocked_vias.get_mut(&key) {
-                if *count > 1 {
-                    *count -= 1;
-                } else {
-                    self.blocked_vias.remove(&key);
-                }
-            }
+            self.blocked_vias.dec(gx, gy, 0);
         }
     }
 
@@ -932,15 +890,9 @@ impl GridObstacleMap {
                 continue;
             }
             for gy in lo..=hi {
-                let key = pack_xy(gx, gy);
-                if let Some(count) = self.blocked_cells[layer].get_mut(&key) {
-                    if *count > 1 {
-                        *count -= 1;
-                    } else {
-                        self.blocked_cells[layer].remove(&key);
+                if self.blocked_cells.dec(gx, gy, layer) {
                         self.blocked_bitmap.clear(gx, gy, layer); // S2: 1->0 transition
-                    }
-                }
+                        }
             }
         }
     }
@@ -956,14 +908,7 @@ impl GridObstacleMap {
                 continue;
             }
             for gy in lo..=hi {
-                let key = pack_xy(gx, gy);
-                if let Some(count) = self.blocked_vias.get_mut(&key) {
-                    if *count > 1 {
-                        *count -= 1;
-                    } else {
-                        self.blocked_vias.remove(&key);
-                    }
-                }
+                self.blocked_vias.dec(gx, gy, 0);
             }
         }
     }
@@ -1201,7 +1146,7 @@ impl GridObstacleMap {
     #[inline]
     pub fn is_via_blocked(&self, gx: i32, gy: i32) -> bool {
         // Check explicit via blocks (with ref counting, presence means count > 0)
-        if self.blocked_vias.contains_key(&pack_xy(gx, gy)) {
+        if self.blocked_vias.contains(gx, gy, 0) {
             return true;
         }
         // #422: static (permanent) via keep-outs (edge/cutout/outside) live in a
@@ -1505,11 +1450,11 @@ impl GridObstacleMap {
 // #[pymethods] block: pyo3 wraps every method in that block for Python, and a
 // method returning `&mut FxHashMap` cannot be wrapped.
 impl GridObstacleMap {
-    fn rung_map_mut(&mut self, rung: usize) -> &mut FxHashMap<u64, u16> {
+    fn rung_map_mut(&mut self, rung: usize) -> &mut RefGrid {
         // rung 0 is blocked_vias; callers route rung 0 there explicitly
         let idx = rung - 1;
         while self.blocked_vias_rungs.len() <= idx {
-            self.blocked_vias_rungs.push(FxHashMap::default());
+            self.blocked_vias_rungs.push(RefGrid::new(1));
         }
         &mut self.blocked_vias_rungs[idx]
     }
