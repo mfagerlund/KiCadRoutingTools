@@ -747,6 +747,89 @@ def _gap_line(k, n, gap, outcome, stats, secs):
             f"{stats.get('iterations', 0)} iterations, {secs:.1f}s")
 
 
+# Gap-rescue failure memo. The same hopeless gaps come back in every rescue
+# pass (rp2350-pico2-bb48: GPIO28/29/30 four times each, 255 gap searches
+# repeating with the identical iteration count), and each repeat pays the
+# windowed map build and the rung searches again. An attempt is a pure
+# function of what its window holds, the net's own pads (the #581 keep-out
+# reads them board-wide), the zones, the config, the clearances and the
+# knobs, so a gap whose attempt FAILED is skipped while that input is
+# unchanged. The window copy is the exact copper every builder and the
+# search see; the keep-away band reaches past it, so a config pricing one
+# (a keep_away rule with keep_away_cost > 0) keeps the memo off. Only
+# failures are recorded: a success commits copper and is never repeated.
+_GAP_MEMO = {}
+_GAP_MEMO_MAX = 8192
+_GAP_MEMO_STATS = {'hits': 0, 'checked': 0, 'mismatches': 0}
+
+
+def reset_gap_memo():
+    """Forget every recorded failed gap (tests, new boards)."""
+    _GAP_MEMO.clear()
+    for k in _GAP_MEMO_STATS:
+        _GAP_MEMO_STATS[k] = 0
+
+
+def _gap_knob_digest(module):
+    out = []
+    for k in sorted(vars(module)):
+        if k.isupper() and k != 'RESCUE_GAP_MEMO':
+            v = vars(module)[k]
+            if isinstance(v, (bool, int, float, str, type(None), tuple,
+                              frozenset)):
+                out.append((k, repr(v)))
+    return repr(out)
+
+
+def _gap_memo_key(pcb_data, window, net_id, gap, config, net_clearances,
+                  strict_endpoints, island_points, endpoints):
+    """Digest of everything one gap attempt reads, or None (memo off): the
+    gap and its endpoint inputs, the config, the clearances, the knobs, the
+    window's segments/vias/pads, the net's own pads, the zones, keep-outs
+    and pending cap moves."""
+    import hashlib
+    import pickle
+    if (getattr(config, 'keep_away', None)
+            and getattr(config, 'keep_away_cost', 0) > 0):
+        return None
+    try:
+        cfg_bytes = pickle.dumps(config, protocol=4)
+    except Exception:                                  # noqa: BLE001
+        return None
+    h = hashlib.blake2b(cfg_bytes, digest_size=20)
+
+    def _put(obj):
+        h.update(repr(obj).encode('utf-8', 'backslashreplace'))
+        h.update(b'\x00')
+
+    _put((net_id, tuple(gap), bool(strict_endpoints), island_points,
+          endpoints))
+    _put(sorted((net_clearances or {}).items()))
+    _put(window.board_info)
+    _put(pcb_data.board_info)
+    _put(getattr(pcb_data, 'keepout_zones', None))
+    _put(getattr(pcb_data, 'guide_paths', None))
+    _put(getattr(pcb_data, '_pending_cap_moves', None))
+    _put(_gap_knob_digest(env_knobs))
+    _put(_gap_knob_digest(defaults))
+    for s_ in window.segments:
+        _put(s_)
+    h.update(b'\x01')
+    for v in window.vias:
+        _put(v)
+    h.update(b'\x02')
+    for nid in sorted(window.pads_by_net):
+        for p in window.pads_by_net[nid]:
+            _put(p)
+    h.update(b'\x03')
+    for p in pcb_data.pads_by_net.get(net_id, []):
+        _put(p)
+    h.update(b'\x04')
+    for z in pcb_data.zones:
+        _put(z)
+    return h.digest()
+
+
 def _tally_search(stats, result):
     """Add one search's iterations to a gap attempt's `stats` (None: no
     tally kept)."""
@@ -781,10 +864,7 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
     must not accept a route between two unrelated fragments: ecp5 GND
     'welded' a 0.35mm In1 pinch with a 0.14mm F.Cu segment 7mm away, claimed
     the link fixed every round, and the identical debris re-stacked forever."""
-    from obstacle_map import build_base_obstacle_map
     from plane_pad_tap import make_local_window
-    from routing_config import GridCoord
-    from single_ended_routing import route_net_with_obstacles
 
     d, ax, ay, bx, by = gap
     cx, cy = (ax + bx) / 2, (ay + by) / 2
@@ -792,6 +872,44 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
                defaults.RESCUE_MIN_WINDOW_HALF)
     fine_grid = _choose_grid(config, half)
     window = make_local_window(pcb_data, cx, cy, half)
+
+    memo_mode = env_knobs.RESCUE_GAP_MEMO
+    memo_key = None
+    if memo_mode != '0':
+        memo_key = _gap_memo_key(pcb_data, window, net_id, gap, config,
+                                 net_clearances, strict_endpoints,
+                                 island_points, endpoints)
+    if memo_key is not None and memo_key in _GAP_MEMO:
+        _GAP_MEMO_STATS['hits'] += 1
+        if memo_mode != 'check':
+            if stats is not None:
+                stats['memo'] = True
+            return None, None
+    out = _attempt_edge_rungs(pcb_data, net_id, gap, config, net_clearances,
+                              strict_endpoints, island_points, endpoints,
+                              stats, window, cx, cy, half, fine_grid)
+    if memo_key is not None:
+        if memo_key in _GAP_MEMO:
+            _GAP_MEMO_STATS['checked'] += 1
+            if out[0] is not None:
+                _GAP_MEMO_STATS['mismatches'] += 1
+                print(f"    GAP-MEMO MISMATCH net={net_id} gap={gap}: a "
+                      f"recorded failure routed on the same inputs")
+        elif out[0] is None:
+            if len(_GAP_MEMO) >= _GAP_MEMO_MAX:
+                _GAP_MEMO.pop(next(iter(_GAP_MEMO)))
+            _GAP_MEMO[memo_key] = True
+    return out
+
+
+def _attempt_edge_rungs(pcb_data, net_id, gap, config, net_clearances,
+                        strict_endpoints, island_points, endpoints, stats,
+                        window, cx, cy, half, fine_grid):
+    """_attempt_edge's rung loop on its window (the memo sits in front)."""
+    from routing_config import GridCoord
+    from single_ended_routing import route_net_with_obstacles
+
+    d, ax, ay, bx, by = gap
 
     # BGA exclusion zones are ADVISORY router policy, not DRC geometry -- and
     # the last-resort rescue is exactly where they turn self-defeating: the
