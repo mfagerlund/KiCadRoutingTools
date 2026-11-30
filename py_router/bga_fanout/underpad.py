@@ -490,7 +490,7 @@ class _Occ:
         disk -- mirrors the main obstacle map's polygon rasteriser so a
         meander-antenna / comb pad stops phantom-blocking escapes far from any
         real copper (#232 class, BGA side)."""
-        from check_drc import _point_in_poly
+        from bisect import bisect_left, bisect_right
         from geometry_utils import point_to_segment_distance
         pts = [pt for poly in polys for pt in poly]
         if not pts:
@@ -516,25 +516,57 @@ class _Occ:
                           x1, y1, x2, y2))
             edges.append((poly, e))
 
-        def _within(x, y):
+        # Row scan: on lattice row b every cell shares y, so _point_in_poly's
+        # edge crossings x_int (the same float expression, evaluated only
+        # where its straddle test holds) are computed once per row. A cell is
+        # inside when an odd number t of crossings lie above its x, i.e.
+        # sorted cross[k-t-1] <= x < cross[k-t]: whole runs of cells, found
+        # by bisect on the row's (monotone) lattice x. Only cells inside an
+        # edge's thr-inflated x-bbox (and the row inside its y-bbox) can pass
+        # the distance test, so only those run it. The accept test is an OR
+        # over polygons and edges, so the cells are identical to the
+        # per-cell _within(x, y) this replaced.
+        a_lo = max(0, ia)
+        a_hi = min(self.nx, ib + 1)
+        if a_lo >= a_hi:
+            return
+        x0, y0, res, ny = self.x0, self.y0, self.res, self.ny
+        xv = [x0 + a * res for a in range(a_lo, a_hi)]
+        na = len(xv)
+        grids = self.grid if li is None else [self.grid[li]]
+        for b in range(max(0, ja), min(ny, jb + 1)):
+            y = y0 + b * res
+            hit = bytearray(na)
             for poly, e in edges:
-                if _point_in_poly(x, y, poly):
-                    return True
+                n = len(poly)
+                cross = []
+                j = n - 1
+                for i in range(n):
+                    xi, yi = poly[i]
+                    xj, yj = poly[j]
+                    if (yi > y) != (yj > y):
+                        cross.append((xj - xi) * (y - yi) / (yj - yi) + xi)
+                    j = i
+                cross.sort()
+                k = len(cross)
+                for t in range(1, k + 1, 2):
+                    lo = bisect_left(xv, cross[k - t - 1]) if k - t - 1 >= 0 else 0
+                    hi = bisect_left(xv, cross[k - t])
+                    if hi > lo:
+                        hit[lo:hi] = b'\x01' * (hi - lo)
                 for (bx0, bx1e, by0, by1e, x1, y1, x2, y2) in e:
-                    if x < bx0 or x > bx1e or y < by0 or y > by1e:
+                    if y < by0 or y > by1e:
                         continue
-                    if point_to_segment_distance(x, y, x1, y1, x2, y2) <= thr:
-                        return True
-            return False
-        for a in range(max(0, ia), min(self.nx, ib + 1)):
-            for b in range(max(0, ja), min(self.ny, jb + 1)):
-                x, y = self.xy(a, b)
-                if _within(x, y):
-                    if li is None:
-                        for k in range(self.nl):
-                            self.grid[k][a * self.ny + b] = 1
-                    else:
-                        self.grid[li][a * self.ny + b] = 1
+                    for i in range(bisect_left(xv, bx0), bisect_right(xv, bx1e)):
+                        if not hit[i] and \
+                                point_to_segment_distance(xv[i], y, x1, y1, x2, y2) <= thr:
+                            hit[i] = 1
+            i = hit.find(1)
+            while i >= 0:
+                idx = (a_lo + i) * ny + b
+                for g in grids:
+                    g[idx] = 1
+                i = hit.find(1, i + 1)
 
     def blocked(self, li, ix, iy):
         return self.grid[li][ix * self.ny + iy]
