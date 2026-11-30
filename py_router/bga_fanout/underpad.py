@@ -101,6 +101,43 @@ def _pad_extent(pad):
 _STEPS = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
 
 
+_REL_DISK_SPANS = {}
+
+
+def _rel_disk_spans(fx, fy, thr, rc):
+    """_Occ._disk_spans of a centre at sub-cell offset (fx, fy) from cell
+    (0, 0), unclipped: columns and rows within rc of it, [(da, db0, db1)].
+
+    Span edges are re-tested with the ORIGINAL per-cell predicate (identical
+    expression and evaluation order), so membership is bit-identical; the
+    sqrt only seeds them."""
+    spans = []
+    for a in range(-rc, rc + 1):
+        adx2 = (a - fx) ** 2
+        rem = thr - adx2
+        if rem < 0:
+            continue
+        half = rem ** 0.5
+        b0 = int(fy - half) - 1
+        b1 = int(fy + half) + 1
+        if b0 < -rc:
+            b0 = -rc
+        if b1 > rc:
+            b1 = rc
+        while b0 <= b1 and (a - fx) ** 2 + (b0 - fy) ** 2 > thr:
+            b0 += 1
+        while b1 >= b0 and (a - fx) ** 2 + (b1 - fy) ** 2 > thr:
+            b1 -= 1
+        if b0 > b1:
+            continue
+        while b0 - 1 >= -rc and (a - fx) ** 2 + (b0 - 1 - fy) ** 2 <= thr:
+            b0 -= 1
+        while b1 + 1 <= rc and (a - fx) ** 2 + (b1 + 1 - fy) ** 2 <= thr:
+            b1 += 1
+        spans.append((a, b0, b1))
+    return tuple(spans)
+
+
 class _Occ:
     """Layered occupancy grid over the BGA escape region.
 
@@ -200,46 +237,38 @@ class _Occ:
         cx, cy = int(fx), int(fy)
         rc = int(r / self.res) + 2
         thr = (r / self.res) ** 2
-        a0 = cx - rc
-        if a0 < 0:
-            a0 = 0
-        a1 = cx + rc
-        if a1 > self.nx - 1:
-            a1 = self.nx - 1
-        blo_lim = cy - rc
-        if blo_lim < 0:
-            blo_lim = 0
-        bhi_lim = cy + rc
-        if bhi_lim > self.ny - 1:
-            bhi_lim = self.ny - 1
+        # The spans depend on the centre only through its sub-cell offset:
+        # cx, cy are whole numbers and fx - cx is exact (Sterbenz), so
+        # (a - fx) == ((a - cx) - (fx - cx)) bit for bit and every predicate
+        # below is the same float in either frame. A BGA's balls share a few
+        # offsets, so one relative span list serves the whole field; only the
+        # translation and the grid clip run per call.
+        ox = fx - cx
+        oy = fy - cy
+        key = (ox, oy, thr, rc)
+        rel = _REL_DISK_SPANS.get(key)
+        if rel is None:
+            rel = _rel_disk_spans(ox, oy, thr, rc)
+            if len(_REL_DISK_SPANS) >= 100000:
+                _REL_DISK_SPANS.clear()
+            _REL_DISK_SPANS[key] = rel
+        nx1 = self.nx - 1
+        ny1 = self.ny - 1
+        if cx - rc >= 0 and cx + rc <= nx1 and cy - rc >= 0 and cy + rc <= ny1:
+            return [(cx + da, cy + b0, cy + b1) for da, b0, b1 in rel]
         spans = []
-        for a in range(a0, a1 + 1):
-            adx2 = (a - fx) ** 2
-            rem = thr - adx2
-            if rem < 0:
+        for da, db0, db1 in rel:
+            a = cx + da
+            if a < 0 or a > nx1:
                 continue
-            half = rem ** 0.5
-            b0 = int(fy - half) - 1
-            b1 = int(fy + half) + 1
-            if b0 < blo_lim:
-                b0 = blo_lim
-            if b1 > bhi_lim:
-                b1 = bhi_lim
-            # Edge-correct with the ORIGINAL predicate (identical expression
-            # and evaluation order) so membership is bit-identical.
-            while b0 <= b1 and (a - fx) ** 2 + (b0 - fy) ** 2 > thr:
-                b0 += 1
-            while b1 >= b0 and (a - fx) ** 2 + (b1 - fy) ** 2 > thr:
-                b1 -= 1
-            if b0 > b1:
-                continue
-            while b0 - 1 >= blo_lim and \
-                    (a - fx) ** 2 + (b0 - 1 - fy) ** 2 <= thr:
-                b0 -= 1
-            while b1 + 1 <= bhi_lim and \
-                    (a - fx) ** 2 + (b1 + 1 - fy) ** 2 <= thr:
-                b1 += 1
-            spans.append((a, b0, b1))
+            b0 = cy + db0
+            b1 = cy + db1
+            if b0 < 0:
+                b0 = 0
+            if b1 > ny1:
+                b1 = ny1
+            if b0 <= b1:
+                spans.append((a, b0, b1))
         return spans
 
     def _disk(self, x, y, r):
