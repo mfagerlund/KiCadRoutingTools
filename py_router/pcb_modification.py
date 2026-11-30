@@ -522,6 +522,32 @@ def _duplicate_connector(px: float, py: float, tx: float, ty: float,
     return False
 
 
+def _via_hole_floor(pcb_data, config) -> float:
+    """KICAD_HOLE_FLOOR: the copper-to-hole floor (mm) the post-route geometry
+    passes hold off a foreign via's DRILL, the router's own via keep-out
+    (obstacle_map `_via_track_expansion_per_layer`): the larger of the floor the
+    run installed and the board's declared one; 0.0 with the knob off. These
+    passes CHOOSE where new copper goes, so refusing a move only keeps the copper
+    the router laid. Without it the octolinear smoother collapsed staircases the
+    router kept off 0.7/0.4 via holes to 0.287 mm on a 0.3048 board (12
+    hole_clearance violations on one board)."""
+    import env_knobs
+    if not env_knobs.HOLE_FLOOR:
+        return 0.0
+    from hole_rule_routing import board_hole_floor
+    from obstacle_map import resolve_hole_clearance
+    return max(board_hole_floor(config) if config is not None else 0.0,
+               resolve_hole_clearance(pcb_data, config))
+
+
+def _clears_via_holes(pcb_data, net_id, x1, y1, x2, y2, layer, w, config, floor) -> bool:
+    """True when the segment holds every foreign via drill at `floor` and at the
+    board's .kicad_dru hole_clearance rules (`config.hole_rules`)."""
+    from single_ended_routing import _seg_foreign_via_hole_slack
+    return _seg_foreign_via_hole_slack(pcb_data, net_id, x1, y1, x2, y2, layer,
+                                       config=config, hole_floor=floor) >= w / 2.0 - 1e-4
+
+
 def _own_net_npth_hole_dist(pcb_data, net_id, x1, y1, x2, y2) -> float:
     """Distance from segment (x1,y1)-(x2,y2) to the drill of any SAME-net
     UNPLATED pad. inf when there is none.
@@ -5725,6 +5751,8 @@ def nudge_grazing_octolinear(results, pcb_data: PCBData, scope_net_ids=None,
                        for x, y in ((x1, y1), (x2, y2)))
         return True
 
+    _via_hole_floor_v = _via_hole_floor(pcb_data, config)
+
     def clears(x1, y1, x2, y2, layer, net_id, w):
         # Foreign VIAS must be checked too: grazes() fires on via proximity, so
         # omitting them here let a re-bend that fixed a pad graze land within
@@ -5740,6 +5768,8 @@ def nudge_grazing_octolinear(results, pcb_data: PCBData, scope_net_ids=None,
                                       base_clearance=eff, net_clearances=net_clearances, config=config, need=need) < need or
                 _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                       net_clearances=net_clearances, base_clearance=eff, config=config, need=need) < need):
+            return False
+        if not _clears_via_holes(pcb_data, net_id, x1, y1, x2, y2, layer, w, config, _via_hole_floor_v):
             return False
         # NPTH drill holes at the higher NPTH-to-track floor (#370 B2): the
         # copper terms above never see a copper-less hole, so a re-bend could
@@ -6179,6 +6209,8 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
     import os as _665os
     _665trace = bool(_665os.environ.get('KICAD_665_TRACE'))
 
+    _via_hole_floor_v = _via_hole_floor(pcb_data, config)
+
     def clears(x1, y1, x2, y2, layer, net_id, w):
         eff = pair_base(net_id, layer)
         # `config`: the class/type-scoped .kicad_dru rules (#1491, #1561, #1630) the router held
@@ -6192,6 +6224,8 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
         hd = _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
                                     base_clearance=npth_clr)  # #1038, per-hole #760
         if hd < npth_clr + w / 2.0 - 1e-4:
+            return False
+        if not _clears_via_holes(pcb_data, net_id, x1, y1, x2, y2, layer, w, config, _via_hole_floor_v):
             return False
         pd = _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                    base_clearance=eff, net_clearances=net_clearances,
@@ -7521,6 +7555,8 @@ def nudge_grazing_microshift(results, pcb_data: PCBData, scope_net_ids=None,
                        for x, y in ((x1, y1), (x2, y2)))
         return True
 
+    _via_hole_floor_v = _via_hole_floor(pcb_data, config)
+
     def clears(x1, y1, x2, y2, layer, net_id, w):
         eff = eff_clr(net_id)  # #436 own-net floor; foreign class excess folded in
         # `config`: the class/type-scoped .kicad_dru rules (#1491, #1561, #1630) the router held
@@ -7537,6 +7573,7 @@ def nudge_grazing_microshift(results, pcb_data: PCBData, scope_net_ids=None,
         hd = _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
                                     base_clearance=npth_clr)  # #760
         return (hd >= npth_clr + w / 2.0 - 1e-4 and
+                _clears_via_holes(pcb_data, net_id, x1, y1, x2, y2, layer, w, config, _via_hole_floor_v) and
                 edge_clears(x1, y1, x2, y2, w))
 
     def vk(x, y):

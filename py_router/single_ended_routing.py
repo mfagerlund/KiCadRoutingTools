@@ -1287,6 +1287,57 @@ def _foreign_hole_capsules(pcb_data):
     return cache[1]
 
 
+def _seg_foreign_via_hole_slack(pcb_data, net_id, x1, y1, x2, y2, layer,
+                                config=None, hole_floor: float = 0.0):
+    """Min over OTHER-net vias of (segment-to-via-centre distance - the reach the
+    board's hole rules demand from that via's DRILL), i.e. the room left for the
+    track's half width; 1e9 when no via binds. A caller rejects the segment when
+    the slack is below w/2.
+
+    Two sources set the reach, the router's own two (obstacle_map
+    `_via_track_expansion_per_layer`): a .kicad_dru hole_clearance rule
+    (`hole_rules`, #1853) and, with `hole_floor` > 0, the board's flat copper-to-
+    hole floor, drill/2 + hole_floor. The copper check (`_seg_foreign_via_dist`)
+    measures off the via's ring, which a 0.7/0.4 via at 0.127 clearance clears
+    0.1 mm closer to the hole than a 0.3048 floor allows."""
+    hr = getattr(config, 'hole_rules', None) if config is not None else None
+    if hole_floor <= 0 and hr is None:
+        return 1e9
+    nids, cx, cy, rad = _foreign_via_arrays(pcb_data)
+    if cx.size == 0:
+        return 1e9
+    R = _FOREIGN_PAD_WINDOW + max(hole_floor, 0.0)
+    mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    near = ((np.abs(cx - mx) <= R + abs(x2 - x1) / 2.0 + rad) &
+            (np.abs(cy - my) <= R + abs(y2 - y1) / 2.0 + rad) & (nids != net_id))
+    if not near.any():
+        return 1e9
+    from hole_rule_routing import via_track_reach
+    idx = np.nonzero(near)[0]
+    fcx, fcy = cx[idx], cy[idx]
+    dx, dy = x2 - x1, y2 - y1
+    l2 = dx * dx + dy * dy
+    if l2 <= 0.0:
+        d = np.hypot(fcx - x1, fcy - y1)
+    else:
+        tt = np.clip(((fcx - x1) * dx + (fcy - y1) * dy) / l2, 0.0, 1.0)
+        d = np.hypot(fcx - (x1 + tt * dx), fcy - (y1 + tt * dy))
+    best = 1e9
+    for k, i in enumerate(idx):
+        via = pcb_data.vias[int(i)]
+        drill = float(getattr(via, 'drill', 0.0) or 0.0)
+        if drill <= 0:
+            continue
+        reach = drill / 2.0 + hole_floor if hole_floor > 0 else 0.0
+        if hr is not None:
+            r2 = via_track_reach(config, via, layer, 0.0)
+            if r2 is not None:
+                reach = max(reach, r2)
+        if reach > 0:
+            best = min(best, float(d[k]) - reach)
+    return best
+
+
 def _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
                            base_clearance=None):
     """Min edge distance from a segment to any OTHER-net NPTH drill hole (the
