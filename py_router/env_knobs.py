@@ -90,6 +90,11 @@ def refresh() -> None:
     # for A/B.
     g['INRUN_FLOOR_SYNC'] = _s('KICAD_INRUN_FLOOR_SYNC', '1') != '0'
     g['NET_RESCUE'] = _s('KICAD_NET_RESCUE', '1') != '0'
+    # Rescue skip memo: a net whose rescue failed with nothing changed is
+    # not retried while every input it read (its copper, the copper/pads/
+    # zones around it, the config) is unchanged -- the retry would fail
+    # identically. =0 retries every time, for A/B.
+    g['RESCUE_SKIP_MEMO'] = _s('KICAD_RESCUE_SKIP_MEMO', '1') != '0'
     # #658 in-run river packing: pack each routed bus member's runs against
     # already-committed sibling runs at the copper choke point, BEFORE the
     # route becomes an obstacle -- the vacated lane is then free for every

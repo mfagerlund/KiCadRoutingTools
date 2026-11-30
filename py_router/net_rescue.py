@@ -1405,6 +1405,138 @@ def rescue_candidates(pcb_data, routed_results, single_ended_nets):
     return candidates + restores
 
 
+# ---------------------------------------------------------------------------
+# Rescue skip memo. One route run calls rescue_failed_nets once per
+# batch_route round and pass (12 passes on rp2350-pico2-bb48), and the same
+# hopeless nets came back each time: GPIO41's gap 1 failed with the same
+# 17,190 iterations in eight passes, and every retry paid the bare-ball
+# escape analysis, the fanout ladder and a fresh obstacle map per rung again.
+# The rescue of one net is a pure function of the copper it can see, the
+# config and the knobs, so a net whose last rescue changed NOTHING is skipped
+# while that input is unchanged: the retry would fail the same way. The key
+# hashes the net's own copper and pads (anywhere on the board), every pad of
+# a footprint that holds one of its pads (the fanout ladder reads the whole
+# array), all copper/pads/zones in their bounding box grown by
+# _SKIP_MEMO_MARGIN (gap windows reach at most RESCUE_MIN_WINDOW_HALF or
+# RESCUE_WINDOW_MARGIN past the gap end points, plus the window's item
+# margin and the keep-away band), the keep-outs, the pending cap moves, the
+# config, the net clearances and the env/defaults knobs. Only an unchanged
+# outcome is recorded; a hit replays it (unchanged list, rescue_failed event).
+# KICAD_RESCUE_SKIP_MEMO=0 turns it off.
+_SKIP_MEMO = {}
+_SKIP_MEMO_MAX = 4096
+_SKIP_MEMO_MARGIN = 15.0
+
+
+def reset_rescue_skip_memo():
+    """Forget every recorded unchanged outcome (tests, new boards)."""
+    _SKIP_MEMO.clear()
+
+
+def _knob_digest(module):
+    out = []
+    for k in sorted(vars(module)):
+        if k.isupper():
+            v = vars(module)[k]
+            if isinstance(v, (bool, int, float, str, type(None), tuple,
+                              frozenset)):
+                out.append((k, repr(v)))
+    return repr(out)
+
+
+def _skip_memo_static(pcb_data, config, net_clearances):
+    """Digest of the inputs shared by every candidate of one pass, or None
+    when the config cannot be fingerprinted (memo off for the pass)."""
+    import hashlib
+    import pickle
+    try:
+        cfg_bytes = pickle.dumps(config, protocol=4)
+    except Exception:                                  # noqa: BLE001
+        return None
+    h = hashlib.blake2b(digest_size=20)
+    h.update(cfg_bytes)
+    for part in (
+            repr(sorted((net_clearances or {}).items())),
+            repr(pcb_data.board_info),
+            repr(getattr(pcb_data, 'keepout_zones', None)),
+            repr(getattr(pcb_data, 'guide_paths', None)),
+            repr(getattr(pcb_data.board_info, 'keepouts', None)),
+            _knob_digest(env_knobs), _knob_digest(defaults)):
+        h.update(part.encode('utf-8', 'backslashreplace'))
+        h.update(b'\x00')
+    return h.digest()
+
+
+def _skip_memo_key(pcb_data, net_id, kind, num0, static):
+    import hashlib
+    own_pads = pcb_data.pads_by_net.get(net_id, [])
+    xs, ys = [], []
+    refs = set()
+    for p in own_pads:
+        xs.append(p.global_x)
+        ys.append(p.global_y)
+        refs.add(p.component_ref)
+    for s_ in pcb_data.segments:
+        if s_.net_id == net_id:
+            xs += (s_.start_x, s_.end_x)
+            ys += (s_.start_y, s_.end_y)
+    for v in pcb_data.vias:
+        if v.net_id == net_id:
+            xs.append(v.x)
+            ys.append(v.y)
+    fp_pads = []
+    for ref in sorted(refs):
+        fp = pcb_data.footprints.get(ref)
+        if fp is None:
+            continue
+        for p in fp.pads:
+            fp_pads.append(p)
+            xs.append(p.global_x)
+            ys.append(p.global_y)
+    if not xs:
+        return None
+    m = _SKIP_MEMO_MARGIN
+    x0, x1, y0, y1 = min(xs) - m, max(xs) + m, min(ys) - m, max(ys) + m
+
+    def _hit(ax, ay, bx, by, r):
+        return not (max(ax, bx) + r < x0 or min(ax, bx) - r > x1
+                    or max(ay, by) + r < y0 or min(ay, by) - r > y1)
+
+    h = hashlib.blake2b(static, digest_size=20)
+    h.update(repr((net_id, kind, num0)).encode())
+    for s_ in pcb_data.segments:
+        if s_.net_id == net_id or _hit(s_.start_x, s_.start_y, s_.end_x,
+                                       s_.end_y, s_.width):
+            h.update(repr(s_).encode('utf-8', 'backslashreplace'))
+    h.update(b'\x01')
+    for v in pcb_data.vias:
+        if v.net_id == net_id or _hit(v.x, v.y, v.x, v.y, v.size):
+            h.update(repr(v).encode('utf-8', 'backslashreplace'))
+    h.update(b'\x02')
+    for nid in sorted(pcb_data.pads_by_net):
+        for p in pcb_data.pads_by_net[nid]:
+            r = max(p.size_x, p.size_y)
+            if nid == net_id or _hit(p.global_x, p.global_y, p.global_x,
+                                     p.global_y, r):
+                h.update(repr(p).encode('utf-8', 'backslashreplace'))
+    h.update(b'\x03')
+    for p in fp_pads:
+        h.update(repr((p.component_ref, p.pad_number, p.net_id, p.global_x,
+                       p.global_y, p.size_x, p.size_y, p.rotation,
+                       p.layers)).encode())
+    h.update(b'\x04')
+    for z in pcb_data.zones:
+        pts = z.polygon or []
+        if z.net_id == net_id or not pts or _hit(
+                min(q[0] for q in pts), min(q[1] for q in pts),
+                max(q[0] for q in pts), max(q[1] for q in pts), 0.0):
+            h.update(repr(z).encode('utf-8', 'backslashreplace'))
+    h.update(b'\x05')
+    h.update(repr(getattr(pcb_data, '_pending_cap_moves', None)).encode(
+        'utf-8', 'backslashreplace'))
+    return h.digest()
+
+
 def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                        progress_callback=None, cancel_check=None):
     """Scoped fine-parameter rescue for every still-failed/partial net.
@@ -1447,6 +1579,9 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                'unchanged': [], 'pads_reconnected': 0, 'widths': {},
                'time': 0.0}
     pass_start = time.time()
+    _memo_static = (_skip_memo_static(pcb_data, config, net_clearances)
+                    if env_knobs.RESCUE_SKIP_MEMO else None)
+    _memo_skipped = 0
 
     for _cand_idx, (net_name, net_id, kind) in enumerate(candidates):
         if cancel_check and cancel_check():
@@ -1462,6 +1597,22 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
             # and accounting stays whatever the run already decided.
             continue
         summary['attempted'] += 1
+        _memo_key = (_skip_memo_key(pcb_data, net_id, kind, num0,
+                                    _memo_static)
+                     if _memo_static is not None else None)
+        _memo_hit = _SKIP_MEMO.get(_memo_key) if _memo_key else None
+        if _memo_hit is not None:
+            summary['unchanged'].append(net_name)
+            record_net_event(state, net_id, "rescue_failed",
+                             {"components": num0,
+                              "attempts": _memo_hit['attempts'],
+                              "time_s": round(time.time() - net_start, 2),
+                              "skipped": "unchanged input"})
+            _memo_skipped += 1
+            print(f"  Rescuing {net_name} ({kind}, {num0} disconnected "
+                  f"parts): skipped, input unchanged since its last failed "
+                  f"rescue")
+            continue
         print(f"  Rescuing {net_name} ({kind}, {num0} disconnected parts)")
 
         # #666 bare-ball escape rung: a stripped or never-fanned SMD ball
@@ -1973,6 +2124,10 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                           f"queued for post-write (#666)")
         elapsed = time.time() - net_start
         if not edge_results and not tap_results:
+            if _memo_key and not (cancel_check and cancel_check()):
+                if len(_SKIP_MEMO) >= _SKIP_MEMO_MAX:
+                    _SKIP_MEMO.clear()
+                _SKIP_MEMO[_memo_key] = {'attempts': attempts}
             summary['unchanged'].append(net_name)
             record_net_event(state, net_id, "rescue_failed",
                              {"components": num0, "attempts": attempts,
