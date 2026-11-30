@@ -2298,6 +2298,8 @@ def oracle_reconnect(board_file: str, net_names, config,
     from kicad_parser import parse_kicad_pcb, board_uses_name_nets
     from kicad_writer import generate_segment_sexpr, generate_via_sexpr
     from plane_region_connector import (build_base_obstacles,
+                                        extend_base_obstacles,
+                                        IncrementalBaseMap,
                                         route_plane_connection_wide)
     from sense_branch import join_link_end
 
@@ -2866,7 +2868,10 @@ def oracle_reconnect(board_file: str, net_names, config,
         # identical endpoints). Keyed on the copper counts so any route that
         # DOES land invalidates it; cleared on miss so only one map is ever
         # alive (these maps are hundreds of MB).
-        _obs_memo = {}
+        # A link that lands copper grows the board by 1-6 segments (and now
+        # and then a via), so the map is EXTENDED with that copper instead of
+        # rebuilt (kintex: 47 rebuilds x 0.16 s); see IncrementalBaseMap.
+        _base_memo = IncrementalBaseMap()
 
         for _w_idx, (net_name, (ax, ay, al, akind), (bx, by, bl, bkind)) \
                 in enumerate(work):
@@ -2930,19 +2935,19 @@ def oracle_reconnect(board_file: str, net_names, config,
             if force_raw:
                 print(f"    {net_name}: ({ax:.2f},{ay:.2f})"
                       f"<->({bx:.2f},{by:.2f})  retry with raw endpoints")
-            _obs_key = (net_id, len(pcb_data.segments), len(pcb_data.vias))
-            base_obstacles = _obs_memo.get(_obs_key)
-            if base_obstacles is None:
-                _obs_memo.clear()   # keep exactly one map alive
-                base_obstacles, _ = build_base_obstacles(
+            base_obstacles = _base_memo.get(
+                net_id, pcb_data,
+                lambda: build_base_obstacles(
                     exclude_net_ids={net_id},
                     routing_layers=routing_layers,
                     pcb_data=pcb_data,
                     config=config,
                     track_width=config.track_width,
                     track_via_clearance=track_via_clearance,
-                    hole_to_hole_clearance=hole_to_hole_clearance)
-                _obs_memo[_obs_key] = base_obstacles
+                    hole_to_hole_clearance=hole_to_hole_clearance)[0],
+                lambda obs, segs, vias: extend_base_obstacles(
+                    obs, segs, vias, {net_id}, routing_layers, config,
+                    config.track_width, hole_to_hole_clearance))
             net_vias = [(v.x, v.y) for v in pcb_data.vias
                         if v.net_id == net_id]
             # #479 reuse-audit gap 1: plated THT barrels are reusable layer

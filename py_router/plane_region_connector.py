@@ -3636,9 +3636,7 @@ def build_base_obstacles(
     # Via reuse is handled separately by snapping routes to existing vias
     via_centers_by_radius: Dict[int, List[Tuple[int, int]]] = {}
     for via in pcb_data.vias:
-        vdrill = via.drill if via.drill and via.drill > 0 else config.via_drill
-        r = max(1, coord.to_grid_dist_safe(
-            hole_to_hole_clearance + vdrill / 2 + config.via_drill / 2))
+        r = _base_via_hole_radius(via, coord, config, hole_to_hole_clearance)
         via_centers_by_radius.setdefault(r, []).append(coord.to_grid(via.x, via.y))
     for radius, centers in via_centers_by_radius.items():
         hole_circle_offsets = _precompute_circle_offsets(radius * radius)
@@ -3672,33 +3670,7 @@ def build_base_obstacles(
     for seg in pcb_data.segments:
         if seg.net_id in exclude_net_ids:
             continue
-        layer_idx = layer_map.get(seg.layer)
-        _gr = getattr(seg, 'graphic', False)    # #1931: a Graphic to a scoped rule
-        _seg_clr = config.layer_clearance(  # #498 (#434 cross-class)
-            seg.layer, config.obstacle_clearance(seg.net_id, graphic=_gr), seg.net_id,
-            graphic=_gr)
-        if layer_idx is None:
-            # Copper on a layer OUTSIDE routing_layers (repair joins route on
-            # the plane layers only): tracks cannot go there, but a repair
-            # via is a THROUGH via whose annulus spans the whole stack, so it
-            # must still respect it (audit H8; obstacle_map.py grew the same
-            # guard for butterstick DQ11). Stamp the via keep-out only.
-            if seg.layer.endswith('.Cu'):
-                via_seg_expansion_mm = (config.via_size / 2 + seg.width / 2
-                                        + _seg_clr + cushion)
-                _block_segment_via_obstacle(obstacles, seg, coord,
-                                            via_seg_expansion_mm)
-            continue
-        # #1135: the track stamp also takes the .kicad_dru track-to-track rule
-        # (#735, raise-only; the via stamp below does not -- it binds tracks)
-        seg_expansion_mm = (track_width / 2 + seg.width / 2
-                            + config.track_obstacle_clearance(seg.net_id, _seg_clr,
-                                                              graphic=_gr)
-                            + cushion)
-        _block_segment_obstacle(obstacles, seg, coord, layer_idx, seg_expansion_mm)
-        # Also block vias along this segment - must include segment width for proper clearance
-        via_seg_expansion_mm = config.via_size / 2 + seg.width / 2 + _seg_clr + cushion
-        _block_segment_via_obstacle(obstacles, seg, coord, via_seg_expansion_mm)
+        _stamp_base_segment(obstacles, seg, coord, layer_map, config, track_width, cushion)
 
     # Block pads from non-plane nets on their respective layers
     # (plane net pads are excluded here - they're anchors; other plane nets' pads
@@ -3851,6 +3823,135 @@ def build_base_obstacles(
             obstacles.add_blocked_vias_batch(cells)
 
     return obstacles, layer_map
+
+
+def _stamp_base_segment(obstacles, seg, coord, layer_map, config, track_width, cushion):
+    """build_base_obstacles' stamp of one foreign segment (track keep-out on its
+    routing layer, via keep-out along it). Shared with extend_base_obstacles."""
+    layer_idx = layer_map.get(seg.layer)
+    _gr = getattr(seg, 'graphic', False)    # #1931: a Graphic to a scoped rule
+    _seg_clr = config.layer_clearance(  # #498 (#434 cross-class)
+        seg.layer, config.obstacle_clearance(seg.net_id, graphic=_gr), seg.net_id,
+        graphic=_gr)
+    if layer_idx is None:
+        # Copper on a layer OUTSIDE routing_layers (repair joins route on
+        # the plane layers only): tracks cannot go there, but a repair
+        # via is a THROUGH via whose annulus spans the whole stack, so it
+        # must still respect it (audit H8; obstacle_map.py grew the same
+        # guard for butterstick DQ11). Stamp the via keep-out only.
+        if seg.layer.endswith('.Cu'):
+            via_seg_expansion_mm = (config.via_size / 2 + seg.width / 2
+                                    + _seg_clr + cushion)
+            _block_segment_via_obstacle(obstacles, seg, coord,
+                                        via_seg_expansion_mm)
+        return
+    # #1135: the track stamp also takes the .kicad_dru track-to-track rule
+    # (#735, raise-only; the via stamp below does not -- it binds tracks)
+    seg_expansion_mm = (track_width / 2 + seg.width / 2
+                        + config.track_obstacle_clearance(seg.net_id, _seg_clr,
+                                                          graphic=_gr)
+                        + cushion)
+    _block_segment_obstacle(obstacles, seg, coord, layer_idx, seg_expansion_mm)
+    # Also block vias along this segment - must include segment width for proper clearance
+    via_seg_expansion_mm = config.via_size / 2 + seg.width / 2 + _seg_clr + cushion
+    _block_segment_via_obstacle(obstacles, seg, coord, via_seg_expansion_mm)
+
+
+def _base_via_hole_radius(via, coord, config, hole_to_hole_clearance):
+    """Grid radius of build_base_obstacles' hole-to-hole via keep-out around an
+    existing via (every net). Shared with extend_base_obstacles."""
+    vdrill = via.drill if via.drill and via.drill > 0 else config.via_drill
+    return max(1, coord.to_grid_dist_safe(
+        hole_to_hole_clearance + vdrill / 2 + config.via_drill / 2))
+
+
+def extend_base_obstacles(obstacles, new_segments, new_vias, exclude_net_ids,
+                          routing_layers, config, track_width,
+                          hole_to_hole_clearance=0.3) -> bool:
+    """Stamp copper ADDED since `obstacles` was built by build_base_obstacles
+    with the same arguments, so the result equals a fresh build on the grown
+    board. Every add is a per-cell refcount increment, so the order and the
+    batching do not matter.
+
+    Returns False (map untouched) when the delta needs a full build: a new
+    foreign via (its proximity costs are not split-safe) or an area-clearance
+    composition. The caller guarantees nothing was removed or changed and
+    that no excluded net has a protected sense branch (#1279 stamps them).
+    """
+    if getattr(config, 'area_clearance', None):
+        return False
+    if any(v.net_id not in exclude_net_ids for v in new_vias):
+        return False
+    coord = GridCoord(config.grid_step)
+    cushion = config.grid_step / 2
+    layer_map = {layer: idx for idx, layer in enumerate(routing_layers)}
+    for via in new_vias:
+        r = _base_via_hole_radius(via, coord, config, hole_to_hole_clearance)
+        _batch_block_circles_via(obstacles, [coord.to_grid(via.x, via.y)],
+                                 _precompute_circle_offsets(r * r))
+    for seg in new_segments:
+        if seg.net_id in exclude_net_ids:
+            continue
+        _stamp_base_segment(obstacles, seg, coord, layer_map, config, track_width, cushion)
+    return True
+
+
+def _seg_value(seg):
+    return (seg.start_x, seg.start_y, seg.end_x, seg.end_y, seg.width, seg.layer,
+            seg.net_id, getattr(seg, 'graphic', False))
+
+
+def _via_value(via):
+    return (via.x, via.y, via.size, via.drill, tuple(via.layers or ()), via.net_id)
+
+
+class IncrementalBaseMap:
+    """One live base obstacle map for one net on one board object, kept current
+    as copper lands (oracle_reconnect's per-link map).
+
+    get() returns the map for `pcb_data` NOW. When the board only GREW since the
+    last call (the old segments and vias are a value prefix of the new ones),
+    the cached map is extended with the new copper (`extend`, which returns
+    False when it cannot do that exactly); anything else -- another net,
+    another board object, a removed or edited item, a protected sense branch of
+    the net (#1279 stamps those from the net's own copper), or
+    KICAD_ORACLE_BASE_INCREMENTAL=0 -- rebuilds it with `build`. The map is
+    mutated in place, so callers must clone it (route_plane_connection_wide
+    does, clone_fresh) and must not keep it across get() calls.
+    """
+
+    def __init__(self):
+        self.key = None
+        self.board = None
+        self.obstacles = None
+        self.segs = None
+        self.vias = None
+        self.builds = 0
+        self.extends = 0
+
+    def get(self, net_id, pcb_data, build, extend):
+        import env_knobs
+        from sense_branch import protected_branches
+        segs = [_seg_value(s) for s in pcb_data.segments]
+        vias = [_via_value(v) for v in pcb_data.vias]
+        if (self.key == net_id and self.board is pcb_data
+                and segs == self.segs and vias == self.vias):
+            return self.obstacles
+        if (env_knobs.ORACLE_BASE_INCREMENTAL and self.key == net_id
+                and self.board is pcb_data
+                and len(segs) >= len(self.segs) and len(vias) >= len(self.vias)
+                and segs[:len(self.segs)] == self.segs
+                and vias[:len(self.vias)] == self.vias
+                and not protected_branches(pcb_data, net_id)
+                and extend(self.obstacles, pcb_data.segments[len(self.segs):],
+                           pcb_data.vias[len(self.vias):])):
+            self.extends += 1
+        else:
+            self.obstacles = None   # keep exactly one map alive
+            self.obstacles = build()
+            self.builds += 1
+        self.key, self.board, self.segs, self.vias = net_id, pcb_data, segs, vias
+        return self.obstacles
 
 
 def add_route_to_obstacles(
