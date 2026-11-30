@@ -705,6 +705,7 @@ def _trace_real_island(start, net_id, layer, pcb_data, zone_polys, margin,
     identical BFS to the identical set. A capped trace depends on BFS order
     from its own seed, so it is never reused.
     """
+    from bisect import bisect_right
     from collections import deque
     from check_drc import point_to_pad_distance
 
@@ -760,11 +761,77 @@ def _trace_real_island(start, net_id, layer, pcb_data, zone_polys, margin,
         if cache is not None:
             cache[('buckets', _ckey)] = buckets
 
+    # Scanline memo for the outline test: _pip_indexed(x, y, ix) is the
+    # parity of the edges in y's bucket that straddle y and whose crossing
+    # abscissa (computed term for term as there) exceeds x. Per (outline, y)
+    # those crossings are fixed, so they are computed once, sorted, and each
+    # probe counts the ones above x by bisection -- the identical boolean,
+    # not an approximation. A trace probes only a few rows (y, y +- margin
+    # per grid row), so the memo turns ~4M edge scans into a few thousand.
+    _rows = [{} for _ in idxs]
+
+    def _row(i, y):
+        r = _rows[i].get(y)
+        if r is None:
+            ix = idxs[i]
+            if ix is None:
+                r = False
+            else:
+                miny, maxy, bh, ebuckets = ix
+                if y < miny or y >= maxy:
+                    r = False
+                else:
+                    k = int((y - miny) / bh)
+                    if k < 0:
+                        k = 0
+                    elif k >= len(ebuckets):
+                        k = len(ebuckets) - 1
+                    r = sorted((xj - xi) * (y - yi) / (yj - yi) + xi
+                               for xi, yi, xj, yj in ebuckets[k]
+                               if (yi > y) != (yj > y))
+            _rows[i][y] = r
+        return r
+
+    def _odd(r, x):
+        return r is not False and (len(r) - bisect_right(r, x)) & 1 == 1
+
+    def _disc_in(i, x, y):
+        # all five probes of the margin disc inside outline i
+        rows = _rows[i]
+        r = rows.get(y)
+        if r is None:
+            r = _row(i, y)
+        if r is False:
+            return False
+        n = len(r)
+        a = bisect_right(r, x - margin)
+        if (n - a) & 1 == 0:
+            return False
+        # x - margin <= x <= x + margin: equal counts at both ends pin the
+        # middle (bisect is monotone), so one compare settles all three.
+        if bisect_right(r, x + margin) != a:
+            if (n - bisect_right(r, x + margin)) & 1 == 0 \
+                    or (n - bisect_right(r, x)) & 1 == 0:
+                return False
+        yu = y + margin
+        ru = rows.get(yu)
+        if ru is None:
+            ru = _row(i, yu)
+        if not _odd(ru, x):
+            return False
+        yd = y - margin
+        rd = rows.get(yd)
+        if rd is None:
+            rd = _row(i, yd)
+        return _odd(rd, x)
+
+    _nidx = range(len(idxs))
+
     def clear(x, y):
-        probes = ((x, y), (x + margin, y), (x - margin, y),
-                  (x, y + margin), (x, y - margin))
-        if not any(all(_pip_indexed(px, py, ix) for px, py in probes)
-                   for ix in idxs):
+        for i in _nidx:
+            if _disc_in(i, x, y):
+                break
+        else:
             return False
         for obj in buckets.get((int(x), int(y)), ()):
             if obj[0] == 'c':
@@ -839,13 +906,26 @@ def _island_seed_points(cells, step, pcb_data, net_id, layer,
     filtered to the NPTH-to-track fab floor at `track_half` (#390) -- zone
     fill lawfully sits closer to a no-copper hole than track copper may.
     Existing vias/pads/track-ends are kept as-is: they are already copper."""
-    from plane_region_connector import npth_floor_ok
+    from plane_region_connector import _npth_holes
+    from obstacle_map import resolve_hole_clearance
+    import routing_defaults as defaults
 
     def inside(x, y):
         return (round(x / step), round(y / step)) in cells
 
+    # npth_floor_ok, with its board floor resolved ONCE per call: resolving
+    # it stats the project file each time, which was most of this function's
+    # cost when it ran per fill cell. Same comparison, same arithmetic.
+    _floor = max(defaults.NPTH_TO_TRACK_CLEARANCE,
+                 resolve_hole_clearance(pcb_data, None)) + track_half
+    _holes = [(hx, hy, hdia / 2.0 + _floor)
+              for hx, hy, hdia in _npth_holes(pcb_data)]
+
     def floor_ok(x, y):
-        return npth_floor_ok(x, y, pcb_data, track_half)
+        for hx, hy, lim in _holes:
+            if math.hypot(x - hx, y - hy) < lim:
+                return False
+        return True
     pts = []
     for v in pcb_data.vias:
         if v.net_id == net_id and inside(v.x, v.y):
