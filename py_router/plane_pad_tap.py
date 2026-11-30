@@ -22,6 +22,7 @@ from routing_utils import stored_value
 import copy
 import math
 import os
+import dataclasses
 from collections import OrderedDict
 from dataclasses import dataclass, replace, field
 from typing import List, Dict, Optional, Tuple, Set
@@ -46,6 +47,7 @@ from routing_defaults import (
     FINE_TAP_SEARCH_RADIUS,
 )
 from list_nets import fab_floors
+from design_rules import DesignRules
 
 _DIST_TOL = 1e-3                  # mm - tolerance so exactly-0.65mm pitch qualifies
 
@@ -521,6 +523,45 @@ _TAP_MAP_CACHE_SIZE = int(os.environ.get('KRT_TAP_MAP_CACHE', '96'))
 _SCALARS = (int, float, str, bool, type(None))
 
 
+# The config part of a memo key. repr(config) costs ~2.5 MB of text per call on
+# a board with many rule-area keep-outs, nearly all of it rules.net_keepouts.
+# The key is the same per-field reprs (so equal keys still mean equal reprs),
+# except that the keep-out list's repr is kept per list object: every writer
+# rebinds rules.net_keepouts to a new list, none edits one in place.
+_KEEPOUTS_REPR: tuple = (None, 0, '')
+
+
+def _keepouts_repr(ko) -> str:
+    global _KEEPOUTS_REPR
+    held, n, r = _KEEPOUTS_REPR
+    if held is not ko or n != len(ko):
+        r = repr(ko)
+        _KEEPOUTS_REPR = (ko, len(ko), r)   # holds ko, so its id stays unique
+    return r
+
+
+def _fields_key(obj, special) -> tuple:
+    out = [type(obj).__qualname__]
+    for f in dataclasses.fields(obj):
+        if not f.repr:
+            continue
+        v = getattr(obj, f.name)
+        fn = special.get(f.name)
+        out.append((f.name, fn(v) if fn is not None else repr(v)))
+    return tuple(out)
+
+
+def _config_key(config):
+    rules = getattr(config, 'rules', None)
+    if type(config) is not GridRouteConfig or type(rules) is not DesignRules:
+        return repr(config)
+    return _fields_key(config, {'rules': _rules_key})
+
+
+def _rules_key(rules):
+    return _fields_key(rules, {'net_keepouts': _keepouts_repr})
+
+
 def _attr_key(v, parent_v, refs):
     """Key for one window attribute. A value the window shares with the parent
     board keys on identity and size; a list the window rebuilt (filtered) keys
@@ -579,7 +620,7 @@ def _memo_window_build(parent: PCBData, builder, wkey, local: PCBData, config,
     cache = parent.__dict__.get('_tap_map_cache')
     if cache is None:
         cache = parent.__dict__['_tap_map_cache'] = OrderedDict()
-    key = (builder.__name__, wkey[0], repr(config), net_id, args,
+    key = (builder.__name__, wkey[0], _config_key(config), net_id, args,
            tuple(sorted(kwargs.items())))
     hit = cache.get(key)
     if hit is not None:
