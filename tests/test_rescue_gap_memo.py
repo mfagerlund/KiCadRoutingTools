@@ -90,6 +90,8 @@ def test_off_and_check_modes(monkeypatch):
     _try(pcb)
     res, st = _try(pcb)          # a hit is searched anyway and verified
     assert res is None and st.get('searches', 0) > 0 and not st.get('memo')
+    assert st.get('memo_checked')
+    assert 'memo hit' in net_rescue._gap_line(1, 1, _gap(pcb), 'no route', st, 0.0)
     s = net_rescue._GAP_MEMO_STATS
     assert s['hits'] == 1 and s['checked'] == 1 and s['mismatches'] == 0
 

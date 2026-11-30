@@ -745,7 +745,8 @@ def _gap_line(k, n, gap, outcome, stats, secs):
     return (f"    gap {k}/{n} ({ax:.3f}, {ay:.3f}) -> ({bx:.3f}, {by:.3f}), "
             f"{d:.2f} mm: {outcome}; {stats.get('searches', 0)} search(es), "
             f"{stats.get('iterations', 0)} iterations, {secs:.1f}s"
-            f"{' (failed before on these inputs: memo skip)' if stats.get('memo') else ''}")
+            f"{' (failed before on these inputs: memo skip)' if stats.get('memo') else ''}"
+            f"{' (memo hit, searched to check)' if stats.get('memo_checked') else ''}")
 
 
 # Gap-rescue failure memo. The same hopeless gaps come back in every rescue
@@ -886,6 +887,8 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
             if stats is not None:
                 stats['memo'] = True
             return None, None
+        if stats is not None:
+            stats['memo_checked'] = True
     out = _attempt_edge_rungs(pcb_data, net_id, gap, config, net_clearances,
                               strict_endpoints, island_points, endpoints,
                               stats, window, cx, cy, half, fine_grid)
