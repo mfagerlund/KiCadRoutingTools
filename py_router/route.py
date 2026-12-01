@@ -1640,7 +1640,7 @@ def _late_strict_collapse1063(pcb_data, output_file, return_results, results_dat
                 board.vias = list(pcb_data.vias)
         elif output_file and os.path.isfile(output_file):
             from kicad_parser import parse_kicad_pcb as _pk1063
-            board = _pk1063(output_file)
+            board = __import__('inmem_check').late_parse('1063', output_file, _pk1063)
         else:
             return 0, 0
         name_of = {nid: n.name for nid, n in board.nets.items()}
@@ -1834,7 +1834,7 @@ def _late_soft_joint_bridge984(pcb_data, output_file, return_results,
             board.vias = [v for _l in vias_by_net.values() for v in _l]
         elif output_file and os.path.isfile(output_file):
             from kicad_parser import parse_kicad_pcb as _pk984
-            board = _pk984(output_file)
+            board = __import__('inmem_check').late_parse('984', output_file, _pk984)
         else:
             return 0
         names = set(scope_names)
@@ -1906,7 +1906,7 @@ def _late_dangling_via_sweep1166(pcb_data, output_file, return_results,
                 board.vias = list(pcb_data.vias)
         elif output_file and os.path.isfile(output_file):
             from kicad_parser import parse_kicad_pcb as _pk1166
-            board = _pk1166(output_file)
+            board = __import__('inmem_check').late_parse('1166', output_file, _pk1166)
             # the run's net-filtered keep-outs, which the weld's keep-out
             # gate reads (#1784); the GUI's copy of pcb_data carries them
             if getattr(pcb_data, '_net_keepouts', None):
@@ -2037,7 +2037,7 @@ def _late_stacked_dedup162(pcb_data, output_file, return_results, results_data,
                 board.vias = list(pcb_data.vias)
         elif output_file and os.path.isfile(output_file):
             from kicad_parser import parse_kicad_pcb as _pk162
-            board = _pk162(output_file)
+            board = __import__('inmem_check').late_parse('162', output_file, _pk162)
         else:
             return 0
         name_of = {nid: n.name for nid, n in board.nets.items()}
@@ -2157,7 +2157,7 @@ def _late_kicad_dangling_split1217(pcb_data, output_file, return_results,
                 board.vias = list(pcb_data.vias)
         elif output_file and os.path.isfile(output_file):
             from kicad_parser import parse_kicad_pcb as _pk1217
-            board = _pk1217(output_file)
+            board = __import__('inmem_check').late_parse('1217', output_file, _pk1217)
         else:
             return 0
         name_of = {nid: n.name for nid, n in board.nets.items()}
@@ -2278,7 +2278,7 @@ def _late_area_edge_split1843(pcb_data, output_file, return_results,
                 board.vias = list(pcb_data.vias)
         elif output_file and os.path.isfile(output_file):
             from kicad_parser import parse_kicad_pcb as _pk1843
-            board = _pk1843(output_file)
+            board = __import__('inmem_check').late_parse('1843', output_file, _pk1843)
         else:
             return 0
         name_of = {nid: n.name for nid, n in board.nets.items()}
@@ -2429,7 +2429,7 @@ def _late_orphan_sweep659(pcb_data, output_file, return_results, results_data,
             # it, and strip what the sweep condemns from the file text (the
             # oracle's own debris pass works the same way).
             from kicad_parser import parse_kicad_pcb as _pk
-            _pcb = _pk(output_file)
+            _pcb = __import__('inmem_check').late_parse('659', output_file, _pk)
             _n, _s, _strip, _vstrip, _nv = _roi659([], _pcb, _scope(_pcb))
             if _n and (_strip or _vstrip):
                 _s, _nv = _strip_written_copper(
@@ -2496,7 +2496,7 @@ def _late_finished_dead_end_sweep1525(pcb_data, output_file, return_results,
                 [x for _l in vias_by_net.values() for x in _l])
         elif output_file and os.path.isfile(output_file):
             from kicad_parser import parse_kicad_pcb as _pk1525
-            board = _pk1525(output_file)
+            board = __import__('inmem_check').late_parse('1525', output_file, _pk1525)
         else:
             return set()
         name_of = {nid: n.name for nid, n in board.nets.items()}
@@ -7773,6 +7773,26 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # in-memory contract checked before the write.
             verify_written_file_parity(output_file, pcb_data, sweep_scope_ids,
                                        label=' route')
+            import inmem_check as _imc
+            if _imc.enabled():
+                _imc_disk = parse_kicad_pcb(output_file)
+                _imc_scope = {pcb_data.nets[_n].name for _n in sweep_scope_ids
+                              if _n in pcb_data.nets}
+                _imc.report('write: pcb_data (scoped)', pcb_data, _imc_disk,
+                            _imc_scope)
+                _imc.report('write: pcb_data (all)', pcb_data, _imc_disk)
+                _imc_rd = {'segments_to_remove': dead_end_input_segments,
+                           'vias_to_remove': stale_input_vias,
+                           'results': results,
+                           'all_swap_segments': all_swap_segments,
+                           'all_swap_vias': all_swap_vias}
+                _imc_wm = _imc.write_model(_orig_seg_by_net, _orig_via_by_net,
+                                           _imc_rd)
+                _imc.report('write: write-model (all)',
+                            _imc.board_from(pcb_data, *_imc_wm), _imc_disk)
+                _imc.report('write: write-model (scoped)',
+                            _imc.board_from(pcb_data, *_imc_wm), _imc_disk,
+                            _imc_scope)
             # ...and ACT on it, unconditionally. The audit above is gated on
             # KICAD_BOARD_LEDGER and only REPORTS -- it printed
             # "FAILED: 8/333 net(s) differ" on this very board while the run

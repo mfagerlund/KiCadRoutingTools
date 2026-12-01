@@ -2915,6 +2915,15 @@ def _repair_planes_all(
                               exclude_net_ids=(ripped_net_ids + partial_ids
                                                + inplace_reconnected_ids))
                 _links = None
+                import inmem_check as _imc
+                if _imc.enabled():
+                    from kicad_parser import parse_kicad_pcb as _pkimc
+                    _imc_disk = _pkimc(_tmp.name)
+                    _imc_sc = {pcb_data.nets[g].name for g in unique_nets
+                               if g in pcb_data.nets}
+                    _imc.report('gate: pcb_data (gate nets)', pcb_data,
+                                _imc_disk, _imc_sc)
+                    _imc.report('gate: pcb_data (all)', pcb_data, _imc_disk)
                 # DETERMINISTIC gate source (#490): kicad-cli DRC's threaded
                 # connectivity gives different link reports run-to-run on
                 # marginal boards, and the gate's verdicts steer RIP
