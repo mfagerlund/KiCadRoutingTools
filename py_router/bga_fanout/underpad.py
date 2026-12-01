@@ -206,6 +206,31 @@ def _seg_row_slice(x1, y1, x2, y2, y, R):
     return (lo, hi) if hi >= lo else None
 
 
+# Span memo shared by every _Occ on the same lattice (origin, extent, res, size,
+# CELL_EPS): the column spans of a capsule, ring or polygon keep-out are a pure
+# function of the lattice and the shape, so a later grid over the same window
+# reuses them. The under-pad shrink rescue rebuilds the whole BGA window for
+# every one-ball attempt while only a few tracks changed since the last
+# (stm32h7: grid build 86% of its time); nominal and rescue runs at one rung
+# share keep radii. Bounded: a lattice's memo is cleared at _SPAN_MEMO_MAX
+# entries, and only the _SPAN_LATTICES most recent lattices are kept.
+_SPAN_MEMOS = {}
+_SPAN_MEMO_MAX = 200000
+_SPAN_LATTICES = 4
+
+
+def _lattice_memo(key):
+    m = _SPAN_MEMOS.pop(key, None)
+    if m is None:
+        m = {}
+        while len(_SPAN_MEMOS) >= _SPAN_LATTICES:
+            del _SPAN_MEMOS[next(iter(_SPAN_MEMOS))]
+    elif len(m) >= _SPAN_MEMO_MAX:
+        m.clear()
+    _SPAN_MEMOS[key] = m
+    return m
+
+
 class _Occ:
     """Layered occupancy grid over the BGA escape region.
 
@@ -248,6 +273,19 @@ class _Occ:
         # ball's home exemption lifts `grid`, and must not lift these past
         # the copper KiCad lets reach the edge (see edge_cell).
         self.edge = None
+        self._memo_key = None
+        self._memo = None
+
+    def span_memo(self):
+        """The shared span memo of this lattice (see _SPAN_MEMOS). CELL_EPS
+        is part of the key: the engine raises it on a joint grid after
+        construction, and `cell` (block_poly's bounds) reads it."""
+        key = (self.x0, self.y0, self.x1, self.y1, self.res, self.nx, self.ny,
+               self.CELL_EPS)
+        if key != self._memo_key:
+            self._memo_key = key
+            self._memo = _lattice_memo(key)
+        return self._memo
 
     # The lattice is a NODE lattice: cell (ix, iy) is the point
     # x0 + ix*res (see `xy`), and a coordinate is quantised by truncation.
@@ -443,6 +481,16 @@ class _Occ:
                 self.grid[li][s + b0:s + b1 + 1] = run
 
     def _capsule_spans(self, p, q, r):
+        """_capsule_spans_raw through the lattice's span memo. The list is
+        shared: callers iterate it, never change it."""
+        key = ('c', p[0], p[1], q[0], q[1], r)
+        memo = self.span_memo()
+        spans = memo.get(key)
+        if spans is None:
+            spans = memo[key] = self._capsule_spans_raw(p, q, r)
+        return spans
+
+    def _capsule_spans_raw(self, p, q, r):
         """Column spans of the CAPSULE: every cell within `r` of segment p-q,
         in one pass instead of sampling ~25 disks along it and merging.
 
@@ -572,12 +620,17 @@ class _Occ:
         0.131% of the cells genuinely within r (the scallops between sample
         disks), so this is both faster and closer to the real predicate.
         """
+        key = ('s', p[0], p[1], q[0], q[1], r)
+        memo = self.span_memo()
+        runs = memo.get(key)
+        if runs is None:
+            ny = self.ny
+            runs = memo[key] = [(a * ny + b0, a * ny + b1 + 1, b1 - b0 + 1)
+                                for a, b0, b1 in self._capsule_spans(p, q, r)]
         g = self.grid[li]
-        ny = self.ny
         ones = self._ones
-        for a, b0, b1 in self._capsule_spans(p, q, r):
-            s = a * ny
-            g[s + b0:s + b1 + 1] = ones[:b1 - b0 + 1]
+        for s0, s1, n in runs:
+            g[s0:s1] = ones[:n]
 
     def block_poly(self, polys, r, li=None):
         """Keep-out for a custom pad's REAL polygon copper: block every cell
@@ -605,11 +658,30 @@ class _Occ:
         polygons and edges; hit runs are written as one strided slice per
         grid. Measured on stm32h7 rescue fanouts (462 real calls, 1.0M
         cells): 3.8x, cell-identical."""
+        key = ('p', tuple(tuple(map(tuple, poly)) for poly in polys), r)
+        memo = self.span_memo()
+        runs = memo.get(key)
+        if runs is None:
+            runs = memo[key] = self._poly_runs(polys, r)
+        if not runs:
+            return
+        ny = self.ny
+        ones = self._ones
+        grids = self.grid if li is None else [self.grid[li]]
+        for s, n in runs:
+            run = ones[:n] if n <= ny else b'\x01' * n
+            for g in grids:
+                g[s:s + (n - 1) * ny + 1:ny] = run
+
+    def _poly_runs(self, polys, r):
+        """block_poly's cells as row runs [(start index, length)], each a
+        stride-ny slice of a layer grid."""
         from bisect import bisect_left, bisect_right
         from geometry_utils import point_to_segment_distance
+        runs = []
         pts = [pt for poly in polys for pt in poly]
         if not pts:
-            return
+            return runs
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
         ia, ja = self.cell(min(xs) - r, min(ys) - r)
@@ -631,12 +703,11 @@ class _Occ:
         a_lo = max(0, ia)
         a_hi = min(self.nx, ib + 1)
         if a_lo >= a_hi:
-            return
+            return runs
         x0, y0, res, ny = self.x0, self.y0, self.res, self.ny
         xv = [x0 + a * res for a in range(a_lo, a_hi)]
         na = len(xv)
         ones = b'\x01' * na
-        grids = self.grid if li is None else [self.grid[li]]
         for b in range(max(0, ja), min(ny, jb + 1)):
             y = y0 + b * res
             hit = bytearray(na)
@@ -700,11 +771,9 @@ class _Occ:
                 j = hit.find(0, i + 1)
                 if j < 0:
                     j = na
-                s = (a_lo + i) * ny + b
-                run = ones[:j - i]
-                for g in grids:
-                    g[s:s + (j - i - 1) * ny + 1:ny] = run
+                runs.append(((a_lo + i) * ny + b, j - i))
                 i = hit.find(1, j + 1) if j < na else -1
+        return runs
 
     def blocked(self, li, ix, iy):
         return self.grid[li][ix * self.ny + iy]
@@ -740,6 +809,16 @@ class _Occ:
         return bool(t) and (net_id is None or net_id not in self.owned_nets[t])
 
     def ring_spans(self, ring):
+        """_ring_spans_raw through the lattice's span memo; shared, never
+        change it."""
+        key = ('r', tuple(map(tuple, ring)))
+        memo = self.span_memo()
+        spans = memo.get(key)
+        if spans is None:
+            spans = memo[key] = self._ring_spans_raw(ring)
+        return spans
+
+    def _ring_spans_raw(self, ring):
         """Column spans of the lattice points inside `ring`, by even-odd."""
         n = len(ring)
         xs = [p[0] for p in ring]
@@ -764,7 +843,7 @@ class _Occ:
 
     def ring_keep_spans(self, ring, r):
         """Column spans of every cell inside `ring` or within r of it."""
-        spans = self.ring_spans(ring)
+        spans = list(self.ring_spans(ring))
         n = len(ring)
         for i in range(n):
             p, q = ring[i], ring[(i + 1) % n]
@@ -826,17 +905,22 @@ class _Occ:
         e |= off
 
     def mark_soft_layer(self, li, x, y, r, net_id):
+        # The cells of _disk, column run by column run, in its order (the
+        # owner dict's insertion order is unchanged).
         g = self.soft[li]
         ny = self.ny
-        for a, b in self._disk(x, y, r):
-            idx = a * ny + b
-            g[idx] = 1
-            key = (li, idx)
-            owner = self.soft_owner.get(key)
-            if owner is None:
-                self.soft_owner[key] = net_id
-            elif owner != net_id:
-                self.soft_owner[key] = -1
+        ones = self._ones
+        so = self.soft_owner
+        for a, b0, b1 in self._disk_spans(x, y, r):
+            s = a * ny
+            g[s + b0:s + b1 + 1] = ones[:b1 - b0 + 1]
+            for idx in range(s + b0, s + b1 + 1):
+                key = (li, idx)
+                owner = so.get(key)
+                if owner is None:
+                    so[key] = net_id
+                elif owner != net_id:
+                    so[key] = -1
         self.has_soft = True
 
     def soft_foreign(self, li, ix, iy, net_id):
