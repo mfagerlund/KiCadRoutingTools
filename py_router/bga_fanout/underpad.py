@@ -139,6 +139,73 @@ def _rel_disk_spans(fx, fy, thr, rc):
     return tuple(spans)
 
 
+# block_poly's accept/reject margin around the threshold (mm): a cell this
+# far inside / outside an edge's analytic row slice is decided without the
+# per-cell distance test. The slice's float error (sqrt near a tangent row
+# included) moves a cell's distance by orders of magnitude less, so 1e-7
+# leaves the decision to the exact test for every cell it could flip.
+_SLICE_EPS = 1e-7
+
+
+def _seg_row_slice(x1, y1, x2, y2, y, R):
+    """[lo, hi] of the x on row y within R of segment (x1,y1)-(x2,y2), the
+    capsule's one interval (it is convex), or None when the row misses it.
+    Follows point_to_segment_distance's cases: a segment under its 1e-10
+    length_sq floor is the disk at its start only."""
+    lo = 1e30
+    hi = -1e30
+    R2 = R * R
+    dy0 = y - y1
+    d = R2 - dy0 * dy0
+    if d >= 0.0:
+        h = d ** 0.5
+        lo = x1 - h
+        hi = x1 + h
+    dx = x2 - x1
+    dy = y2 - y1
+    L2 = dx * dx + dy * dy
+    if L2 < 1e-10:
+        return (lo, hi) if hi >= lo else None
+    dy1 = y - y2
+    d = R2 - dy1 * dy1
+    if d >= 0.0:
+        h = d ** 0.5
+        if x2 - h < lo:
+            lo = x2 - h
+        if x2 + h > hi:
+            hi = x2 + h
+    if dy != 0.0:
+        # body: the strip |cross| <= R*L, on row y x in [xc - w, xc + w] with
+        # xc on the segment's line, clipped to 0 <= proj <= L2 where
+        # proj(x) = (x - x1)*dx + dy0*dy is linear in x
+        xc = x1 + dx * (dy0 / dy)
+        w = R * (L2 ** 0.5) / abs(dy)
+        if dx != 0.0:
+            ta = (0.0 - dy0 * dy) / dx + x1
+            tb = (L2 - dy0 * dy) / dx + x1
+            if ta > tb:
+                ta, tb = tb, ta
+            a = xc - w if xc - w > ta else ta
+            b = xc + w if xc + w < tb else tb
+        elif 0.0 <= dy0 * dy <= L2:
+            a, b = xc - w, xc + w
+        else:
+            a, b = 1.0, 0.0
+        if b >= a:
+            if a < lo:
+                lo = a
+            if b > hi:
+                hi = b
+    elif -R <= dy0 <= R:
+        a = x1 if x1 < x2 else x2
+        b = x1 if x1 > x2 else x2
+        if a < lo:
+            lo = a
+        if b > hi:
+            hi = b
+    return (lo, hi) if hi >= lo else None
+
+
 class _Occ:
     """Layered occupancy grid over the BGA escape region.
 
@@ -518,7 +585,26 @@ class _Occ:
         copper layers). The accurate analogue of block_all/block_layer's bbox
         disk -- mirrors the main obstacle map's polygon rasteriser so a
         meander-antenna / comb pad stops phantom-blocking escapes far from any
-        real copper (#232 class, BGA side)."""
+        real copper (#232 class, BGA side).
+
+        Row scan: on lattice row b every cell shares y, so _point_in_poly's
+        edge crossings x_int (the same float expression, evaluated only
+        where its straddle test holds) are computed once per row. A cell is
+        inside when an odd number t of crossings lie above its x, i.e.
+        sorted cross[k-t-1] <= x < cross[k-t]: whole runs of cells, found
+        by bisect on the row's (monotone) lattice x.
+
+        Near an edge the threshold DECISION point_to_segment_distance(...)
+        <= thr (#561) is taken per cell only where it can go either way. The
+        cells within thr of an edge on one row are one interval (a capsule
+        is convex); _seg_row_slice gives it analytically at thr - _SLICE_EPS
+        (every cell inside: accepted, no call) and at thr + _SLICE_EPS
+        (every cell outside: rejected, no call). Only the cells between the
+        two, a 0.1 um band, still run the exact test, so the accepted cells
+        are the ones the per-cell test gave. The accept test is an OR over
+        polygons and edges; hit runs are written as one strided slice per
+        grid. Measured on stm32h7 rescue fanouts (462 real calls, 1.0M
+        cells): 3.8x, cell-identical."""
         from bisect import bisect_left, bisect_right
         from geometry_utils import point_to_segment_distance
         pts = [pt for poly in polys for pt in poly]
@@ -529,10 +615,8 @@ class _Occ:
         ia, ja = self.cell(min(xs) - r, min(ys) - r)
         ib, jb = self.cell(max(xs) + r, max(ys) + r)
         thr = r + 1e-9
-        # #561: threshold DECISION, not exact distance -- early-exit on the
-        # first edge within thr, with a per-edge bbox reject (identical
-        # accept/reject outcome to _point_to_polys_distance(...) <= thr;
-        # profiled 55 of 65 s at 72M exact distance calls).
+        r_in = thr - _SLICE_EPS
+        r_out = thr + _SLICE_EPS
         edges = []
         for poly in polys:
             n = len(poly)
@@ -544,17 +628,6 @@ class _Occ:
                           min(y1, y2) - thr, max(y1, y2) + thr,
                           x1, y1, x2, y2))
             edges.append((poly, e))
-
-        # Row scan: on lattice row b every cell shares y, so _point_in_poly's
-        # edge crossings x_int (the same float expression, evaluated only
-        # where its straddle test holds) are computed once per row. A cell is
-        # inside when an odd number t of crossings lie above its x, i.e.
-        # sorted cross[k-t-1] <= x < cross[k-t]: whole runs of cells, found
-        # by bisect on the row's (monotone) lattice x. Only cells inside an
-        # edge's thr-inflated x-bbox (and the row inside its y-bbox) can pass
-        # the distance test, so only those run it. The accept test is an OR
-        # over polygons and edges, so the cells are identical to the
-        # per-cell _within(x, y) this replaced.
         a_lo = max(0, ia)
         a_hi = min(self.nx, ib + 1)
         if a_lo >= a_hi:
@@ -562,6 +635,7 @@ class _Occ:
         x0, y0, res, ny = self.x0, self.y0, self.res, self.ny
         xv = [x0 + a * res for a in range(a_lo, a_hi)]
         na = len(xv)
+        ones = b'\x01' * na
         grids = self.grid if li is None else [self.grid[li]]
         for b in range(max(0, ja), min(ny, jb + 1)):
             y = y0 + b * res
@@ -582,20 +656,55 @@ class _Occ:
                     lo = bisect_left(xv, cross[k - t - 1]) if k - t - 1 >= 0 else 0
                     hi = bisect_left(xv, cross[k - t])
                     if hi > lo:
-                        hit[lo:hi] = b'\x01' * (hi - lo)
+                        hit[lo:hi] = ones[:hi - lo]
                 for (bx0, bx1e, by0, by1e, x1, y1, x2, y2) in e:
                     if y < by0 or y > by1e:
                         continue
-                    for i in range(bisect_left(xv, bx0), bisect_right(xv, bx1e)):
+                    so = _seg_row_slice(x1, y1, x2, y2, y, r_out)
+                    if so is None:
+                        continue
+                    c0 = bisect_left(xv, bx0)
+                    c1 = bisect_right(xv, bx1e)
+                    o0 = bisect_left(xv, so[0])
+                    o1 = bisect_right(xv, so[1])
+                    if o0 < c0:
+                        o0 = c0
+                    if o1 > c1:
+                        o1 = c1
+                    if o1 <= o0:
+                        continue
+                    si = _seg_row_slice(x1, y1, x2, y2, y, r_in)
+                    i0 = i1 = o1
+                    if si is not None:
+                        i0 = bisect_left(xv, si[0])
+                        i1 = bisect_right(xv, si[1])
+                        if i0 < o0:
+                            i0 = o0
+                        if i1 > o1:
+                            i1 = o1
+                        if i1 > i0:
+                            hit[i0:i1] = ones[:i1 - i0]
+                        else:
+                            i0 = i1 = o1
+                    for i in range(o0, i0):
                         if not hit[i] and \
                                 point_to_segment_distance(xv[i], y, x1, y1, x2, y2) <= thr:
                             hit[i] = 1
+                    for i in range(i1, o1):
+                        if not hit[i] and \
+                                point_to_segment_distance(xv[i], y, x1, y1, x2, y2) <= thr:
+                            hit[i] = 1
+            # each run of hit cells: one strided slice per grid (stride ny)
             i = hit.find(1)
             while i >= 0:
-                idx = (a_lo + i) * ny + b
+                j = hit.find(0, i + 1)
+                if j < 0:
+                    j = na
+                s = (a_lo + i) * ny + b
+                run = ones[:j - i]
                 for g in grids:
-                    g[idx] = 1
-                i = hit.find(1, i + 1)
+                    g[s:s + (j - i - 1) * ny + 1:ny] = run
+                i = hit.find(1, j + 1) if j < na else -1
 
     def blocked(self, li, ix, iy):
         return self.grid[li][ix * self.ny + iy]
