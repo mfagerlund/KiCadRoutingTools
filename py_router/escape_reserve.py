@@ -305,6 +305,24 @@ def _needs_via(pcb_data, p, layer, zones, local_mm):
     return True
 
 
+def _served(planned, net_pitch, p, pitch, local_mm):
+    """True when p's net already holds a reserved via that serves p: one on
+    a strictly finer part (p's coarser row has room to reach it on its own
+    layer), or one within `local_mm` of p (it reaches every layer next to
+    p). A via on a far part of the same pitch does not serve p: a bus pin on
+    each of several identical memory chips needs its own exit at each chip."""
+    if p.net_id not in net_pitch:
+        return False
+    if net_pitch[p.net_id] < pitch - 1e-3:
+        return True
+    if local_mm < 0:
+        return False
+    for _, (vx, vy), _, _, _ in planned.get(p.net_id, ()):
+        if math.hypot(vx - p.global_x, vy - p.global_y) <= local_mm:
+            return True
+    return False
+
+
 def _flanked(p, pads, zones):
     """True when p's two row neighbours (the nearest pads, on opposite sides)
     both belong to one other net with no pour: that net joins its pins along
@@ -561,17 +579,22 @@ def plan(pcb_data, config, net_ids, by_fp=None, only_pads=None, verbose=False,
     zones = _zone_nets(pcb_data)
     local_mm = _local_mm()
     # BGAs first (every inner ball needs its via), then rows finest first: a
-    # net that already holds a reserved via at a finer part reaches every
-    # layer there, so its pins on a coarser row escape without a second one.
+    # net that already holds a reserved via at a finer part, or near the
+    # pin, reaches every layer there, so its pin escapes without a second
+    # one; a far part of the same pitch gets its own (_served).
     parts.sort(key=lambda t: (not t[3], _min_pitch(t[1]), t[0]))
+    net_pitch, last = {}, None  # net -> pitch of the part holding its first via
     for ref, pads, fine, bga in parts:
+        for nid in planned:
+            net_pitch.setdefault(nid, last)
+        last = pitch = _min_pitch(pads)
         jobs = []
         for p in fine:
             if only_pads is not None and p not in only_pads:
                 continue
             if fe._has_own_copper(pcb_data, p):
                 continue  # already escaped (pre-existing route or stub)
-            if not bga and only_pads is None and p.net_id in planned:
+            if not bga and only_pads is None and _served(planned, net_pitch, p, pitch, local_mm):
                 continue
             layer = next(l for l in p.layers if l in config.layers)
             if not bga and not _flanked(p, pads, zones):
