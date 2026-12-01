@@ -213,20 +213,32 @@ def _seg_row_slice(x1, y1, x2, y2, y, R):
 # every one-ball attempt while only a few tracks changed since the last
 # (stm32h7: grid build 86% of its time); nominal and rescue runs at one rung
 # share keep radii. Bounded: a lattice's memo is cleared at _SPAN_MEMO_MAX
-# entries, and only the _SPAN_LATTICES most recent lattices are kept.
+# entries, at most _SPAN_LATTICES lattices are kept, and the least recently
+# used ones are dropped while all memos together hold more than
+# _SPAN_MEMO_TOTAL entries. A board's escape windows alternate between
+# several lattices (stm32h7 route step: 8, nominal and rescue at each rung);
+# a four-lattice cap evicted them in turn and recomputed 28k of 77k capsules.
 _SPAN_MEMOS = {}
 _SPAN_MEMO_MAX = 200000
-_SPAN_LATTICES = 4
+_SPAN_MEMO_TOTAL = 800000
+_SPAN_LATTICES = 16
 
 
 def _lattice_memo(key):
     m = _SPAN_MEMOS.pop(key, None)
     if m is None:
         m = {}
-        while len(_SPAN_MEMOS) >= _SPAN_LATTICES:
-            del _SPAN_MEMOS[next(iter(_SPAN_MEMOS))]
     elif len(m) >= _SPAN_MEMO_MAX:
         m.clear()
+    total = len(m)
+    keep = []
+    for k in reversed(list(_SPAN_MEMOS)):
+        n = len(_SPAN_MEMOS[k])
+        if len(keep) + 1 >= _SPAN_LATTICES or total + n > _SPAN_MEMO_TOTAL:
+            del _SPAN_MEMOS[k]
+        else:
+            total += n
+            keep.append(k)
     _SPAN_MEMOS[key] = m
     return m
 
@@ -537,59 +549,83 @@ class _Occ:
             a0 = 0
         if a1 > self.nx - 1:
             a1 = self.nx - 1
-        blo_lim = 0
+        if a1 < a0:
+            return []
         bhi_lim = self.ny - 1
+        # Each piece (two end disks, four body edges) is walked over its own
+        # column range only, writing min/max into per-column lo/hi lists; the
+        # arithmetic per (piece, column) is unchanged, so the spans are
+        # bit-identical to slicing every piece at every column (stm32h7
+        # replay: 49k capsules, every span equal, 1.9x faster).
+        n = a1 - a0 + 1
+        los = [1e30] * n
+        his = [-1e30] * n
+        for cx, cy in ((fx0, fy0), (fx1, fy1)):
+            s = int(cx - R) - 1      # every column with d >= 0 lies in s..e
+            e = int(cx + R) + 1
+            if s < a0:
+                s = a0
+            if e > a1:
+                e = a1
+            for a in range(s, e + 1):
+                d = thr - (a - cx) * (a - cx)
+                if d >= 0.0:
+                    h = d ** 0.5
+                    i = a - a0
+                    y = cy - h
+                    if y < los[i]:
+                        los[i] = y
+                    y = cy + h
+                    if y > his[i]:
+                        his[i] = y
 
         dx = fx1 - fx0
         dy = fy1 - fy0
         seg_len2 = dx * dx + dy * dy
-        # Body rectangle corners: P +- R*n and Q +- R*n, n the unit normal.
+        # Body rectangle corners: P +- R*n and Q +- R*n, n the unit normal,
+        # each edge sliced by the vertical lines x = a it spans.
         if seg_len2 > 0.0:
             inv_len = 1.0 / (seg_len2 ** 0.5)
             nx_ = -dy * inv_len * R
             ny_ = dx * inv_len * R
             rect = ((fx0 + nx_, fy0 + ny_), (fx1 + nx_, fy1 + ny_),
                     (fx1 - nx_, fy1 - ny_), (fx0 - nx_, fy0 - ny_))
-        else:
-            rect = None
+            for k in range(4):
+                xA, yA = rect[k]
+                xB, yB = rect[(k + 1) & 3]
+                if xA == xB:
+                    a = int(xA)
+                    if a == xA and a0 <= a <= a1:
+                        i = a - a0
+                        y = yA if yA < yB else yB
+                        if y < los[i]:
+                            los[i] = y
+                        y = yA if yA > yB else yB
+                        if y < los[i]:
+                            los[i] = y
+                        if y > his[i]:
+                            his[i] = y
+                    continue
+                s = math.ceil(xA if xA < xB else xB)
+                e = math.floor(xA if xA > xB else xB)
+                if s < a0:
+                    s = a0
+                if e > a1:
+                    e = a1
+                dxe = xB - xA
+                dye = yB - yA
+                for a in range(s, e + 1):
+                    y = yA + dye * ((a - xA) / dxe)
+                    i = a - a0
+                    if y < los[i]:
+                        los[i] = y
+                    if y > his[i]:
+                        his[i] = y
 
         spans = []
-        for a in range(a0, a1 + 1):
-            lo = 1e30
-            hi = -1e30
-            # the two end disks
-            d = thr - (a - fx0) * (a - fx0)
-            if d >= 0.0:
-                h = d ** 0.5
-                if fy0 - h < lo:
-                    lo = fy0 - h
-                if fy0 + h > hi:
-                    hi = fy0 + h
-            d = thr - (a - fx1) * (a - fx1)
-            if d >= 0.0:
-                h = d ** 0.5
-                if fy1 - h < lo:
-                    lo = fy1 - h
-                if fy1 + h > hi:
-                    hi = fy1 + h
-            # the body rectangle, sliced by the vertical line x = a
-            if rect is not None:
-                for i in range(4):
-                    xA, yA = rect[i]
-                    xB, yB = rect[(i + 1) & 3]
-                    if (xA <= a <= xB) or (xB <= a <= xA):
-                        if xA != xB:
-                            t = (a - xA) / (xB - xA)
-                            y = yA + (yB - yA) * t
-                        else:
-                            y = yA if yA < yB else yB
-                            if y < lo:
-                                lo = y
-                            y = yA if yA > yB else yB
-                        if y < lo:
-                            lo = y
-                        if y > hi:
-                            hi = y
+        a = a0 - 1
+        for lo, hi in zip(los, his):
+            a += 1
             if hi < lo:
                 continue
             b0 = int(lo)
@@ -601,8 +637,8 @@ class _Occ:
             # Lattice cells are the INTEGER points inside [lo, hi].
             if b0 < lo:
                 b0 += 1
-            if b0 < blo_lim:
-                b0 = blo_lim
+            if b0 < 0:
+                b0 = 0
             if b1 > bhi_lim:
                 b1 = bhi_lim
             if b0 > b1:
