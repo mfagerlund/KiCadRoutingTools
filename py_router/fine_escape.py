@@ -357,6 +357,7 @@ class _State:
         self.kept = 0       # stub segments handed to a successful route
         self.dogbone = set()  # nets whose reservations escape_reserve plans
         self.plane = set()    # nets whose dog-bone reaches a pour: kept at release
+        self.bga = set()      # nets with a dog-bone on a BGA ball (KICAD_ESCAPE_HOLD)
         self.maps = None      # routing state holding the persistent maps
         self.config = None
         self.failed = set()   # dog-bone nets that failed: released at the next begin
@@ -388,8 +389,10 @@ def _flush_failed(pcb_data, st, keep=None):
     bracket (except `keep`, which is about to route again and adopts its
     own). Runs at a bracket's start, when every other net's entry is back in
     the working map, so the refresh is balanced."""
+    import env_knobs
+    hold = st.bga if env_knobs.ESCAPE_HOLD else set()
     nids = sorted(n for n in st.failed if n != keep and n in st.pending
-                  and n not in st.plane)
+                  and n not in st.plane and n not in hold)
     st.failed = {n for n in st.failed if n == keep}
     if not nids or st.maps is None:
         return

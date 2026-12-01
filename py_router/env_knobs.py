@@ -343,6 +343,7 @@ def refresh() -> None:
     g['RELAX_WIDTH'] = _opt_in('KICAD_RELAX_WIDTH')  # every signal net may neck to the rule floor (opt-in)
     g['PAIR_RIP'] = _opt_in('KICAD_PAIR_RIP')  # a rip-up of one half of a named P/N pair rips and re-routes its partner with it (opt-in)
     g['ESCAPE_YIELD'] = _opt_in('KICAD_ESCAPE_YIELD')  # a net that fails at a pad whose exit corridor holds an unrouted neighbour's reserved dog-bone releases that reservation and routes once more; the reservation comes back when it still fails (opt-in)
+    g['ESCAPE_HOLD'] = _opt_in('KICAD_ESCAPE_HOLD')  # a failed net keeps its reserved BGA dog-bones until the end of the routing passes instead of releasing them at the next bracket; a BGA ball's via site is its only exit (opt-in)
     g['ESCAPE_NECK'] = _opt_in('KICAD_ESCAPE_NECK')  # a signal net blocked at its width may enter a pad over a short neck at the board's minimum track width (opt-in)
     g['FINE_ESCAPE'] = _opt_in('KICAD_FINE_ESCAPE')  # fine escape windows for grid-boxed pads (opt-in: #1843 and #1807 fixtures change)
     # NOT _f(): the call site was `float(get(name, '1.0') or 0)`, so an

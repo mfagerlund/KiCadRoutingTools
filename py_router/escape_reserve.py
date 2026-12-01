@@ -717,6 +717,9 @@ def escape_reserve_prepass(pcb_data, config, net_ids, net_clearances=None,
                 st.plane.add(nid)
     st.nets |= nets
     st.dogbone |= nets
+    bga_refs = {ref for ref, _, _, bga in fines if bga}
+    st.bga |= {nid for nid, items in planned.items()
+               if any(it[0].component_ref in bga_refs for it in items)}
     st.laid += laid
     if laid:
         bump_copper_epoch(pcb_data)
