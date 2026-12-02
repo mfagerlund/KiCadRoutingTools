@@ -2298,7 +2298,7 @@ def oracle_reconnect(board_file: str, net_names, config,
     from kicad_writer import generate_segment_sexpr, generate_via_sexpr
     from plane_region_connector import (build_base_obstacles,
                                         extend_base_obstacles,
-                                        IncrementalBaseMap,
+                                        IncrementalBaseMap, base_map_stamp,
                                         route_plane_connection_wide)
     from sense_branch import join_link_end
 
@@ -2955,7 +2955,9 @@ def oracle_reconnect(board_file: str, net_names, config,
                     hole_to_hole_clearance=hole_to_hole_clearance)[0],
                 lambda obs, segs, vias: extend_base_obstacles(
                     obs, segs, vias, {net_id}, routing_layers, config,
-                    config.track_width, hole_to_hole_clearance))
+                    config.track_width, hole_to_hole_clearance),
+                *base_map_stamp(pcb_data, config, tuple(routing_layers),
+                                track_via_clearance, hole_to_hole_clearance))
             net_vias = [(v.x, v.y) for v in pcb_data.vias
                         if v.net_id == net_id]
             # #479 reuse-audit gap 1: plated THT barrels are reusable layer

@@ -22,6 +22,7 @@ import copy
 import math
 import os
 import dataclasses
+import hashlib
 import marshal
 from collections import OrderedDict
 from dataclasses import dataclass, replace, field
@@ -617,7 +618,22 @@ def _tap_window_key(local: PCBData, parent: PCBData):
                  for k, v in sorted(vars(local).items())
                  if not k.startswith('_')
                  and k not in ('segments', 'vias', 'pads_by_net', 'board_info'))
-    return (segs, vias, tuple(pads), bkey, rest), refs
+    # In-place edits the identities above cannot see: a keep-out rule area
+    # changed where it stands in the list.
+    kov = _keepouts_value(bi)
+    return (segs, vias, tuple(pads), bkey, rest, kov), refs
+
+
+def _keepouts_value(board_info):
+    """board_info.keepouts by content (a digest), or the list itself where it
+    cannot be digested (it then compares by value in the key)."""
+    ko = getattr(board_info, 'keepouts', None)
+    if not ko:
+        return None
+    try:
+        return hashlib.blake2b(marshal.dumps(ko, 2), digest_size=20).digest()
+    except ValueError:
+        return repr(ko)
 
 
 def _memo_window_build(parent: PCBData, builder, wkey, local: PCBData, config,
@@ -629,8 +645,12 @@ def _memo_window_build(parent: PCBData, builder, wkey, local: PCBData, config,
     cache = parent.__dict__.get('_tap_map_cache')
     if cache is None:
         cache = parent.__dict__['_tap_map_cache'] = OrderedDict()
+    # The copper-to-hole floor is read off the project file (or the live
+    # design settings), not held in the window or the config: a writeback
+    # changes it under an unchanged board.
+    from obstacle_map import resolve_hole_clearance
     key = (builder.__name__, wkey[0], _config_key(config), net_id, args,
-           tuple(sorted(kwargs.items())))
+           tuple(sorted(kwargs.items())), resolve_hole_clearance(local, config))
     hit = cache.get(key)
     if hit is not None:
         cache.move_to_end(key)

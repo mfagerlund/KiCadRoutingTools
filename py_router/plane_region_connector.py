@@ -3913,7 +3913,8 @@ class IncrementalBaseMap:
     last call (the old segments and vias are a value prefix of the new ones),
     the cached map is extended with the new copper (`extend`, which returns
     False when it cannot do that exactly); anything else -- another net,
-    another board object, a removed or edited item, a protected sense branch of
+    another board object, another `stamp` (what the map depends on besides
+    copper: base_map_stamp), a removed or edited item, a protected sense branch of
     the net (#1279 stamps those from the net's own copper), or
     KICAD_ORACLE_BASE_INCREMENTAL=0 -- rebuilds it with `build`. The map is
     mutated in place, so callers must clone it (route_plane_connection_wide
@@ -3923,22 +3924,24 @@ class IncrementalBaseMap:
     def __init__(self):
         self.key = None
         self.board = None
+        self.stamp = None
+        self.keep = None
         self.obstacles = None
         self.segs = None
         self.vias = None
         self.builds = 0
         self.extends = 0
 
-    def get(self, net_id, pcb_data, build, extend):
+    def get(self, net_id, pcb_data, build, extend, stamp=None, keep=None):
         import env_knobs
         from sense_branch import protected_branches
         segs = [_seg_value(s) for s in pcb_data.segments]
         vias = [_via_value(v) for v in pcb_data.vias]
-        if (self.key == net_id and self.board is pcb_data
-                and segs == self.segs and vias == self.vias):
+        same = (self.key == net_id and self.board is pcb_data
+                and self.stamp == stamp)
+        if same and segs == self.segs and vias == self.vias:
             return self.obstacles
-        if (env_knobs.ORACLE_BASE_INCREMENTAL and self.key == net_id
-                and self.board is pcb_data
+        if (env_knobs.ORACLE_BASE_INCREMENTAL and same
                 and len(segs) >= len(self.segs) and len(vias) >= len(self.vias)
                 and segs[:len(self.segs)] == self.segs
                 and vias[:len(self.vias)] == self.vias
@@ -3951,7 +3954,21 @@ class IncrementalBaseMap:
             self.obstacles = build()
             self.builds += 1
         self.key, self.board, self.segs, self.vias = net_id, pcb_data, segs, vias
+        self.stamp, self.keep = stamp, keep
         return self.obstacles
+
+
+def base_map_stamp(pcb_data, config, *args):
+    """What build_base_obstacles reads besides tracks and vias, as (stamp,
+    keep) for IncrementalBaseMap.get: the config by field, the pads by
+    content, the copper-to-hole floor (read off the project file or the live
+    design settings, so a writeback changes it under an unchanged board
+    object), the mask flag and the keep-outs by value, the zones and
+    footprints by identity (net_rescue's base fingerprint), and the call's
+    own arguments. `keep` holds the objects compared by identity."""
+    from net_rescue import _non_copper_fingerprint
+    cfg_fp, board_fp, keep = _non_copper_fingerprint(pcb_data, config)
+    return (cfg_fp, board_fp, args), keep
 
 
 def add_route_to_obstacles(

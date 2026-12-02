@@ -103,3 +103,10 @@ def test_bga_pitch_field_shares_cache_entries():
             assert occ._disk_spans(x, y, 0.2) == _reference_disk_spans(occ, x, y, 0.2)
     # every ball on a whole-cell node: one relative span list for the field
     assert len(underpad._REL_DISK_SPANS) == 1
+
+
+if __name__ == '__main__':
+    for _name, _fn in sorted(globals().items()):
+        if _name.startswith('test_') and callable(_fn):
+            _fn()
+            print(f"PASS: {_name}")

@@ -56,5 +56,7 @@ def test_unmarshallable_keepout_value_still_keys_on_content():
 
 
 if __name__ == '__main__':
-    import pytest
-    sys.exit(pytest.main([__file__, '-q']))
+    for _name, _fn in sorted(globals().items()):
+        if _name.startswith('test_') and callable(_fn):
+            _fn()
+            print(f"PASS: {_name}")
