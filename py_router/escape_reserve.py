@@ -650,7 +650,10 @@ def plan(pcb_data, config, net_ids, by_fp=None, only_pads=None, verbose=False,
 def supply_nets(pcb_data, config, net_ids, by_fp, zones):
     """{net id: [(ref, pads of the part, its fine pins of the net)]} for the
     nets the board itself marks as a supply with no plane: no pour zone, and
-    SUPPLY_MIN_PINS or more fine pins on one row part. No net name is read."""
+    SUPPLY_MIN_PINS or more fine pins on one row part. Per part only the net
+    with the most such pins counts (ties all count): a second, smaller rail on
+    the same part is a local net, and reserving its pins inward takes the
+    room the signals need without closing it. No net name is read."""
     out = {}
     for ref, pads, fine, bga in _fine_pins(pcb_data, config, net_ids, by_fp):
         if bga:
@@ -658,8 +661,11 @@ def supply_nets(pcb_data, config, net_ids, by_fp, zones):
         per = {}
         for p in fine:
             per.setdefault(p.net_id, []).append(p)
+        per = {nid: ps for nid, ps in per.items()
+               if nid not in zones and len(ps) >= SUPPLY_MIN_PINS}
+        top = max((len(ps) for ps in per.values()), default=0)
         for nid, ps in per.items():
-            if nid not in zones and len(ps) >= SUPPLY_MIN_PINS:
+            if len(ps) == top:
                 out.setdefault(nid, []).append((ref, pads, ps))
     return out
 
