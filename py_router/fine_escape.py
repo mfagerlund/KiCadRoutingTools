@@ -532,11 +532,12 @@ def finish(pcb_data, token, result):
 
 def _bones(objs):
     """Split a dog-bone net's reserved objects into bones: each via with
-    the stub segments laid just before it (escape_reserve._copper order)."""
+    the stub segments laid just before it (escape_reserve._copper order),
+    and each outward lane (segments up to the one marked `lane_end`)."""
     out, cur = [], []
     for o in objs:
         cur.append(o)
-        if _is_via(o):
+        if _is_via(o) or getattr(o, 'lane_end', False):
             out.append(cur)
             cur = []
     if cur:
