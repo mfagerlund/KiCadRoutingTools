@@ -621,10 +621,10 @@ def _tap_window_key(local: PCBData, parent: PCBData):
     # In-place edits the identities above cannot see: a keep-out rule area
     # changed where it stands in the list.
     # ... a board cutout's vertices moved, or a sense branch's fields changed.
-    from net_rescue import _value_digest
+    from net_rescue import _branches_digest, _value_digest
     kov = (_keepouts_value(bi),
            _value_digest(getattr(bi, 'board_cutouts', None) or None, refs),
-           _value_digest(getattr(local, 'sense_branches', None) or None, refs))
+           _branches_digest(getattr(local, 'sense_branches', None), refs))
     return (segs, vias, tuple(pads), bkey, rest, kov), refs
 
 

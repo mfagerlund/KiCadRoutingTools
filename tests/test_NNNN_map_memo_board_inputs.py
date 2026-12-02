@@ -191,6 +191,26 @@ def _tap_map(floor):
         _tap_edits(get, builds, edits)
 
 
+class _Branch:
+    """A sense branch as the maps see it: fields, plus a memo a build fills."""
+
+    def __init__(self):
+        self.name, self.reason = 'SIG', 'unresolved'
+
+
+def test_a_branch_memo_filled_by_a_build_keeps_both_keys():
+    pcb, cfg = _board(), _config()
+    pcb.sense_branches = [_Branch()]
+    tap = ppt._tap_window_key(pcb, pcb)[0]
+    base = base_map_stamp(pcb, cfg)[0]
+    pcb.sense_branches[0]._pieces = {1: [(0., 0., 1., 1.)]}
+    assert ppt._tap_window_key(pcb, pcb)[0] == tap
+    assert base_map_stamp(pcb, cfg)[0] == base
+    pcb.sense_branches[0].reason = None
+    assert ppt._tap_window_key(pcb, pcb)[0] != tap
+    assert base_map_stamp(pcb, cfg)[0] != base
+
+
 def _tap_edits(get, builds, edits):
     get()
     assert len(builds) == 2, "the tap map was not reused"
