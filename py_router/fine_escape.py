@@ -362,6 +362,7 @@ class _State:
         self.failed = set()   # dog-bone nets that failed: released at the next begin
         self.dropped = 0      # dog-bone objects a successful route did not use
         self.yielded = set()  # nets that already had neighbours yield to them (once each)
+        self.supply = {}      # net id -> supply-first bones: own copper outside every route result until release
 
 
 def _lay(pcb_data, st, net_id, config):
@@ -695,6 +696,96 @@ def _pt_seg_d(px, py, ax, ay, bx, by):
     return math.hypot(px - ax - t * dx, py - ay - t * dy)
 
 
+def _settle_supply(pcb_data, st, working_obstacles, net_obstacles_cache, config):
+    """Supply-first bones at the end of the passes. A via stays when the
+    net's other copper reaches it on another layer than its stub (or it
+    sits on a pad of the net there); a stub stays when its via does or when
+    other copper of the net joins it outside its own pad. What stays joins
+    the net's route result, so it is written with it; the rest leaves the
+    board, so no stub or via ships unconnected."""
+    if not st.supply:
+        return
+    results = getattr(st.maps, 'routed_results', None) or {}
+    kept = cut = 0
+    nids = sorted(st.supply)
+    for nid in nids:
+        objs = st.supply[nid]
+        own = {id(o) for o in objs}
+        res = results.get(nid)
+        live = res is not None and not res.get('failed')
+        ends = []  # (x, y, layer) of the net's other track ends
+        for sg in pcb_data.segments:
+            if sg.net_id == nid and id(sg) not in own:
+                ends += [(sg.start_x, sg.start_y, sg.layer),
+                         (sg.end_x, sg.end_y, sg.layer)]
+        others = [v for v in pcb_data.vias if v.net_id == nid and id(v) not in own]
+        pads = pcb_data.pads_by_net.get(nid, [])
+        keep, drop = [], []
+        for bone in _bones(objs):
+            via = next((o for o in bone if _is_via(o)), None)
+            tracks = [o for o in bone if not _is_via(o)]
+            if not live or via is None or not tracks:
+                drop.extend(bone)
+                cut += 1
+                continue
+            lay = tracks[0].layer
+            r = via.size / 2 + 1e-6
+            via_used = (
+                any(l != lay and math.hypot(x - via.x, y - via.y) <= r
+                    for x, y, l in ends)
+                or any(not _on_layer(q, lay)
+                       and abs(via.x - q.global_x) <= _half_extents(q)[0] + 1e-6
+                       and abs(via.y - q.global_y) <= _half_extents(q)[1] + 1e-6
+                       for q in pads))
+            stub_used = via_used
+            if not stub_used:
+                # its own pad: a track ending there touches the stub's first
+                # point without using the stub
+                sx, sy = tracks[0].start_x, tracks[0].start_y
+                home = next((q for q in pads if _on_layer(q, lay)
+                             and abs(sx - q.global_x) <= _half_extents(q)[0] + 1e-6
+                             and abs(sy - q.global_y) <= _half_extents(q)[1] + 1e-6),
+                            None)
+
+                def outside(x, y):
+                    if home is None:
+                        return True
+                    hx, hy = _half_extents(home)
+                    return (abs(x - home.global_x) > hx + 1e-6
+                            or abs(y - home.global_y) > hy + 1e-6)
+
+                pts = ([(x, y) for x, y, l in ends if l == lay]
+                       + [(v.x, v.y) for v in others])
+                stub_used = any(
+                    outside(x, y)
+                    and _pt_seg_d(x, y, t.start_x, t.start_y, t.end_x, t.end_y)
+                    <= t.width / 2 + 1e-6
+                    for x, y in pts for t in tracks)
+            if via_used:
+                keep.extend(bone)
+                kept += 1
+            elif stub_used:
+                keep.extend(tracks)
+                drop.append(via)
+                kept += 1
+            else:
+                drop.extend(bone)
+                cut += 1
+        _drop(pcb_data, drop)
+        if keep:
+            res['new_segments'] = ([o for o in keep if not _is_via(o)]
+                                   + list(res.get('new_segments') or []))
+            res['new_vias'] = ([o for o in keep if _is_via(o)]
+                               + list(res.get('new_vias') or []))
+    st.supply = {}
+    if config is not None:
+        from obstacle_cache import refresh_net_obstacles
+        refresh_net_obstacles(working_obstacles, net_obstacles_cache, pcb_data,
+                              config, nids)
+    print(f"Supply first: {kept} inward dog-bone(s) joined to their net, "
+          f"{cut} unused removed")
+
+
 def release(pcb_data, working_obstacles=None, net_obstacles_cache=None,
             config=None):
     """End of the routing passes: take the reservations of nets that never
@@ -706,6 +797,7 @@ def release(pcb_data, working_obstacles=None, net_obstacles_cache=None,
     # Nothing is pending after this, so the bound routing state is never read
     # again: drop it, or its obstacle maps outlive the pass into the pour
     # refill that follows (emberone: +2.7 GB peak, killed at the memory cap).
+    _settle_supply(pcb_data, st, working_obstacles, net_obstacles_cache, config)
     st.maps = None
     st.failed = set()
     if not st.pending:

@@ -45,6 +45,7 @@ import fine_escape as fe
 # Depth steps past the row and lateral offsets (in half pitches) tried per pin.
 DEPTH_STEPS = 6
 LATERAL_HALVES = 3
+SUPPLY_MIN_PINS = 3
 POWER_NAME = re.compile(r'^(GND|AGND|DGND|PGND|VSS|VCC|VDD|VBUS|VBAT|VSYS|VIN|'
                         r'[+-]?\d+V\d*|\+?\d*V\d+|V\d+V\d*)', re.I)
 
@@ -357,7 +358,7 @@ def _min_pitch(pads):
     return best or 0.0
 
 
-def _row_geom(p, pads, config, w, clr):
+def _row_geom(p, pads, config, w, clr, inward=False):
     """The pin's exit: axis (horiz), outward sign, its lateral coordinate,
     the row's outer edge along the axis, the pitch, the bend coordinate just
     past the row and the first via depth."""
@@ -371,6 +372,8 @@ def _row_geom(p, pads, config, w, clr):
     else:
         horiz = abs(p.global_x - cx) >= abs(p.global_y - cy)
     sgn = 1 if ((p.global_x - cx) if horiz else (p.global_y - cy)) >= 0 else -1
+    if inward:  # exit under the part: every distance below runs that way
+        sgn = -sgn
     a0 = p.global_x if horiz else p.global_y
     pc = p.global_y if horiz else p.global_x
     half_a = phx if horiz else phy
@@ -644,6 +647,55 @@ def plan(pcb_data, config, net_ids, by_fp=None, only_pads=None, verbose=False,
     return planned, unplaced
 
 
+def supply_nets(pcb_data, config, net_ids, by_fp, zones):
+    """{net id: [(ref, pads of the part, its fine pins of the net)]} for the
+    nets the board itself marks as a supply with no plane: no pour zone, and
+    SUPPLY_MIN_PINS or more fine pins on one row part. No net name is read."""
+    out = {}
+    for ref, pads, fine, bga in _fine_pins(pcb_data, config, net_ids, by_fp):
+        if bga:
+            continue
+        per = {}
+        for p in fine:
+            per.setdefault(p.net_id, []).append(p)
+        for nid, ps in per.items():
+            if nid not in zones and len(ps) >= SUPPLY_MIN_PINS:
+                out.setdefault(nid, []).append((ref, pads, ps))
+    return out
+
+
+def plan_supply(pcb_data, config, net_ids, by_fp=None):
+    """KICAD_SUPPLY_FIRST: an inward dog-bone (stub under the part, then a
+    via) for every fine pin of a `supply_nets` net that has to leave its
+    layer, planned before any signal's exit. Same return shape as `plan`.
+    Legality is `_legal` alone: the board's rules, none added."""
+    by_fp = by_fp if by_fp is not None else fe._footprints(pcb_data)
+    board = _Board(pcb_data, config)
+    zones = _zone_nets(pcb_data)
+    local_mm = _local_mm()
+    planned, unplaced = {}, []
+    sup = supply_nets(pcb_data, config, net_ids, by_fp, zones)
+    for nid in sorted(sup):
+        for ref, pads, pins in sorted(sup[nid], key=lambda t: t[0]):
+            for p in sorted(pins, key=lambda q: (q.global_x, q.global_y)):
+                if fe._has_own_copper(pcb_data, p):
+                    continue
+                layer = next(l for l in p.layers if l in config.layers)
+                if not _needs_via(pcb_data, p, layer, zones, local_mm):
+                    continue
+                w = config.get_net_track_width(nid, layer)
+                clr = config.get_net_clearance(nid)
+                geo = _row_geom(p, pads, config, w, clr, inward=True)
+                pick = _pick(board, pcb_data, config, p,
+                             _single_cands(p, geo, config, _dest(pcb_data, p)),
+                             w, clr, layer, False)
+                if pick is None:
+                    unplaced.append(p)
+                else:
+                    _commit(board, config, planned, p, pick[0], pick[1], layer, pick[2])
+    return planned, unplaced
+
+
 def _copper(pcb_data, config, net_id, items):
     """Lay the planned items of one net into pcb_data; returns the objects."""
     from kicad_parser import Segment, Via
@@ -692,6 +744,23 @@ def escape_reserve_prepass(pcb_data, config, net_ids, net_clearances=None,
                        net_clearances, verbose)
         setattr(pcb_data, fe._STATE, st)
     zones = _zone_nets(pcb_data)
+    import env_knobs
+    if env_knobs.SUPPLY_FIRST:
+        # Supply before signals: these bones are on the board before the plan
+        # below looks for a single signal exit, and stay the net's own copper
+        # through every rip-up of its route (fine_escape.release settles them).
+        s_plan, s_un = plan_supply(pcb_data, config, net_ids, st.by_fp)
+        n_obj = 0
+        for nid in sorted(s_plan):
+            objs = _copper(pcb_data, config, nid, s_plan[nid])
+            st.supply.setdefault(nid, []).extend(objs)
+            n_obj += len(objs)
+        if n_obj:
+            st.laid += n_obj
+            bump_copper_epoch(pcb_data)
+        print(f"Supply first: {sum(len(v) for v in s_plan.values())} inward "
+              f"dog-bone(s) reserved on {len(s_plan)} supply net(s), "
+              f"{len(s_un)} pin(s) without an inward site")
     names = {p.net_id: p.net_name for ps in pcb_data.pads_by_net.values() for p in ps}
     # A power-like net with no pour has no plane to drop into: its pins route
     # like signals, and a reservation it fails to use only blocks neighbours.

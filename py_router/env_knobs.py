@@ -333,6 +333,7 @@ def refresh() -> None:
     # `or 0` empty-value rule -- see below for the one deliberate deviation.
     g['VIA_RUNG_2'] = os.environ.get('KICAD_VIA_RUNG', '2') == '2'
     g['ESCAPE_RESERVE'] = _opt_in('KICAD_ESCAPE_RESERVE')  # plan and reserve a dog-bone (stub + via) per fine-pitch pin before routing (opt-in)
+    g['SUPPLY_FIRST'] = _opt_in('KICAD_SUPPLY_FIRST')  # with ESCAPE_RESERVE: every fine pin of a multi-pin supply net with no pour gets an inward dog-bone before any signal is planned (opt-in)
     g['FINE_NET_FLOOR'] = _opt_in('KICAD_FINE_NET_FLOOR')  # fine-pin signal nets route at the board's minimum track width, others keep theirs (opt-in)
     # exact corner ring only on pads whose short side is below this (mm):
     # fine-pitch escape pads; wider pads keep the uniform ring. 0 = every pad.
