@@ -1181,6 +1181,148 @@ def _pair_unit_lap(output_file, rk, filter_names):
     return closed
 
 
+def _pad_island_counts(pcb):
+    """{net name: islands of the net's copper that hold a pad} for every net
+    with two or more pads. A net in k such islands lacks k - 1 connections."""
+    from list_nets import net_islands
+    out = {}
+    for nid, pads in (pcb.pads_by_net or {}).items():
+        if not nid or len(pads) < 2:
+            continue
+        out[pcb.nets[nid].name] = sum(
+            1 for comp in net_islands(pcb, nid)
+            if any(kind == 'pad' for kind, _o, _p in comp))
+    return out
+
+
+def _shared_blocker_lap(output_file, rk, filter_names, open_targets):
+    """Shared-blocker lap (shared_blocker.py): when the reconciliation laps
+    end with several open targets naming the same routed net as pre-existing
+    copper in their way, strip that net on a copy, route the targets that
+    named it, then route the blocker again after them. The copy replaces
+    `output_file` only when the board then has fewer open connections than
+    before (counted over every net, so copper a sub-run ripped and left open
+    counts against it). One try per blocker, at most BLOCKER_CAP blockers.
+    Returns the targets it closed (0 = board untouched). Opt-in:
+    KICAD_SHARED_BLOCKER_LAP=1."""
+    import shutil
+    import glob as _glob
+    import shared_blocker as _sb
+    if os.environ.get('KICAD_SHARED_BLOCKER_LAP', '0') != '1':
+        return 0
+    tlo = {n: dict(r or {}) for n, r in (open_targets or {}).items()}
+    cands = _sb.shared_blockers(tlo)
+    if not cands:
+        return 0
+    pcb = parse_kicad_pcb(output_file)
+    name_of = {nid: n.name for nid, n in pcb.nets.items()}
+    id_of = {v: k for k, v in name_of.items()}
+    zone_names = {name_of.get(z.net_id) for z in pour_zones(pcb.zones)}
+    closed = 0
+    tried = 0
+    saved_tlo = getattr(batch_route, '_targets_left_open', None)
+    saved_vic = getattr(batch_route, '_victims_left_open', None)
+    for blocker, _first_sharers in cands:
+        if tried >= _sb.BLOCKER_CAP:
+            break
+        # An earlier blocker's kept lap may have closed some sharers.
+        sharers = [n for n in _first_sharers if n in tlo and n in id_of]
+        if len(sharers) < _sb.MIN_SHARERS:
+            continue
+        # The blocker is stripped whole, so it passes the same guard as any
+        # reconciliation rip: never a pour net, a supply rail, or a net the
+        # step's filter keeps hands off (protected, locked, held, #521).
+        skip = None
+        if blocker not in id_of:
+            skip = "not a net of this board"
+        elif blocker in zone_names:
+            skip = "a pour net"
+        elif _pair_exchange_power(pcb, id_of[blocker]):
+            skip = "a supply rail"
+        elif blocker not in set(filter_names([blocker])):
+            skip = ("may not be ripped by this step (protected, locked, "
+                    "held or outside its net filter)")
+        if skip is not None:
+            print(f"  Shared-blocker lap: {blocker} named by {len(sharers)} "
+                  f"open net(s) skipped -- {skip}")
+            continue
+        tried += 1
+        before = _pad_island_counts(pcb)
+        n_before = _sb.open_connections(before.values())
+        tmp = output_file[:-len('.kicad_pcb')] + '.sharedlap.kicad_pcb' \
+            if output_file.endswith('.kicad_pcb') else output_file + '.sharedlap'
+        _stage_lap_board(output_file, tmp)
+        bid = id_of[blocker]
+        n_s, n_v = _strip_written_copper(
+            tmp, [s for s in pcb.segments if s.net_id == bid],
+            [v for v in pcb.vias if v.net_id == bid], name_of)
+        print(f"  Shared-blocker lap: ripped {blocker} ({n_s} segment(s) / "
+              f"{n_v} via(s)), named by {len(sharers)} open net(s): "
+              f"{', '.join(sharers)}; routing them first, then {blocker}")
+        sub = dict(rk, force_reroute=False, return_results=False)
+        # Nominal rules only, as in the pair-unit lap.
+        import fab_tiers as _ft
+        _knobs = (env_knobs.TERMINAL_ESCALATION, _ft._ESCALATION)
+        env_knobs.TERMINAL_ESCALATION = False
+        _ft._ESCALATION = 'off'
+        after = None
+        why = ""
+        try:
+            batch_route(tmp, tmp, sharers, **sub)
+            batch_route(tmp, tmp, [blocker], **sub)
+            after_pcb = parse_kicad_pcb(tmp)
+            after = _pad_island_counts(after_pcb)
+        except Exception as e:  # the lap is optional; the board stays
+            why = f"{type(e).__name__}: {e}"
+        finally:
+            env_knobs.TERMINAL_ESCALATION, _ft._ESCALATION = _knobs
+        n_after = (_sb.open_connections(after.values())
+                   if after is not None else None)
+        if after is not None and n_after < n_before:
+            shutil.copyfile(tmp, output_file)
+            done = [n for n in sharers if after.get(n, 1) <= 1]
+            still = [n for n in sharers if n not in done]
+            closed += len(done)
+            for n in done:
+                tlo.pop(n, None)
+            if saved_tlo:
+                saved_tlo = {n: r for n, r in saved_tlo.items()
+                             if n not in done}
+            worse = sorted(n for n in after
+                           if after[n] > before.get(n, 1))
+            print(f"  Shared-blocker lap: {blocker} rerouted after "
+                  f"{len(sharers)} net(s) -- open connections "
+                  f"{n_before} -> {n_after}, kept; closed "
+                  f"{', '.join(done) or 'none'}"
+                  + (f"; still open {', '.join(still)}" if still else "")
+                  + (f"; now worse {', '.join(worse)}" if worse else ""))
+            pcb = after_pcb
+            name_of = {nid: n.name for nid, n in pcb.nets.items()}
+            id_of = {v: k for k, v in name_of.items()}
+        else:
+            if not why:
+                why = (f"open connections {n_before} -> {n_after}, "
+                       f"no gain")
+            print(f"  Shared-blocker lap: {blocker} not kept ({why}); board "
+                  f"unchanged")
+        for f in _glob.glob(tmp[:-len('.kicad_pcb')] + '.*') \
+                if tmp.endswith('.kicad_pcb') else [tmp]:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+    batch_route._targets_left_open = saved_tlo
+    batch_route._victims_left_open = saved_vic
+    return closed
+
+
+def _pair_exchange_power(pcb, net_id):
+    """Whether every pad of the net names a power pin type (a supply rail)."""
+    import pair_exchange as _px
+    return _px.is_power_leg(p.pintype
+                            for p in (pcb.pads_by_net.get(net_id) or []))
+
+
 def _stage_lap_board(src, dst):
     """Copy the board ``src`` to ``dst`` with its sibling project files.
 
@@ -9488,9 +9630,15 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # grading, no snapshots, no temp board files.
                 _rok = 0
                 _rfail, _rt = 0, 0.0
+                import shared_blocker as _sb_acc
+                _open_acc = {}
                 for _lap10 in range(5):
+                    _lap_given = list(_lap_names)
                     _lrok, _lrfail, _lrt = batch_route(
                         output_file, output_file, _lap_names, **_rk)
+                    _sb_acc.merge_open(
+                        _open_acc, _lap_given,
+                        getattr(batch_route, '_targets_left_open', None))
                     _rok += _lrok
                     _rfail = _lrfail
                     _rt += _lrt
@@ -9513,6 +9661,16 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     if _pok:
                         _rok += _pok
                         _rfail = max(0, _rfail - _pok)
+                # Shared-blocker lap (shared_blocker.py): several targets
+                # still open name the same routed net -- rip it, route them,
+                # route it again after them; kept only on fewer opens.
+                if _rfail:
+                    _sok = _shared_blocker_lap(output_file, _rk,
+                                               _filter_rip_hints103,
+                                               _open_acc)
+                    if _sok:
+                        _rok += _sok
+                        _rfail = max(0, _rfail - _sok)
             _rk['grid_step'] = _rung1763['grid']
             # #1339: the forced links no lap landed (a lap that ended the
             # loop without failures was never harvested, so drop its landed
