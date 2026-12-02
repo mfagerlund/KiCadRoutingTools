@@ -23,6 +23,7 @@ import copy
 import math
 import os
 import dataclasses
+import marshal
 from collections import OrderedDict
 from dataclasses import dataclass, replace, field
 from typing import List, Dict, Optional, Tuple, Set
@@ -526,17 +527,26 @@ _SCALARS = (int, float, str, bool, type(None))
 # The config part of a memo key. repr(config) costs ~2.5 MB of text per call on
 # a board with many rule-area keep-outs, nearly all of it rules.net_keepouts.
 # The key is the same per-field reprs (so equal keys still mean equal reprs),
-# except that the keep-out list's repr is kept per list object: every writer
-# rebinds rules.net_keepouts to a new list, none edits one in place.
-_KEEPOUTS_REPR: tuple = (None, 0, '')
+# except that the keep-out list's repr is kept against a content fingerprint:
+# marshal walks the list ~10x faster than repr and yields different bytes for
+# any edit, a nested in-place one included (a polygon point, an appended
+# keep-out). Equal content can fingerprint differently (set order); that only
+# costs one more repr.
+_KEEPOUTS_REPR: tuple = (b'', '[]')
 
 
 def _keepouts_repr(ko) -> str:
     global _KEEPOUTS_REPR
-    held, n, r = _KEEPOUTS_REPR
-    if held is not ko or n != len(ko):
+    if not ko:
+        return repr(ko)
+    try:
+        fp = marshal.dumps(ko, 2)
+    except ValueError:              # a value marshal cannot take: no memo
+        return repr(ko)
+    held, r = _KEEPOUTS_REPR
+    if held != fp:
         r = repr(ko)
-        _KEEPOUTS_REPR = (ko, len(ko), r)   # holds ko, so its id stays unique
+        _KEEPOUTS_REPR = (fp, r)
     return r
 
 
