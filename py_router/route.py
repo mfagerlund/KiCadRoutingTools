@@ -4482,6 +4482,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
               "has no legal site at its net's width gets one at the board's "
               "minimum track width" + ("" if env_knobs.ESCAPE_RESERVE
                                        else " (inert: needs KICAD_ESCAPE_RESERVE)"))
+    if env_knobs.ESCAPE_LANE and single_ended_nets:
+        print("Escape lane: armed (KICAD_ESCAPE_LANE): a row pin with room for "
+              "one track only beside it gets a surface stub reserved on its "
+              "outward lane" + ("" if env_knobs.ESCAPE_RESERVE
+                              else " (inert: needs KICAD_ESCAPE_RESERVE)"))
     if env_knobs.PAIR_RIP:
         print("Pair rip: armed (KICAD_PAIR_RIP): a tap rip-up of one half of a "
               "named P/N pair rips and re-routes its partner with it")

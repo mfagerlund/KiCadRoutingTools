@@ -663,6 +663,101 @@ def _copper(pcb_data, config, net_id, items):
     return out
 
 
+# ---- outward lanes (KICAD_ESCAPE_LANE) ------------------------------------
+
+def _lane_pins(pcb_data, config, net_ids, by_fp, zones, weak):
+    """Row pins that get an outward lane: signal pins of a non-BGA part
+    whose gap to a row neighbour is too wide for the fine test (one track
+    passes, so no dog-bone is planned) but too narrow for two (gap < 2 w +
+    3 c). An earlier net that turns along the row at clearance closes such
+    a pin's only way out. [(pad, pads of the part, layer, w, clr)]."""
+    wanted = set(net_ids)
+    refs = sorted({p.component_ref for nid in wanted
+                   for p in pcb_data.pads_by_net.get(nid, [])})
+    out = []
+    for ref in refs:
+        pads = by_fp.get(ref, [])
+        smd = [p for p in pads if not (getattr(p, 'drill', 0) or 0) > 0]
+        if len(smd) < 4 or _is_bga(smd):
+            continue
+        for p in smd:
+            if p.net_id not in wanted or p.net_id in zones or p.net_id in weak:
+                continue
+            hx, hy = fe._half_extents(p)
+            if max(hx, hy) <= fe.ELONGATED * min(hx, hy):
+                continue  # no row axis: not a gull-wing pin
+            layer = next((l for l in p.layers if l in config.layers), None)
+            if layer is None or _dest(pcb_data, p) is None:
+                continue
+            w = config.get_net_track_width(p.net_id, layer)
+            clr = config.get_net_clearance(p.net_id)
+            gaps = [_pad_gap(p, q) for q in smd
+                    if q is not p and q.net_id != p.net_id and fe._on_layer(q, layer)]
+            if not gaps:
+                continue
+            gap = min(gaps)
+            if gap < w + 2 * clr - 1e-9 or gap >= 2 * w + 3 * clr - 1e-9:
+                continue
+            out.append((p, pads, layer, w, clr))
+    return out
+
+
+def plan_lanes(pcb_data, config, net_ids, by_fp=None, weak=()):
+    """KICAD_ESCAPE_LANE: a surface stub (no via) straight out of each lane
+    pin, as long as it legally gets up to the depth that holds the net's via
+    behind any track passing its tip (row edge + clearance + via size - half
+    width). Legality is the board's rules against the copper present now
+    (reserved dog-bones included) and the lanes planned before it. Returns
+    ({net_id: [(pad, [points], layer, width)]}, [pins with no legal lane])."""
+    by_fp = by_fp if by_fp is not None else fe._footprints(pcb_data)
+    board = _Board(pcb_data, config)
+    zones = _zone_nets(pcb_data)
+    g = config.grid_step
+    planned, unplaced = {}, []
+    for p, pads, layer, w, clr in _lane_pins(pcb_data, config, net_ids, by_fp,
+                                             zones, set(weak)):
+        if fe._has_own_copper(pcb_data, p):
+            continue
+        geo = _row_geom(p, pads, config, w, clr)
+        sgn = geo['sgn']
+        far = _snap_out(geo['d0'] + sgn * (config.via_size / 2 - w / 2), g, sgn)
+        n = int(round(abs(far - geo['bend']) / g))
+        pick = None
+        for k in range(n, -1, -1):
+            _, pts = _bone(p, geo, geo['bend'] + sgn * k * g, geo['pc'], g)
+            if all(board.stub_ok(p.net_id, a, b, w, layer, clr, p)
+                   for a, b in zip(pts, pts[1:])):
+                pick = pts
+                break
+        if pick is None:
+            unplaced.append(p)
+            continue
+        for a, b in zip(pick, pick[1:]):
+            board.planned.append(('seg', a, b, w, layer, p.net_id))
+        planned.setdefault(p.net_id, []).append((p, pick, layer, w))
+    return planned, unplaced
+
+
+def _lane_copper(pcb_data, net_id, items):
+    """Lay the planned lanes of one net into pcb_data; the last segment of
+    each lane carries `lane_end`, which closes its bone (fe._bones)."""
+    from kicad_parser import Segment
+    out = []
+    for p, pts, layer, w in items:
+        lane = []
+        for a, b in zip(pts, pts[1:]):
+            if math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-6:
+                continue
+            s = Segment(start_x=a[0], start_y=a[1], end_x=b[0], end_y=b[1],
+                        width=w, layer=layer, net_id=net_id)
+            pcb_data.segments.append(s)
+            lane.append(s)
+        if lane:
+            lane[-1].lane_end = True
+            out.extend(lane)
+    return out
+
+
 def _zone_nets(pcb_data):
     from kicad_parser import pour_zones
     return {z.net_id for z in pour_zones(getattr(pcb_data, 'zones', []) or [])}
@@ -685,6 +780,7 @@ def escape_reserve_prepass(pcb_data, config, net_ids, net_clearances=None,
                            verbose=False):
     """Plan and reserve the dog-bones of every fine pin of `net_ids`. Call
     before the obstacle maps are built. Returns the number of nets reserved."""
+    import env_knobs
     from pcb_modification import bump_copper_epoch
     st = getattr(pcb_data, fe._STATE, None)
     if st is None:
@@ -715,11 +811,26 @@ def escape_reserve_prepass(pcb_data, config, net_ids, net_clearances=None,
             laid += len(objs)
             if nid in zones:
                 st.plane.add(nid)
+    n_lanes = lane_nets = no_lane = 0
+    if env_knobs.ESCAPE_LANE:
+        lanes, lost = plan_lanes(pcb_data, config, net_ids, st.by_fp, weak=weak)
+        no_lane = len(lost)
+        for nid in sorted(lanes):
+            objs = _lane_copper(pcb_data, nid, lanes[nid])
+            if objs:
+                st.pending.setdefault(nid, []).extend(objs)
+                laid += len(objs)
+                n_lanes += len(lanes[nid])
+                lane_nets += 1
+                nets.add(nid)
     st.nets |= nets
     st.dogbone |= nets
     st.laid += laid
     if laid:
         bump_copper_epoch(pcb_data)
+    if env_knobs.ESCAPE_LANE:
+        print(f"Escape lane: {n_lanes} outward lane(s) reserved on {lane_nets} "
+              f"net(s), {no_lane} pin(s) without a legal lane")
     print(f"Escape reserve: {sum(len(f) for _, _, f, _ in fines)} fine pin(s) on "
           f"{len(fines)} part(s); {n_pins} dog-bone(s) reserved on "
           f"{len(planned)} net(s), {len(unplaced)} pin(s) without a legal site")
