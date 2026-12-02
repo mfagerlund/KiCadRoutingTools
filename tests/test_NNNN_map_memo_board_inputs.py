@@ -120,6 +120,19 @@ def _oracle_base(floor):
                                          not routing_defaults.MASK_KEEPOUTS))]
     with mock.patch.object(routing_defaults, 'MASK_KEEPOUTS', routing_defaults.MASK_KEEPOUTS):
         _run_edits(get, builds, edits)
+    # A read-only rule query fills the table's memo: nothing changed.
+    get()
+    n = len(builds)
+    cfg.rules.resolve('clearance', cfg.rules.item_for_net(1))
+    get()
+    assert len(builds) == n, "a rule query rebuilt the base map"
+    # A graded table holds what grading left on it, which does not pickle.
+    cfg.rules._grade_courtyards = (None, lambda: None, None)
+    get()
+    assert len(builds) == n, "grading rebuilt the base map"
+    cfg.rules.board_min['min_clearance'] = 0.9
+    get()
+    assert len(builds) == n + 1, "graded rules: the stale base map was served"
 
 
 def _run_edits(get, builds, edits):
@@ -164,7 +177,24 @@ def _tap_map(floor):
     get()
     get()
     assert len(builds) == 1
-    for n, (label, change) in enumerate(_edits(pcb, cfg, floor), start=2):
+    import routing_defaults
+    pcb.board_info.board_cutouts = [[(8., 8.), (9., 8.), (9., 9.), (8., 9.)]]
+    pcb.sense_branches = [{'net': 'SIG', 'reason': 'unresolved'}]
+    pcb.board_info.mask_keepouts = None
+    edits = [
+        ('cutout point', lambda: pcb.board_info.board_cutouts[0].__setitem__(1, (12., 8.))),
+        ('sense branch field', lambda: pcb.sense_branches[0].__setitem__('reason', None)),
+        ('mask default', lambda: setattr(routing_defaults, 'MASK_KEEPOUTS',
+                                         not routing_defaults.MASK_KEEPOUTS)),
+    ] + _edits(pcb, cfg, floor)
+    with mock.patch.object(routing_defaults, 'MASK_KEEPOUTS', routing_defaults.MASK_KEEPOUTS):
+        _tap_edits(get, builds, edits)
+
+
+def _tap_edits(get, builds, edits):
+    get()
+    assert len(builds) == 2, "the tap map was not reused"
+    for n, (label, change) in enumerate(edits, start=3):
         change()
         get()
         assert len(builds) == n, f"{label}: the stale tap map was served"

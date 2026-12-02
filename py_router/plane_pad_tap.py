@@ -620,7 +620,11 @@ def _tap_window_key(local: PCBData, parent: PCBData):
                  and k not in ('segments', 'vias', 'pads_by_net', 'board_info'))
     # In-place edits the identities above cannot see: a keep-out rule area
     # changed where it stands in the list.
-    kov = _keepouts_value(bi)
+    # ... a board cutout's vertices moved, or a sense branch's fields changed.
+    from net_rescue import _value_digest
+    kov = (_keepouts_value(bi),
+           _value_digest(getattr(bi, 'board_cutouts', None) or None, refs),
+           _value_digest(getattr(local, 'sense_branches', None) or None, refs))
     return (segs, vias, tuple(pads), bkey, rest, kov), refs
 
 
@@ -648,9 +652,12 @@ def _memo_window_build(parent: PCBData, builder, wkey, local: PCBData, config,
     # The copper-to-hole floor is read off the project file (or the live
     # design settings), not held in the window or the config: a writeback
     # changes it under an unchanged board.
+    # Likewise the mask default a board with mask_keepouts unset falls back to.
     from obstacle_map import resolve_hole_clearance
+    import routing_defaults
     key = (builder.__name__, wkey[0], _config_key(config), net_id, args,
-           tuple(sorted(kwargs.items())), resolve_hole_clearance(local, config))
+           tuple(sorted(kwargs.items())), resolve_hole_clearance(local, config),
+           routing_defaults.MASK_KEEPOUTS)
     hit = cache.get(key)
     if hit is not None:
         cache.move_to_end(key)

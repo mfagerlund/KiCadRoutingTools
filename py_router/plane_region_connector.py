@@ -3958,6 +3958,18 @@ class IncrementalBaseMap:
         return self.obstacles
 
 
+def _rules_digest(rules, keep):
+    """A design-rule table by the content of its declared fields. The private
+    ones are left out: the resolver's memos fill on a read-only query, and a
+    graded table holds its board, which does not pickle."""
+    import dataclasses
+    from net_rescue import _value_digest
+    if not dataclasses.is_dataclass(rules) or isinstance(rules, type):
+        return _value_digest(rules, keep)
+    return tuple((f.name, _value_digest(getattr(rules, f.name), keep))
+                 for f in dataclasses.fields(rules) if not f.name.startswith('_'))
+
+
 def base_map_stamp(pcb_data, config, *args):
     """What build_base_obstacles reads besides tracks and vias, as (stamp,
     keep) for IncrementalBaseMap.get: the config by field, the pads by
@@ -3975,7 +3987,7 @@ def base_map_stamp(pcb_data, config, *args):
     # its copper stays leaves its blocks in an extended map). The mask flag
     # None means the module default, so that is part of the value too.
     bi = getattr(pcb_data, 'board_info', None)
-    more = (_value_digest(getattr(config, 'rules', None), keep),
+    more = (_rules_digest(getattr(config, 'rules', None), keep),
             _value_digest(getattr(bi, 'board_cutouts', None), keep),
             _value_digest(getattr(pcb_data, '_net_keepouts', None), keep),
             _value_digest(getattr(pcb_data, 'sense_branches', None), keep),
