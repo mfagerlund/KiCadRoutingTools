@@ -29,9 +29,11 @@ Checks:
      0.5/0.2 and OPEN's via keeps 0.6/0.3, and KiCad's own DRC
      (kicad-cli, when installed) reports no error on the routed board.
   4. A run asked for the minimum itself (--via-size 0.5 --via-drill 0.2,
-     as a floors or rip retry passes it): knob off every via is 0.5/0.2;
-     knob on the run routes at the class via, OPEN's via is 0.6/0.3, the
-     via inside the fence is 0.5/0.2 and the vias equal those of run 3.
+     as a floors or rip retry passes it): knob off every via is 0.5/0.2,
+     and so it is with KICAD_RELAX_VIA alone or KICAD_VIA_CLASS_FIRST
+     alone. With both knobs the run routes at the class via, OPEN's via
+     is 0.6/0.3, the via inside the fence is 0.5/0.2 and the vias equal
+     those of run 3.
 
     python3 tests/test_NNNN_relax_via.py
 """
@@ -120,12 +122,15 @@ def make_board(path):
         json.dump(project, fh, indent=2)
 
 
-def route(tmp, board, knob, via=VIA):
-    out = os.path.join(tmp, f'out_{int(knob)}_{via[0]:g}.kicad_pcb')
+def route(tmp, board, knob, via=VIA, class_first=False):
+    out = os.path.join(tmp, f'out_{int(knob)}{int(class_first)}_{via[0]:g}.kicad_pcb')
     env = dict(os.environ)
     env.pop('KICAD_RELAX_VIA', None)
+    env.pop('KICAD_VIA_CLASS_FIRST', None)
     if knob:
         env['KICAD_RELAX_VIA'] = '1'
+    if class_first:
+        env['KICAD_VIA_CLASS_FIRST'] = '1'
     r = run_check([sys.executable, '-X', 'utf8', tool('route.py'), board, out,
                    '--nets', 'SIG', 'OPEN', '--layers', 'F.Cu', 'B.Cu',
                    '--track-width', str(NET_W), '--clearance', str(CLEARANCE),
@@ -167,13 +172,15 @@ def kicad_drc_errors(out):
 
 
 print("1. opt-in")
-saved = os.environ.pop('KICAD_RELAX_VIA', None)
+saved = {k: os.environ.pop(k, None) for k in ('KICAD_RELAX_VIA', 'KICAD_VIA_CLASS_FIRST')}
 try:
     import env_knobs
     check("RELAX_VIA is off by default", not getattr(env_knobs, 'RELAX_VIA', True))
+    check("VIA_CLASS_FIRST is off by default", not getattr(env_knobs, 'VIA_CLASS_FIRST', True))
 finally:
-    if saved is not None:
-        os.environ['KICAD_RELAX_VIA'] = saved
+    for k, v in saved.items():
+        if v is not None:
+            os.environ[k] = v
 
 tmp = tempfile.mkdtemp(prefix='trelaxv_')
 try:
@@ -228,8 +235,18 @@ try:
     check("knob off: the open-board via ships at the asked minimum",
           sizes([v for v in pcb.vias if v.net_id == opn]) == [MIN_VIA],
           str(sizes(pcb.vias)))
-    out, log, summ = route(tmp, board, True, MIN_VIA)
-    check("knob on: the log says the run routes at the class via",
+    for knob, first, what in ((True, False, "KICAD_RELAX_VIA alone"),
+                              (False, True, "KICAD_VIA_CLASS_FIRST alone")):
+        out, log, summ = route(tmp, board, knob, MIN_VIA, class_first=first)
+        pcb = parse_kicad_pcb(out)
+        check(f"{what}: the run keeps the via it asked for",
+              'routing at the class via' not in log
+              and bool(pcb.vias) and set(sizes(pcb.vias)) == {MIN_VIA},
+              str(sizes(pcb.vias)))
+        ok, txt = connected(out)
+        check(f"{what}: all pads connected (check_connected)", ok, txt)
+    out, log, summ = route(tmp, board, True, MIN_VIA, class_first=True)
+    check("both knobs: the log says the run routes at the class via",
           'routing at the class via' in log,
           next((l for l in log.splitlines() if 'Relax via: --via-size' in l), 'no line'))
     ok, txt = connected(out)

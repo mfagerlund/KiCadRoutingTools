@@ -16,6 +16,8 @@ With the knob:
     add_small_static_vias_batch). Without it a rung-1 query reads the static
     bitmap of the class via, so the small via gains room only against
     routed copper and never against pads, existing tracks or keep-outs;
+  * with KICAD_VIA_CLASS_FIRST as well (off by default; without it such a
+    run routes every via at the size it asked for), the next two points:
   * a run asked for a via under the Default class via (--via-size at the
     board minimum, as a floors or rip retry passes it) routes at the class
     via and keeps the asked size as that rung (`class_first`). Without this

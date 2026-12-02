@@ -341,6 +341,7 @@ def refresh() -> None:
     g['RELAX_VIA_GRID'] = _opt_in('KICAD_RELAX_VIA_GRID')  # via track keep-out at its exact radius, not rounded up to whole cells (opt-in)
     g['HOLE_FLOOR'] = _opt_in('KICAD_HOLE_FLOOR')  # new vias and tracks hold the board's hole clearance at every clearance rung (opt-in)
     g['RELAX_VIA'] = _opt_in('KICAD_RELAX_VIA')  # class via where it fits, the board's minimum via where it does not, in the main pass (opt-in)
+    g['VIA_CLASS_FIRST'] = _opt_in('KICAD_VIA_CLASS_FIRST')  # with KICAD_RELAX_VIA: a run asked for a via under the class via routes at the class via, the asked size only where it does not fit (opt-in)
     g['RELAX_WIDTH'] = _opt_in('KICAD_RELAX_WIDTH')  # every signal net may neck to the rule floor (opt-in)
     g['PAIR_RIP'] = _opt_in('KICAD_PAIR_RIP')  # a rip-up of one half of a named P/N pair rips and re-routes its partner with it (opt-in)
     g['ESCAPE_YIELD'] = _opt_in('KICAD_ESCAPE_YIELD')  # a net that fails at a pad whose exit corridor holds an unrouted neighbour's reserved dog-bone releases that reservation and routes once more; the reservation comes back when it still fails (opt-in)

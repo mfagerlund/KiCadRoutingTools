@@ -11490,11 +11490,12 @@ For differential pair routing, use route_diff.py:
     # #530 decision 4: likewise for the via -- omitted, each net's via is its
     # own class / rule draw size (per-net via rungs in the obstacle map).
     _vs_explicit = args.via_size is not None or args.via_drill is not None
-    # KICAD_RELAX_VIA: a run asked to route at a via under the Default class
+    # KICAD_RELAX_VIA + KICAD_VIA_CLASS_FIRST: a run asked to route at a via under the Default class
     # via (a floors or rip retry that passes the board minimum) keeps the
     # class via as its via and takes the asked size only where the class via
     # does not fit (relax_via.class_first).
-    if env_knobs.RELAX_VIA and not getattr(args, 'via_span', None):
+    if (env_knobs.RELAX_VIA and env_knobs.VIA_CLASS_FIRST
+            and not getattr(args, 'via_span', None)):
         from relax_via import class_first as _relax_class_first
         _lift = _relax_class_first(args.via_size, args.via_drill,
                                    board_default_netclass_param(args.input_file, 'via_diameter'),
