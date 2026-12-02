@@ -744,7 +744,10 @@ class _Occ:
                         o1 = c1
                     if o1 <= o0:
                         continue
-                    si = _seg_row_slice(x1, y1, x2, y2, y, r_in)
+                    # r_in <= 0 (r under the guard band): no cell is surely
+                    # inside, and the slice would square the negative radius
+                    si = (_seg_row_slice(x1, y1, x2, y2, y, r_in)
+                          if r_in > 0.0 else None)
                     i0 = i1 = o1
                     if si is not None:
                         i0 = bisect_left(xv, si[0])
