@@ -128,6 +128,7 @@ class _Board:
         self.vias = list(pcb_data.vias)        # (other nets filtered per test)
         self.segs = list(pcb_data.segments)
         self.planned = []                       # copper planned in this run
+        self.behind = 0
         bb = pcb_data.board_info.board_bounds if pcb_data.board_info else None
         self.bounds = bb
         self.edge = config.board_edge_clearance or config.clearance
@@ -140,18 +141,21 @@ class _Board:
         except Exception:
             self.hole = float(getattr(config, 'hole_clearance', 0.0) or 0.0)
 
-    def _hole_need(self, ring_need, extra=0.0):
+    def _hole_need(self, ring_need, extra=0.0, drill=None):
         """Centre distance a new via keeps from other-net copper: the ring
         at `ring_need`, or the drill at the hole floor, whichever is more."""
-        dr = self.cfg.via_drill / 2
+        dr = (drill or self.cfg.via_drill) / 2
         return max(ring_need + extra, dr + self.hole)
 
     def _near(self, items, x, y, span, key):
         return [o for o in items if abs(key(o)[0] - x) <= span and abs(key(o)[1] - y) <= span]
 
-    def via_ok(self, net_id, x, y, clr):
+    def via_ok(self, net_id, x, y, clr, size=None):
+        """`size` (diameter, drill) tests a via other than the run's."""
         cfg = self.cfg
         vr, dr = cfg.via_size / 2, cfg.via_drill / 2
+        if size:
+            vr, dr = size[0] / 2, size[1] / 2
         if self.bounds:
             x0, y0, x1, y1 = self.bounds
             m = vr + self.edge
@@ -169,7 +173,7 @@ class _Board:
                 continue
             if not any(l in cfg.layers or l == '*.Cu' for l in q.layers):
                 continue
-            need = self._hole_need(vr + clr, self.cfg.via_hole_extra(clr, pad=q))
+            need = self._hole_need(vr + clr, self.cfg.via_hole_extra(clr, pad=q), 2 * dr)
             if _pad_dist_pt(q, x, y) < need - 1e-9:
                 return False
         for v in self.vias + [o for o in self.planned if o[0] == 'via']:
@@ -197,7 +201,7 @@ class _Board:
             if (min(a[0], b[0]) > x + span or max(a[0], b[0]) < x - span
                     or min(a[1], b[1]) > y + span or max(a[1], b[1]) < y - span):
                 continue
-            need = self._hole_need(vr + clr, self.cfg.via_hole_extra(clr))
+            need = self._hole_need(vr + clr, self.cfg.via_hole_extra(clr), 2 * dr)
             if _pt_seg(x, y, *a, *b) < need + w / 2 - 1e-9:
                 return False
         return True
@@ -357,7 +361,17 @@ def _min_pitch(pads):
     return best or 0.0
 
 
-def _row_geom(p, pads, config, w, clr):
+class _Site(tuple):
+    """A via site (x, y) reserved at a via other than the run's: `size` is
+    its (diameter, drill)."""
+    size = None
+
+
+def _site_size(config, via):
+    return getattr(via, 'size', None) or (config.via_size, config.via_drill)
+
+
+def _row_geom(p, pads, config, w, clr, via_size=None):
     """The pin's exit: axis (horiz), outward sign, its lateral coordinate,
     the row's outer edge along the axis, the pitch, the bend coordinate just
     past the row and the first via depth."""
@@ -392,7 +406,7 @@ def _row_geom(p, pads, config, w, clr):
                 edge = max(edge, far) if sgn > 0 else min(edge, far)
     pitch = pitch or (2 * max(phx, phy))
     g = config.grid_step
-    vr = config.via_size / 2
+    vr = (via_size or config.via_size) / 2
     return {'horiz': horiz, 'sgn': sgn, 'pc': pc, 'a0': a0, 'edge': edge,
             'pitch': pitch,
             'bend': _snap_out(edge + sgn * (clr + w / 2), g, sgn),
@@ -507,8 +521,8 @@ def _bga_cands(p, pads, config, dest):
     return out
 
 
-def _legal(board, p, via, pts, w, clr, layer):
-    if not board.via_ok(p.net_id, via[0], via[1], clr):
+def _legal(board, p, via, pts, w, clr, layer, size=None):
+    if not board.via_ok(p.net_id, via[0], via[1], clr, size):
         return False
     for a, b in zip(pts, pts[1:]):
         if not board.stub_ok(p.net_id, a, b, w, layer, clr, p):
@@ -537,9 +551,95 @@ def _pick(board, pcb_data, config, p, cands, w, clr, layer, neck):
     return None
 
 
+def _held_wide(p, pads, config, layer):
+    """KICAD_ESCAPE_EACH_PART: p is fine at the width its net routes at now
+    (no floor narrowed it, a board rule holds it), so no track passes beside
+    it and no lane is reserved for it. The via its net holds at another part
+    does not let it out of this row."""
+    w = config.get_net_track_width(p.net_id, layer)
+    clr = config.get_net_clearance(p.net_id)
+    gaps = [_pad_gap(p, q) for q in pads
+            if q is not p and q.net_id != p.net_id and fe._on_layer(q, layer)
+            and not (getattr(q, 'drill', 0) or 0) > 0]
+    return bool(gaps) and min(gaps) < w + 2 * clr - 1e-9
+
+
+def _behind(geo, config, w, clr, via_size):
+    """geo turned to the other side of the row: the via goes under the
+    part's body, between its rows, where no pad or lane is."""
+    g = config.grid_step
+    sgn = -geo['sgn']
+    edge = 2 * geo['a0'] - geo['edge']
+    return dict(geo, sgn=sgn, edge=edge,
+                bend=_snap_out(edge + sgn * (clr + w / 2), g, sgn),
+                d0=_snap_out(edge + sgn * (clr + via_size / 2), g, sgn))
+
+
+def _pocket_cands(p, geo, config):
+    """Every grid site of the pocket geo faces, nearest first: depths from
+    the row out past two vias, laterals to 1.5 pitches either way."""
+    g = config.grid_step
+    n = int(round(1.5 * geo['pitch'] / g))
+    out = []
+    for k in range(int(math.ceil(2 * config.via_size / g)) + 1):
+        depth = geo['d0'] + geo['sgn'] * k * g
+        for m in range(-n, n + 1):
+            via, pts = _bone(p, geo, depth, geo['pc'] + m * g, g)
+            out.append((k * g + 1.5 * abs(m) * g, via, pts))
+    out.sort(key=lambda c: c[0])
+    return out
+
+
+def _front_closed(board, config, p, pads, layer, w, clr, size):
+    """No via of `size` fits in front of p on the board as it came: parts
+    and placed copper close the pocket, not this run's reservations."""
+    keep, board.planned = board.planned, []
+    try:
+        geo = _row_geom(p, pads, config, w, clr, size[0])
+        return not any(_legal(board, p, v, pts, w, clr, layer, size)
+                       for _, v, pts in _pocket_cands(p, geo, config))
+    finally:
+        board.planned = keep
+
+
+def _pick_boxed(board, config, planned, boxed, small):
+    """Commit dog-bones for the pins `boxed` whose row front had no site for
+    the run's via; returns the pins still without one. The pins the board
+    itself closes in (no site in front at the board's minimum via `small`
+    even before this run reserved any) go first, behind the row: they have
+    no other way out. The others take their nearest legal site: in front at
+    `small` (None without KICAD_RELAX_VIA), then behind the row at the run's
+    via, then there at `small`."""
+    run = (config.via_size, config.via_drill)
+    shut = {id(b[0]) for b in boxed
+            if _front_closed(board, config, b[0], b[1], b[2], b[3], b[4], small or run)}
+    left = []
+    for p, pads, layer, w, clr in sorted(boxed, key=lambda b: id(b[0]) not in shut):
+        tries = ((run, True), (small, True))
+        if id(p) not in shut:
+            tries = ((small, False),) + tries
+        for size, behind in tries:
+            if size is None:
+                continue
+            geo = _row_geom(p, pads, config, w, clr, size[0])
+            if behind:
+                geo = _behind(geo, config, w, clr, size[0])
+            pick = next(((v, pts) for _, v, pts in _pocket_cands(p, geo, config)
+                         if _legal(board, p, v, pts, w, clr, layer, size)), None)
+            if pick is not None:
+                site = _Site(pick[0])
+                if size != run:
+                    site.size = size
+                board.behind += behind
+                _commit(board, config, planned, p, site, pick[1], layer, w)
+                break
+        else:
+            left.append(p)
+    return left
+
+
 def _commit(board, config, planned, p, via, pts, layer, w):
-    board.planned.append(('via', via[0], via[1], config.via_size,
-                          config.via_drill, p.net_id))
+    board.planned.append(('via', via[0], via[1], *_site_size(config, via), p.net_id))
     for a, b in zip(pts, pts[1:]):
         board.planned.append(('seg', a, b, w, layer, p.net_id))
     planned.setdefault(p.net_id, []).append((p, via, pts, layer, w))
@@ -564,6 +664,19 @@ def plan(pcb_data, config, net_ids, by_fp=None, only_pads=None, verbose=False,
     # net that already holds a reserved via at a finer part reaches every
     # layer there, so its pins on a coarser row escape without a second one.
     parts.sort(key=lambda t: (not t[3], _min_pitch(t[1]), t[0]))
+    # KICAD_ESCAPE_EACH_PART: a row pin that is fine at the width its net is
+    # held at gets its own dog-bone at every part; the via its net holds at
+    # another part does not let it out of this row. The pins with no site
+    # in front of the row are placed in one pass after every part: in front
+    # at the board's minimum via (KICAD_RELAX_VIA), else behind the row,
+    # under the part's body.
+    each = bool(env_knobs.ESCAPE_EACH_PART)
+    small = None
+    if each and env_knobs.RELAX_VIA:
+        import relax_via
+        small = relax_via.board_min_via(config, pcb_data)
+    held = set()
+    boxed = []
     for ref, pads, fine, bga in parts:
         jobs = []
         for p in fine:
@@ -571,9 +684,12 @@ def plan(pcb_data, config, net_ids, by_fp=None, only_pads=None, verbose=False,
                 continue
             if fe._has_own_copper(pcb_data, p):
                 continue  # already escaped (pre-existing route or stub)
-            if not bga and only_pads is None and p.net_id in planned:
-                continue
             layer = next(l for l in p.layers if l in config.layers)
+            wide = each and not bga and _held_wide(p, pads, config, layer)
+            if not bga and only_pads is None and p.net_id in planned and not wide:
+                continue
+            if wide:
+                held.add(id(p))
             if not bga and not _flanked(p, pads, zones):
                 if p.net_id in weak:
                     continue
@@ -637,10 +753,21 @@ def plan(pcb_data, config, net_ids, by_fp=None, only_pads=None, verbose=False,
                 p, layer, w, clr, dest = j
                 pick = _pick(board, pcb_data, config, p,
                              _single_cands(p, geo, config, dest), w, clr, layer, neck)
+                if pick is None and id(p) in held:
+                    boxed.append((p, pads, layer, w, clr))
+                    continue
                 if pick is None:
                     unplaced.append(p)
                 else:
                     _commit(board, config, planned, p, pick[0], pick[1], layer, pick[2])
+    unplaced += _pick_boxed(board, config, planned, boxed, small)
+    if each and only_pads is None:
+        n = sum(1 for items in planned.values() for q, *_ in items if id(q) in held)
+        ns = sum(1 for items in planned.values() for q, v, *_ in items
+                 if id(q) in held and getattr(v, 'size', None))
+        print(f"Escape each part: {len(held)} row pin(s) of a net held at its width; "
+              f"{n} dog-bone(s) reserved ({ns} at the board minimum via, "
+              f"{board.behind} behind the row), {len(held) - n} without a legal site")
     return planned, unplaced
 
 
@@ -648,7 +775,8 @@ def _copper(pcb_data, config, net_id, items):
     """Lay the planned items of one net into pcb_data; returns the objects."""
     from kicad_parser import Segment, Via
     out = []
-    for p, (vx, vy), pts, layer, w in items:
+    for p, _via, pts, layer, w in items:
+        vx, vy = _via
         for a, b in zip(pts, pts[1:]):
             if math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-6:
                 continue
@@ -656,7 +784,8 @@ def _copper(pcb_data, config, net_id, items):
                         width=w, layer=layer, net_id=net_id)
             pcb_data.segments.append(s)
             out.append(s)
-        v = Via(x=vx, y=vy, size=config.via_size, drill=config.via_drill,
+        size, drill = _site_size(config, _via)
+        v = Via(x=vx, y=vy, size=size, drill=drill,
                 layers=[config.layers[0], config.layers[-1]], net_id=net_id)
         pcb_data.vias.append(v)
         out.append(v)
