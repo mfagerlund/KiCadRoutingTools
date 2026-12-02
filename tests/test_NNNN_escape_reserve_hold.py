@@ -9,7 +9,9 @@ Checks:
   1. the pre-pass marks the BGA nets as held candidates;
   2. knob on: a failed BGA net's dog-bone stays on the board when the next
      net's bracket opens, and the same net adopts it when it routes again;
-  3. knob off: the same failure releases it at the next bracket (the
+  3. the same for power-named nets with no pour (weak nets, filtered
+     out of the fine-pin census but still BGA balls);
+  4. knob off: the same failure releases it at the next bracket (the
      default rule of test_NNNN_escape_reserve_release is unchanged).
 """
 import contextlib
@@ -26,13 +28,21 @@ sys.path.insert(0, os.path.join(ROOT, 'tests'))
 import test_NNNN_escape_reserve_bga as bga  # noqa: E402
 
 
-def _armed(d, name):
+def _armed(d, name, power=False):
     from kicad_parser import parse_kicad_pcb
     import escape_reserve as er
     import fine_escape as fe
-    pcb = parse_kicad_pcb(bga._write(d, name))
+    path = bga._write(d, name)
+    names = list(bga.NETS)
+    if power:  # power-named nets with no pour: weak, yet a ball's bone is its only exit
+        text = open(path).read()
+        for i, n in enumerate(bga.NETS):
+            text = text.replace(f'"{n}"', f'"VCC{i + 1}"')
+            names[i] = f'VCC{i + 1}'
+        open(path, 'w').write(text)
+    pcb = parse_kicad_pcb(path)
     cfg = bga._config()
-    ids = [nid for nid, n in pcb.nets.items() if n.name in bga.NETS]
+    ids = [nid for nid, n in pcb.nets.items() if n.name in names]
     with contextlib.redirect_stdout(io.StringIO()):
         er.escape_reserve_prepass(pcb, cfg, ids)
     st = getattr(pcb, fe._STATE)
@@ -46,13 +56,13 @@ def _on_board(pcb, objs):
     return [o for o in objs if id(o) in have]
 
 
-def _fail_then_next(d, name, on):
+def _fail_then_next(d, name, on, power=False):
     import env_knobs
     import fine_escape as fe
     saved = env_knobs.ESCAPE_HOLD
     env_knobs.ESCAPE_HOLD = on
     try:
-        pcb, cfg, ids, st = _armed(d, name)
+        pcb, cfg, ids, st = _armed(d, name, power)
         a, b = sorted(st.pending)[:2]
         objs_a = list(st.pending[a])
         marked = a in st.bga and b in st.bga
@@ -82,6 +92,11 @@ def check_hold(d):
                     "held dog-bone")
     print(f"  knob on, failed BGA bone kept and re-adopted: "
           f"{'ok' if not errs else 'NO'}")
+    marked, kept, _ = _fail_then_next(d, 'power.kicad_pcb', True, power=True)
+    if not (marked and kept):
+        errs.append("hold on: a power-named BGA net with no pour lost its "
+                    "dog-bone at the next net's bracket")
+    print(f"  knob on, power-named BGA bone kept: {'ok' if marked and kept else 'NO'}")
     return errs
 
 

@@ -717,7 +717,12 @@ def escape_reserve_prepass(pcb_data, config, net_ids, net_clearances=None,
                 st.plane.add(nid)
     st.nets |= nets
     st.dogbone |= nets
-    bga_refs = {ref for ref, _, _, bga in fines if bga}
+    import env_knobs
+    if env_knobs.ESCAPE_HOLD:  # every net, the weak ones too: a power ball's bone is its only exit as well
+        bga_refs = {ref for ref, _, _, bga in _fine_pins(pcb_data, config, net_ids,
+                                                         st.by_fp) if bga}
+    else:
+        bga_refs = set()
     st.bga |= {nid for nid, items in planned.items()
                if any(it[0].component_ref in bga_refs for it in items)}
     st.laid += laid
