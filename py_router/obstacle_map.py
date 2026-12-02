@@ -927,9 +927,31 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
             _rungs = _via_rungs(config, pcb_data)
             _env_small = _small_via_pair(config, pcb_data)
             for _r, (_d, _h) in enumerate(_rungs, 1):
-                if _env_small is not None and _r == 1:
-                    continue   # the #568 small rung keeps its base-less (static) discipline
                 from dataclasses import replace as _dc_replace
+                if _env_small is not None and _r == 1:
+                    # The #568 small rung keeps its base-less (static)
+                    # discipline: the class-via static bitmap answers for the
+                    # base copper. KICAD_RELAX_VIA gives it the base at its
+                    # own (board-minimum) via instead, as a second static
+                    # bitmap, so that via is held off static copper by its
+                    # own reach and no further.
+                    import env_knobs as _ek
+                    if (_ek.RELAX_VIA and static_base and hasattr(
+                            _real_obstacles, 'add_small_static_vias_batch')):
+                        _sub = build_base_obstacle_map(
+                            pcb_data, _dc_replace(config, via_size=_d, via_drill=_h),
+                            nets_to_route, extra_clearance, net_clearances,
+                            static_base=False, _rung_pass=True,
+                            stamp_pads=stamp_pads)
+                        _cells = np.ascontiguousarray(np.asarray(
+                            _sub.blocked_via_cells_at_rung(0),
+                            dtype=np.int32).reshape(-1, 2))
+                        del _sub
+                        _real_obstacles.add_small_static_vias_batch(_cells)
+                        print(f"  obstacles[relax via {_d:g}/{_h:g}]: {len(_cells)} "
+                              f"static via cell(s) at the board-minimum via",
+                              flush=True)
+                    continue
                 _proxy_out = []
                 _sub = build_base_obstacle_map(
                     pcb_data, _dc_replace(config, via_size=_d, via_drill=_h),

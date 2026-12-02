@@ -235,6 +235,12 @@ pub struct GridObstacleMap {
     /// copper layers, so one layer suffices (matches `blocked_vias` being a single
     /// map, not per-layer).
     static_via_bitmap: BlockedBitmap,
+    /// KICAD_RELAX_VIA: the PERMANENT via keep-out of rung 1 (the board-minimum
+    /// via), stamped at that via's own reach. When set, a rung-1 query reads
+    /// it INSTEAD of `static_via_bitmap` (stamped at the run's class via), so
+    /// the small via is held off static copper by its own radius, not the
+    /// class via's. None = rung 1 reads the class-via bitmap as before.
+    small_static_via: Option<BlockedBitmap>,
     /// Blocked via positions: packed (gx, gy) -> ref count
     pub blocked_vias: RefGrid,
     /// #568 / #530: via blocking at every OTHER via geometry a search may use,
@@ -291,6 +297,7 @@ impl GridObstacleMap {
             blocked_bitmap: BlockedBitmap::new(num_layers),
             static_blocked_bitmap: BlockedBitmap::new(num_layers),
             static_via_bitmap: BlockedBitmap::new(1),
+            small_static_via: None,
             blocked_vias: RefGrid::new(1),
             blocked_vias_rungs: Vec::new(),
             stub_proximity: FxHashMap::default(),
@@ -348,6 +355,7 @@ impl GridObstacleMap {
             blocked_bitmap: self.blocked_bitmap.clone(),
             static_blocked_bitmap: self.static_blocked_bitmap.clone(),
             static_via_bitmap: self.static_via_bitmap.clone(),
+            small_static_via: self.small_static_via.clone(),
             blocked_vias: self.blocked_vias.clone(),
             blocked_vias_rungs: self.blocked_vias_rungs.clone(),
             stub_proximity: self.stub_proximity.clone(),
@@ -375,6 +383,7 @@ impl GridObstacleMap {
             blocked_bitmap: self.blocked_bitmap.clone(),
             static_blocked_bitmap: self.static_blocked_bitmap.clone(),
             static_via_bitmap: self.static_via_bitmap.clone(),
+            small_static_via: self.small_static_via.clone(),
             blocked_vias: self.blocked_vias.clone(),
             blocked_vias_rungs: self.blocked_vias_rungs.clone(),
             stub_proximity: self.stub_proximity.clone(),
@@ -439,9 +448,13 @@ impl GridObstacleMap {
         // extra cells must survive the freeze, so a rung map is only cleared
         // when it is a subset of what was frozen (#530); otherwise its cells
         // beyond the frozen set are kept as a dynamic overlay.
-        for m in self.blocked_vias_rungs.iter_mut() {
+        for (i, m) in self.blocked_vias_rungs.iter_mut().enumerate() {
             let mut keep = RefGrid::new(1);
-            let svb = &self.static_via_bitmap;
+            // rung 1 with its own static keep-out is filtered against that
+            let svb = match (i, self.small_static_via.as_ref()) {
+                (0, Some(b)) => b,
+                _ => &self.static_via_bitmap,
+            };
             m.for_each(|_, gx, gy, c| {
                 if !svb.test(gx, gy, 0) { keep.add(gx, gy, 0, c); }
             });
@@ -593,7 +606,26 @@ impl GridObstacleMap {
     /// Number of blocked cells at `rung` (0 when the rung is unpopulated).
     pub fn rung_len(&self, rung: usize) -> usize {
         if rung == 0 { return self.blocked_vias.len(); }
-        self.blocked_vias_rungs.get(rung - 1).map(|m| m.len()).unwrap_or(0)
+        // rung 1 with its own static keep-out is populated even with no
+        // dynamic row (callers read > 0 as "this rung answers for itself")
+        let own = if rung == 1 && self.small_static_via.is_some() { 1 } else { 0 };
+        self.blocked_vias_rungs.get(rung - 1).map(|m| m.len()).unwrap_or(0) + own
+    }
+
+    /// KICAD_RELAX_VIA: stamp rung 1's own PERMANENT via keep-out (shape
+    /// N x 2: gx, gy), the base copper at the board-minimum via's reach.
+    /// From the first call on, rung-1 queries read this bitmap and no longer
+    /// the class-via static bitmap.
+    pub fn add_small_static_vias_batch(&mut self, vias: PyReadonlyArray2<i32>) {
+        let bm = self.small_static_via.get_or_insert_with(|| BlockedBitmap::new(1));
+        for row in vias.as_array().rows() {
+            bm.set(row[0], row[1], 0);
+        }
+    }
+
+    /// True when rung 1 carries its own static keep-out.
+    pub fn has_small_static_vias(&self) -> bool {
+        self.small_static_via.is_some()
     }
 
     pub fn add_blocked_via_rung(&mut self, rung: usize, gx: i32, gy: i32) {
@@ -653,18 +685,24 @@ impl GridObstacleMap {
     /// have been populated by the caller.
     pub fn is_via_blocked_rung(&self, gx: i32, gy: i32, rung: usize) -> bool {
         if rung >= 1 {
-            if let Some(m) = self.blocked_vias_rungs.get(rung - 1) {
-                if !m.is_empty() {
+            let own = if rung == 1 { self.small_static_via.as_ref() } else { None };
+            let m = self.blocked_vias_rungs.get(rung - 1);
+            if own.is_some() || m.map_or(false, |m| !m.is_empty()) {
+                if let Some(m) = m {
                     if m.contains(gx, gy, 0) { return true; }
-                    if self.static_via_bitmap.test(gx, gy, 0) { return true; }
-                    let key = pack_xy(gx, gy);
-                    for (min_gx, min_gy, max_gx, max_gy) in &self.bga_zones {
-                        if gx >= *min_gx && gx <= *max_gx && gy >= *min_gy && gy <= *max_gy {
-                            return !self.allowed_cells.contains(&key);
-                        }
-                    }
-                    return false;
                 }
+                let held = match own {
+                    Some(b) => b.test(gx, gy, 0),
+                    None => self.static_via_bitmap.test(gx, gy, 0),
+                };
+                if held { return true; }
+                let key = pack_xy(gx, gy);
+                for (min_gx, min_gy, max_gx, max_gy) in &self.bga_zones {
+                    if gx >= *min_gx && gx <= *max_gx && gy >= *min_gy && gy <= *max_gy {
+                        return !self.allowed_cells.contains(&key);
+                    }
+                }
+                return false;
             }
         }
         self.is_via_blocked(gx, gy)

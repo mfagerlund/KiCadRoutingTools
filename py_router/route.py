@@ -4456,6 +4456,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         from fine_net_floor import apply_relax as relax_width_apply
         relax_width_apply(pcb_data, config,
                           [nid for _, nid in single_ended_nets], verbose=verbose)
+    if env_knobs.RELAX_VIA:
+        from relax_via import announce as relax_via_announce
+        relax_via_announce(config, pcb_data)
     if env_knobs.RELAX_CORNER:
         print("Relax corner: armed (KICAD_RELAX_CORNER): pad keep-outs without "
               "the half-cell corner buffer")

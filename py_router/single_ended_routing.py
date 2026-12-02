@@ -4501,27 +4501,45 @@ def _route_with_via_unblock(router, obstacles, config, sources, targets, track_m
         _rung1_held = obstacles.rung_len(1) > 0
     except (AttributeError, TypeError):
         _rung1_held = obstacles.get_stats()[7] > 0
-    if (((bwd_i and bwd_i < lim) or (fwd_i and fwd_i < lim))
-            and _rung1_held):
+    _boxed = bool((bwd_i and bwd_i < lim) or (fwd_i and fwd_i < lim))
+    # KICAD_RELAX_VIA: any connection that failed at the class via is
+    # searched once more on the small rung, at the budget it failed at (an
+    # endpoint that is not boxed needs more than the probe budget). Plan
+    # probes keep the boxed-only rule (they register nothing).
+    _relax = (env_knobs.RELAX_VIA and not _boxed
+              and not getattr(config, 'plan_probe', False))
+    if (_boxed or _relax) and _rung1_held:
         _rp = _rung_search_pair(config, pcb_data)
         if _rp is not None:
-            _rcfg = replace(config, via_rung=1,
-                            max_iterations=config.max_probe_iterations)
+            _rcfg = (replace(config, via_rung=1) if _relax else
+                     replace(config, via_rung=1,
+                             max_iterations=config.max_probe_iterations))
+            if env_knobs.RELAX_VIA:
+                import relax_via
+                relax_via.note(retried=1)
             _r1 = _route_main_connection(
                 router, obstacles, _rcfg, sources, targets, track_margin,
                 pcb_data, net_id, print_prefix, direction_labels,
                 single_direction, waypoints, pad_sources=pad_sources)
             if _r1[0] is not None:
-                print(f"{print_prefix}{GREEN}Boxed endpoint unblocked by "
-                      f"rung-{_rp[0]}/{_rp[1]} via search (no pre-placed "
-                      f"via){RESET}")
+                if _relax:
+                    print(f"{print_prefix}{GREEN}Relax via: routed on the "
+                          f"board-minimum {_rp[0]}/{_rp[1]} via rung{RESET}")
+                else:
+                    print(f"{print_prefix}{GREEN}Boxed endpoint unblocked by "
+                          f"rung-{_rp[0]}/{_rp[1]} via search (no pre-placed "
+                          f"via){RESET}")
                 # #589 probe hygiene: no persistent registration from plan
                 # probes (see _place_shrunk_via_in_pad_impl).
                 if not getattr(config, 'plan_probe', False):
+                    _n0 = len(getattr(pcb_data, '_unblock_via_sizes', None) or {})
                     _register_rung_path_vias(pcb_data, obstacles, _r1[0],
                                              _rp[0], _rp[1],
                                              own_rung=getattr(config, 'via_rung', 0),
                                              net_id=net_id)
+                    if env_knobs.RELAX_VIA:
+                        relax_via.note(routed=1, vias=len(
+                            pcb_data._unblock_via_sizes) - _n0)
                 return _r1 + ([], [])
 
     # Each placed unblock via holds the retry searches hole-to-hole off its

@@ -759,6 +759,17 @@ def _small_via_pair(config, pcb_data):
     if getattr(pcb_data, '_via_rung_unsafe', False):
         set_rung_unsafe(True)   # make the raw mirrors honor it too
         return None
+    if env_knobs.RELAX_VIA:
+        # KICAD_RELAX_VIA: the small rung is the board's own minimum via
+        # (relax_via.board_min_via); the fab-ladder pick below is the
+        # fallback on a board that declares none.
+        try:
+            from relax_via import board_min_via
+            _bm = board_min_via(config, pcb_data)
+        except Exception:                                      # noqa: BLE001
+            _bm = None
+        if _bm is not None:
+            return _bm
     try:
         from fab_tiers import escalation_rungs
         ncu = len([l for l in (pcb_data.board_info.copper_layers or [])
