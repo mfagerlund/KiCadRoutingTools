@@ -21,6 +21,10 @@ const GROW_MARGIN: i64 = 128;
 /// a 200 x 200 mm board at a 0.05 mm grid fits. Beyond it cells go to the
 /// hash overflow (exact, just slower).
 pub const DENSE_MAX_CELLS: i64 = 1 << 24;
+/// A count that reached u16::MAX stays there: adds saturate and removes leave
+/// it, so a cell stamped 65,535 times or more stays present (blocked) for the
+/// life of the store instead of wrapping to absent.
+const SATURATED: u16 = u16::MAX;
 
 #[inline]
 fn key(gx: i32, gy: i32) -> u64 {
@@ -153,6 +157,7 @@ impl RefGrid {
     }
 
     /// Add `n` (> 0) references; true when the cell went from absent to present.
+    /// The count saturates at u16::MAX (see SATURATED).
     #[inline]
     pub fn add(&mut self, gx: i32, gy: i32, layer: usize, n: u16) -> bool {
         if self.idx(gx, gy).is_none() {
@@ -163,13 +168,13 @@ impl RefGrid {
                 let j = layer * self.plane() + i;
                 let p = &mut self.counts[j];
                 let was = *p;
-                *p = was.wrapping_add(n);
+                *p = was.saturating_add(n);
                 was == 0
             }
             None => {
                 let c = self.overflow[layer].entry(key(gx, gy)).or_insert(0);
                 let was = *c;
-                *c = was.wrapping_add(n);
+                *c = was.saturating_add(n);
                 was == 0
             }
         };
@@ -185,7 +190,8 @@ impl RefGrid {
         self.add(gx, gy, layer, 1)
     }
 
-    /// Drop one reference; true on the 1 -> 0 transition. Absent: no-op.
+    /// Drop one reference; true on the 1 -> 0 transition. Absent or
+    /// saturated: no-op.
     #[inline]
     pub fn dec(&mut self, gx: i32, gy: i32, layer: usize) -> bool {
         let gone = match self.idx(gx, gy) {
@@ -195,6 +201,7 @@ impl RefGrid {
                 match *p {
                     0 => false,
                     1 => { *p = 0; true }
+                    SATURATED => false,
                     _ => { *p -= 1; false }
                 }
             }
@@ -205,6 +212,7 @@ impl RefGrid {
                 }
                 let k = key(gx, gy);
                 match m.get_mut(&k) {
+                    Some(c) if *c == SATURATED => false,
                     Some(c) if *c > 1 => { *c -= 1; false }
                     Some(_) => { m.remove(&k); true }
                     None => false,
