@@ -16,6 +16,13 @@ With the knob:
     add_small_static_vias_batch). Without it a rung-1 query reads the static
     bitmap of the class via, so the small via gains room only against
     routed copper and never against pads, existing tracks or keep-outs;
+  * a run asked for a via under the Default class via (--via-size at the
+    board minimum, as a floors or rip retry passes it) routes at the class
+    via and keeps the asked size as that rung (`class_first`). Without this
+    every net such a run routes or rips takes the minimum everywhere;
+  * a via of a rung-1 search costs twice at a cell the class via is blocked
+    at (rust_router router.rs), so the path prefers a site the class via
+    fits;
   * a connection that fails at the class via is searched once more on that
     rung, whether or not an endpoint was boxed
     (single_ended_routing._route_with_via_unblock). A via of that path ships
@@ -30,6 +37,20 @@ Under ``--escalation off`` nothing may shrink and the knob does nothing.
 """
 
 _COUNT = {'retries': 0, 'routed': 0, 'vias': 0}
+_ASKED = [None]     # the via a run asked for under its class via (class_first)
+
+
+def class_first(via_size, via_drill, class_size, class_drill):
+    """A run given a via under the board's Default class via routes at the
+    class via and keeps the asked size as the floor of the small rung.
+    Returns the class via to route at, or None when the asked via is not
+    smaller (or either size is missing)."""
+    if None in (via_size, via_drill, class_size, class_drill):
+        return None
+    if via_size >= class_size - 1e-9 or via_drill > class_drill + 1e-9:
+        return None
+    _ASKED[0] = (float(via_size), float(via_drill))
+    return float(class_size), float(class_drill)
 
 
 def board_min_via(config, pcb_data):
@@ -61,6 +82,9 @@ def board_min_via(config, pcb_data):
     hole_ring = via_hole_ring()
     if hole_ring > 0.0:
         dia = _via_holding_ring(dia, drill, hole_ring)
+    if _ASKED[0]:
+        # never under the via the run itself asked for
+        dia, drill = max(dia, _ASKED[0][0]), max(drill, _ASKED[0][1])
     pair = (round(dia, 3), round(drill, 3))
     if pair[0] >= config.via_size - 1e-9 or pair[1] > config.via_drill + 1e-9:
         return None

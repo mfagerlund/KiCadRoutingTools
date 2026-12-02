@@ -28,6 +28,10 @@ Checks:
      all pads connected, check_drc clean, the via inside the fence is
      0.5/0.2 and OPEN's via keeps 0.6/0.3, and KiCad's own DRC
      (kicad-cli, when installed) reports no error on the routed board.
+  4. A run asked for the minimum itself (--via-size 0.5 --via-drill 0.2,
+     as a floors or rip retry passes it): knob off every via is 0.5/0.2;
+     knob on the run routes at the class via, OPEN's via is 0.6/0.3, the
+     via inside the fence is 0.5/0.2 and the vias equal those of run 3.
 
     python3 tests/test_NNNN_relax_via.py
 """
@@ -116,8 +120,8 @@ def make_board(path):
         json.dump(project, fh, indent=2)
 
 
-def route(tmp, board, knob):
-    out = os.path.join(tmp, f'out_{int(knob)}.kicad_pcb')
+def route(tmp, board, knob, via=VIA):
+    out = os.path.join(tmp, f'out_{int(knob)}_{via[0]:g}.kicad_pcb')
     env = dict(os.environ)
     env.pop('KICAD_RELAX_VIA', None)
     if knob:
@@ -125,7 +129,7 @@ def route(tmp, board, knob):
     r = run_check([sys.executable, '-X', 'utf8', tool('route.py'), board, out,
                    '--nets', 'SIG', 'OPEN', '--layers', 'F.Cu', 'B.Cu',
                    '--track-width', str(NET_W), '--clearance', str(CLEARANCE),
-                   '--via-size', str(VIA[0]), '--via-drill', str(VIA[1]),
+                   '--via-size', str(via[0]), '--via-drill', str(via[1]),
                    '--grid-step', '0.05',
                    '--escalation', 'board', '--no-fix-drc-settings'],
                   accept=True, env=tool_env(env))
@@ -211,10 +215,39 @@ try:
     check("the via in open board keeps the class size",
           bool(outside) and sizes(outside) == [VIA],
           str([(v.x, v.y, v.size) for v in outside]))
+    class_run = sorted((v.x, v.y, round(v.size, 3)) for v in pcb.vias)
     errs = kicad_drc_errors(out)
     if errs is None:
         print("SKIP: KiCad DRC (kicad-cli not found)")
     else:
+        check("KiCad DRC: no error on the routed board", not errs, '; '.join(errs[:6]))
+
+    print("4. a run asked for the board minimum (--via-size 0.5 --via-drill 0.2)")
+    out, log, summ = route(tmp, board, False, MIN_VIA)
+    pcb = parse_kicad_pcb(out)
+    check("knob off: the open-board via ships at the asked minimum",
+          sizes([v for v in pcb.vias if v.net_id == opn]) == [MIN_VIA],
+          str(sizes(pcb.vias)))
+    out, log, summ = route(tmp, board, True, MIN_VIA)
+    check("knob on: the log says the run routes at the class via",
+          'routing at the class via' in log,
+          next((l for l in log.splitlines() if 'Relax via: --via-size' in l), 'no line'))
+    ok, txt = connected(out)
+    check("all pads connected (check_connected)", ok, txt)
+    pcb = parse_kicad_pcb(out)
+    inside = [v for v in pcb.vias
+              if FENCE[0] < v.x < FENCE[1] and FENCE[0] < v.y < FENCE[1]]
+    outside = [v for v in pcb.vias if v.net_id == opn]
+    check("the via inside the fence is the board minimum",
+          sizes(inside) == [MIN_VIA], str(sizes(inside)))
+    check("the via in open board is the class size, not the asked minimum",
+          bool(outside) and sizes(outside) == [VIA],
+          str([(v.x, v.y, v.size) for v in outside]))
+    asked_run = sorted((v.x, v.y, round(v.size, 3)) for v in pcb.vias)
+    check("the same vias as the run asked for the class via",
+          asked_run == class_run, f"{asked_run} vs {class_run}")
+    errs = kicad_drc_errors(out)
+    if errs is not None:
         check("KiCad DRC: no error on the routed board", not errs, '; '.join(errs[:6]))
 finally:
     shutil.rmtree(tmp, ignore_errors=True)

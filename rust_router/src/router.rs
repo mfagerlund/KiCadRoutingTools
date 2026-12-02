@@ -7,6 +7,14 @@ use std::collections::BinaryHeap;
 use crate::obstacle_map::GridObstacleMap;
 use crate::types::{GridState, OpenEntry, RouteStats, SearchSink, StatsSink, FrontierSink, DIRECTIONS, ORTHO_COST, DIAG_COST, DEFAULT_TURN_COST};
 
+/// KICAD_RELAX_VIA, read once: the small-via rung prices a via the class
+/// via does not fit at.
+fn relax_via_cost() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("KICAD_RELAX_VIA").as_deref(),
+                                Ok("1") | Ok("true") | Ok("on")))
+}
+
 /// Direction octant 0-7 for a unit step (soft-knobs N5: angle-proportional
 /// turn cost -- octant delta * 45 degrees is the turn angle).
 #[inline]
@@ -889,7 +897,15 @@ impl GridSearch {
                 // Zero cost for free via positions (through-hole pads on same net).
                 // S6: is_free_via was recomputed for every destination layer;
                 // free_here is loop-invariant, reuse it.
-                let via_cost = if free_here { 0 } else { router.via_cost };
+                // KICAD_RELAX_VIA: on the small-via rung a via at a cell
+                // the class via (rung 0) is blocked at ships at the board
+                // minimum; it costs twice, so the search takes a site the
+                // class via fits where one is as good.
+                let via_cost = if free_here { 0 }
+                    else if self.opts.via_rung == 1 && relax_via_cost()
+                        && obstacles.is_via_blocked_rung(current.gx, current.gy, 0) {
+                        router.via_cost.saturating_mul(2)
+                    } else { router.via_cost };
                 let proximity_cost = (obstacles.get_stub_proximity_cost(current.gx, current.gy)
                     + obstacles.get_layer_proximity_cost(current.gx, current.gy, layer as usize))
                     * router.via_proximity_cost;
