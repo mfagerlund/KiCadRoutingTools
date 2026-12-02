@@ -3966,9 +3966,21 @@ def base_map_stamp(pcb_data, config, *args):
     object), the mask flag and the keep-outs by value, the zones and
     footprints by identity (net_rescue's base fingerprint), and the call's
     own arguments. `keep` holds the objects compared by identity."""
-    from net_rescue import _non_copper_fingerprint
+    from net_rescue import _non_copper_fingerprint, _value_digest
+    import routing_defaults
     cfg_fp, board_fp, keep = _non_copper_fingerprint(pcb_data, config)
-    return (cfg_fp, board_fp, args), keep
+    # Edited in place under an unchanged object, so compared by value: the
+    # design rules (a class or board minimum), the board cutouts, the
+    # net-specific keep-outs and the sense branches (a branch dropped while
+    # its copper stays leaves its blocks in an extended map). The mask flag
+    # None means the module default, so that is part of the value too.
+    bi = getattr(pcb_data, 'board_info', None)
+    more = (_value_digest(getattr(config, 'rules', None), keep),
+            _value_digest(getattr(bi, 'board_cutouts', None), keep),
+            _value_digest(getattr(pcb_data, '_net_keepouts', None), keep),
+            _value_digest(getattr(pcb_data, 'sense_branches', None), keep),
+            routing_defaults.MASK_KEEPOUTS)
+    return (cfg_fp, board_fp, more, args), keep
 
 
 def add_route_to_obstacles(

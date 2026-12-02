@@ -105,8 +105,24 @@ def _oracle_base(floor):
 
     first = get()
     assert get() is first and len(builds) == 1
+    import routing_defaults
+    from design_rules import DesignRules
+    cfg.rules = DesignRules()
     edits = _edits(pcb, cfg, floor) + [
-        ('config field', lambda: setattr(cfg, 'clearance', 0.25))]
+        ('config field', lambda: setattr(cfg, 'clearance', 0.25)),
+        ('rule minimum', lambda: cfg.rules.board_min.__setitem__('min_clearance', 0.8)),
+        ('board cutout', lambda: setattr(pcb.board_info, 'board_cutouts',
+                                         [[(5., 5.), (7., 5.), (7., 7.)]])),
+        ('cutout point', lambda: pcb.board_info.board_cutouts[0].append((5., 7.))),
+        ('net keep-out', lambda: setattr(pcb, '_net_keepouts', [{'nets': {'GND'}}])),
+        ('sense branches', lambda: setattr(pcb, 'sense_branches', [('SIG', 1)])),
+        ('mask default', lambda: setattr(routing_defaults, 'MASK_KEEPOUTS',
+                                         not routing_defaults.MASK_KEEPOUTS))]
+    with mock.patch.object(routing_defaults, 'MASK_KEEPOUTS', routing_defaults.MASK_KEEPOUTS):
+        _run_edits(get, builds, edits)
+
+
+def _run_edits(get, builds, edits):
     for n, (label, change) in enumerate(edits, start=2):
         change()
         got = get()
