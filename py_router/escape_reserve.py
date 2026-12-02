@@ -16,7 +16,12 @@ layer and a via.
   the pin's exit axis, just past the row, with lateral offsets of half a
   pitch either way so that adjacent pins stagger their vias.
 * BGA balls (a grid of round pads): the via sits at one of the four
-  diagonal midpoints between the ball and its neighbours.
+  diagonal midpoints between the ball and its neighbours. The balls of one
+  part are assigned jointly: a ball left without a site after the greedy
+  pass (innermost first) takes a site from a neighbour that has another
+  one (an augmenting search that evicts and re-places, `_bga_joint`), or,
+  where a track fits between two balls, a site one row further out, reached
+  over a diagonal midpoint and the channel between the two balls.
 
 Every candidate is checked geometrically against the board as it is (pads
 of other nets on every layer the via spans, other nets' tracks and vias,
@@ -479,8 +484,10 @@ def _row_patterns(row, config, lean):
     return pats
 
 
-def _bga_cands(p, pads, config, dest):
-    """Ordered [(cost, via_xy, [stub points])]: the 4 diagonal midpoints."""
+def _bga_cands(p, pads, config, dest, ring2=False):
+    """Ordered [(cost, via_xy, [stub points])]: the 4 diagonal midpoints;
+    with `ring2` also, after them, the 8 sites one row further out, each
+    reached over a diagonal midpoint and the channel between two balls."""
     g = config.grid_step
     best = None
     for q in pads:
@@ -504,7 +511,28 @@ def _bga_cands(p, pads, config, dest):
             if sv != raw:
                 out.append((cost + 0.5, raw, [(p.global_x, p.global_y), raw]))
     out.sort(key=lambda c: c[0])
-    return out
+    if not ring2:
+        return out
+    far = []
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            for kx, ky in ((1, 3), (3, 1)):
+                vx, vy = p.global_x + sx * kx * h, p.global_y + sy * ky * h
+                cost = 0.0
+                if dest is not None:
+                    cost = -((dest[0] - p.global_x) * sx * kx
+                             + (dest[1] - p.global_y) * sy * ky)
+                for extra, v in ((0.0, (_snap(vx, g), _snap(vy, g))),
+                                 (0.5, (round(vx, 6), round(vy, 6)))):
+                    # the second leg runs straight along the channel
+                    mid = ((v[0], round(p.global_y + sy * h, 6)) if ky == 3
+                           else (round(p.global_x + sx * h, 6), v[1]))
+                    cand = (cost + extra, v, [(p.global_x, p.global_y), mid, v])
+                    if extra and far[-1][1] == v:
+                        continue
+                    far.append(cand)
+    far.sort(key=lambda c: c[0])
+    return out + far
 
 
 def _legal(board, p, via, pts, w, clr, layer):
@@ -543,6 +571,113 @@ def _commit(board, config, planned, p, via, pts, layer, w):
     for a, b in zip(pts, pts[1:]):
         board.planned.append(('seg', a, b, w, layer, p.net_id))
     planned.setdefault(p.net_id, []).append((p, via, pts, layer, w))
+
+
+def _bone_items(config, p, via, pts, layer, w):
+    return ([('via', via[0], via[1], config.via_size, config.via_drill, p.net_id)]
+            + [('seg', a, b, w, layer, p.net_id) for a, b in zip(pts, pts[1:])])
+
+
+def _bone_box(config, via, pts):
+    r = config.via_size / 2
+    xs = [q[0] for q in pts] + [via[0] - r, via[0] + r]
+    ys = [q[1] for q in pts] + [via[1] - r, via[1] + r]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+JOINT_DEPTH = 4       # evictions in a row behind one unplaced ball
+JOINT_EVICT = 2       # neighbours one candidate may evict
+JOINT_NODES = 80      # placements tried per unplaced ball
+
+
+def _bga_joint(board, pcb_data, config, pads, jobs, placed, todo, neck):
+    """Joint assignment for the balls the greedy pass left without a site.
+    `placed` maps id(pad) -> bone (pad, via, pts, layer, width, clearance)
+    for the part's placed balls and is updated in place; `board.planned`
+    holds the planned copper of the other parts only. A ball takes its
+    first candidate that is legal against the board and whose clashes with
+    this part's bones can be resolved by re-placing those balls the same way
+    (an augmenting path: no ball already moved for this one is evicted
+    again). Returns the pads still without a site."""
+    by_id = {id(j[0]): j for j in jobs}
+    pair = _Board.__new__(_Board)
+    pair.pcb, pair.cfg = board.pcb, board.cfg
+    pair.pads, pair.vias, pair.segs, pair.planned = [], [], [], []
+    pair.bounds, pair.edge, pair.hole = None, board.edge, board.hole
+    reach = (config.via_size + max(j[3] for j in jobs) + board.hole
+             + max(j[2] for j in jobs))
+    boxes, legal = {}, {}
+
+    def box(bone):
+        k = (bone[1], tuple(bone[2]))
+        if k not in boxes:
+            boxes[k] = _bone_box(config, bone[1], bone[2])
+        return boxes[k]
+
+    def clash(a, b):
+        if a[0].net_id == b[0].net_id:
+            return False
+        ba, bb = box(a), box(b)
+        if (ba[0] > bb[2] + reach or bb[0] > ba[2] + reach
+                or ba[1] > bb[3] + reach or bb[1] > ba[3] + reach):
+            return False
+        for x, y in ((a, b), (b, a)):
+            pair.planned = _bone_items(config, *y[:5])
+            if not _legal(pair, x[0], x[1], x[2], x[4], x[5], x[3]):
+                return True
+        return False
+
+    def bones(job):
+        """The ball's candidates legal against everything but this part's
+        own bones (that copper does not change during the search)."""
+        p, layer, w, clr, dest = job
+        if id(p) not in legal:
+            widths = [w]
+            nw = fe.escape_neck_width(config, p.net_id, layer, pcb_data) if neck else None
+            if nw is not None:
+                widths.append(nw)
+            legal[id(p)] = [(p, v, pts, layer, ww, clr)
+                            for ww in widths
+                            for _, v, pts in _bga_cands(p, pads, config, dest, ring2=True)
+                            if _legal(board, p, v, pts, ww, clr, layer)]
+        return legal[id(p)]
+
+    budget = [0]
+
+    def place(job, locked, depth):
+        if budget[0] <= 0:
+            return False
+        budget[0] -= 1
+        p = job[0]
+        opts = []
+        for i, bone in enumerate(bones(job)):
+            hit = [k for k, b in placed.items() if clash(bone, b)]
+            if len(hit) > JOINT_EVICT or any(k in locked for k in hit):
+                continue
+            if hit and depth >= JOINT_DEPTH:
+                continue
+            opts.append((len(hit), i, bone, hit))
+        opts.sort(key=lambda o: o[:2])
+        for _, _, bone, hit in opts:
+            was, lk = dict(placed), set(locked)
+            for k in hit:
+                del placed[k]
+            placed[id(p)] = bone
+            locked.add(id(p))
+            if all(place(by_id[k], locked, depth + 1) for k in hit):
+                return True
+            placed.clear()
+            placed.update(was)
+            locked.clear()
+            locked.update(lk)
+        return False
+
+    left = []
+    for job in todo:
+        budget[0] = JOINT_NODES
+        if not place(job, set(), 0):
+            left.append(job[0])
+    return left
 
 
 def plan(pcb_data, config, net_ids, by_fp=None, only_pads=None, verbose=False,
@@ -587,13 +722,31 @@ def plan(pcb_data, config, net_ids, by_fp=None, only_pads=None, verbose=False,
             cy = sum(q.global_y for q in pads) / len(pads)
             # innermost balls first: they have the fewest ways out
             jobs.sort(key=lambda j: math.hypot(j[0].global_x - cx, j[0].global_y - cy))
-            for p, layer, w, clr, dest in jobs:
+            mark, placed, todo = len(board.planned), {}, []
+            for job in jobs:
+                p, layer, w, clr, dest = job
                 pick = _pick(board, pcb_data, config, p,
                              _bga_cands(p, pads, config, dest), w, clr, layer, neck)
                 if pick is None:
-                    unplaced.append(p)
+                    todo.append(job)
                 else:
-                    _commit(board, config, planned, p, pick[0], pick[1], layer, pick[2])
+                    placed[id(p)] = (p, pick[0], pick[1], layer, pick[2], clr)
+                    board.planned.extend(_bone_items(config, p, pick[0], pick[1],
+                                                     layer, pick[2]))
+            if todo:
+                # Greedy left balls without a site: assign the part jointly.
+                del board.planned[mark:]
+                left = _bga_joint(board, pcb_data, config, pads, jobs, placed, todo, neck)
+                unplaced.extend(left)
+                print(f"Escape reserve: {ref} joint assignment placed "
+                      f"{len(todo) - len(left)} of {len(todo)} ball(s) the greedy "
+                      f"pass left without a site")
+            else:
+                del board.planned[mark:]
+            for job in jobs:
+                b = placed.get(id(job[0]))
+                if b is not None:
+                    _commit(board, config, planned, b[0], b[1], b[2], b[3], b[4])
             continue
         rows = {}
         for j in jobs:
