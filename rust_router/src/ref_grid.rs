@@ -62,7 +62,7 @@ impl RefGrid {
             width: 0,
             height: 0,
             num_layers,
-            max_cells,
+            max_cells: max_cells.min(i32::MAX as i64),
             counts: Vec::new(),
             overflow: (0..num_layers).map(|_| FxHashMap::default()).collect(),
             live: 0,
@@ -109,7 +109,9 @@ impl RefGrid {
             let (a, b) = (a.max(i32::MIN as i64), b.max(i32::MIN as i64));
             let (c, d) = (c.min(i32::MAX as i64 - 1), d.min(i32::MAX as i64 - 1));
             let (nw, nh) = (c - a + 1, d - b + 1);
-            if nw * nh > self.max_cells {
+            // Each side first: two cells at opposite i32 corners give sides of
+            // 2^32 - 1, whose product overflows i64.
+            if nw > self.max_cells || nh > self.max_cells || nw * nh > self.max_cells {
                 continue;
             }
             self.remap(a as i32, b as i32, nw as i32, nh as i32);
