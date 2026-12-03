@@ -1201,8 +1201,10 @@ def _shared_blocker_lap(output_file, rk, filter_names, open_targets):
     copper in their way, strip that net on a copy, route the targets that
     named it, then route the blocker again after them. The copy replaces
     `output_file` only when the board then has fewer open connections than
-    before (counted over every net, so copper a sub-run ripped and left open
-    counts against it). One try per blocker, at most BLOCKER_CAP blockers.
+    before (counted over every net but the pour nets, so copper a sub-run
+    ripped and left open counts against it). The targets are routed without
+    rip authority, the blocker returns with the step's usual ladder. One try
+    per blocker, at most BLOCKER_CAP blockers.
     Returns the targets it closed (0 = board untouched). Opt-in:
     KICAD_SHARED_BLOCKER_LAP=1."""
     import shutil
@@ -1220,6 +1222,8 @@ def _shared_blocker_lap(output_file, rk, filter_names, open_targets):
     zone_names = {name_of.get(z.net_id) for z in pour_zones(pcb.zones)}
     closed = 0
     tried = 0
+    print("  Shared-blocker lap: candidates " + ", ".join(
+        f"{b} ({len(s)})" for b, s in cands))
     saved_tlo = getattr(batch_route, '_targets_left_open', None)
     saved_vic = getattr(batch_route, '_victims_left_open', None)
     for blocker, _first_sharers in cands:
@@ -1247,7 +1251,8 @@ def _shared_blocker_lap(output_file, rk, filter_names, open_targets):
                   f"open net(s) skipped -- {skip}")
             continue
         tried += 1
-        before = _pad_island_counts(pcb)
+        before = {n: k for n, k in _pad_island_counts(pcb).items()
+                  if n not in zone_names}
         n_before = _sb.open_connections(before.values())
         tmp = output_file[:-len('.kicad_pcb')] + '.sharedlap.kicad_pcb' \
             if output_file.endswith('.kicad_pcb') else output_file + '.sharedlap'
@@ -1259,7 +1264,11 @@ def _shared_blocker_lap(output_file, rk, filter_names, open_targets):
         print(f"  Shared-blocker lap: ripped {blocker} ({n_s} segment(s) / "
               f"{n_v} via(s)), named by {len(sharers)} open net(s): "
               f"{', '.join(sharers)}; routing them first, then {blocker}")
-        sub = dict(rk, force_reroute=False, return_results=False)
+        # No rip authority over the board's other copper: the cleared room
+        # is the whole point, and a ladder that rips third nets for a
+        # sharer leaves more open than the lap closes.
+        sub = dict(rk, force_reroute=False, return_results=False,
+                   rip_existing_nets=[])
         # Nominal rules only, as in the pair-unit lap.
         import fab_tiers as _ft
         _knobs = (env_knobs.TERMINAL_ESCALATION, _ft._ESCALATION)
@@ -1269,9 +1278,13 @@ def _shared_blocker_lap(output_file, rk, filter_names, open_targets):
         why = ""
         try:
             batch_route(tmp, tmp, sharers, **sub)
-            batch_route(tmp, tmp, [blocker], **sub)
+            # The blocker goes back with the step's usual rip ladder: the
+            # keep test below rejects a return that costs more than it gains.
+            batch_route(tmp, tmp, [blocker],
+                        **dict(rk, force_reroute=False, return_results=False))
             after_pcb = parse_kicad_pcb(tmp)
-            after = _pad_island_counts(after_pcb)
+            after = {n: k for n, k in _pad_island_counts(after_pcb).items()
+                     if n not in zone_names}
         except Exception as e:  # the lap is optional; the board stays
             why = f"{type(e).__name__}: {e}"
         finally:
@@ -1301,8 +1314,11 @@ def _shared_blocker_lap(output_file, rk, filter_names, open_targets):
             id_of = {v: k for k, v in name_of.items()}
         else:
             if not why:
+                got = [n for n in sharers if after.get(n, 1) <= 1]
                 why = (f"open connections {n_before} -> {n_after}, "
-                       f"no gain")
+                       f"no gain; {len(got)} of {len(sharers)} sharer(s) "
+                       f"closed, {blocker} left in "
+                       f"{after.get(blocker, 1)} piece(s)")
             print(f"  Shared-blocker lap: {blocker} not kept ({why}); board "
                   f"unchanged")
         for f in _glob.glob(tmp[:-len('.kicad_pcb')] + '.*') \

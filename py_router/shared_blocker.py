@@ -20,7 +20,7 @@ from __future__ import annotations
 from typing import Dict, Iterable, List, Tuple
 
 MIN_SHARERS = 3
-BLOCKER_CAP = 2
+BLOCKER_CAP = 20
 
 
 def merge_open(acc: Dict[str, dict], lap_names: Iterable[str],
