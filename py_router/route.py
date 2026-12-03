@@ -4490,6 +4490,18 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     if env_knobs.PAIR_RIP:
         print("Pair rip: armed (KICAD_PAIR_RIP): a tap rip-up of one half of a "
               "named P/N pair rips and re-routes its partner with it")
+    # Mirror bus: mirrored front/back part pairs get one shared via per bus
+    # net, inward stubs and a straight inner trunk (mirror_bus.py), laid as
+    # the nets' own copper before the reservations and the base map.
+    if env_knobs.MIRROR_BUS and single_ended_nets:
+        from mirror_bus import mirror_bus_prepass
+        mirror_bus_prepass(pcb_data, config,
+                           [nid for _, nid in single_ended_nets],
+                           all_swap_vias, all_swap_segments, verbose=verbose)
+        if env_knobs.MIRROR_BUS == 'plan':
+            print("  KICAD_MIRROR_BUS=plan: the template is laid and nothing is routed")
+            del net_ids[:]
+            del single_ended_nets[:]
     # Escape reservation: every fine-pitch pin's dog-bone (stub + via) is
     # planned jointly per part and reserved the same way (escape_reserve.py).
     if env_knobs.ESCAPE_RESERVE and single_ended_nets:
