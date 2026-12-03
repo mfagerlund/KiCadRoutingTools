@@ -3066,6 +3066,7 @@ def sweep_dangling_via_branches(board, net_ids, protected_ids=frozenset(),
     removed_s, removed_v = [], []
     tails = []
     added_s = []                 # weld connectors (#1372)
+    _stub_ids = set()            # pad-joint stubs kept from a removed tail
     tol = 1e-3
     # #1784: a weld's connector lies in copper already there, so no clearance
     # shrinks; but that copper was a VIA, and a rule area may forbid tracks
@@ -3119,6 +3120,62 @@ def sweep_dangling_via_branches(board, net_ids, protected_ids=frozenset(),
         if _ko_refuses and _ko_refuses(segments=[new]):
             return None
         return new
+
+    try:
+        from fix_kicad_drc_settings import connection_width_floor
+        web_floor = connection_width_floor(board, shipped=True)
+    except Exception:                                           # noqa: BLE001
+        web_floor = 0.0
+
+    def narrow_joints(nid, segs, pads):
+        """check_weird's narrow-pad-joint ends (#416) on one net's copper."""
+        if web_floor <= 0:
+            return set()
+        from types import SimpleNamespace
+        from check_weird import _check_terminal_web
+        f = []
+        view = SimpleNamespace(segments=segs, pads_by_net={nid: pads})
+        _check_terminal_web(view, nid, '', segs, pads, web_floor, f)
+        return {(x['layer'], round(x['x'], 4), round(x['y'], 4)) for x in f}
+
+    def pad_stub(joint, dead, pads):
+        """The piece of a removed tail that joins the track end ``joint`` to
+        the pad it sits on: from that end to the tail's nearest point to the
+        pad centre. It is copper the tail already had. None when no removed
+        tail starts at the end or the tail does not run into the pad."""
+        from check_drc import point_to_pad_distance
+        layer, jx, jy = joint
+        for t in dead:
+            if t.layer != layer:
+                continue
+            for ex, ey, fx, fy in ((t.start_x, t.start_y, t.end_x, t.end_y),
+                                   (t.end_x, t.end_y, t.start_x, t.start_y)):
+                if abs(ex - jx) > 1e-4 or abs(ey - jy) > 1e-4:
+                    continue
+                for p in pads:
+                    if not (layer in p.layers
+                            or any('*' in L for L in p.layers)):
+                        continue
+                    if point_to_pad_distance(ex, ey, p) >= (t.width or 0) / 2:
+                        continue
+                    dx, dy = fx - ex, fy - ey
+                    L2 = dx * dx + dy * dy
+                    if L2 <= 0:
+                        continue
+                    u = ((p.global_x - ex) * dx + (p.global_y - ey) * dy) / L2
+                    u = max(0.0, min(1.0, u))
+                    px, py = ex + u * dx, ey + u * dy
+                    if (math.hypot(px - ex, py - ey) < 1e-4
+                            or point_to_pad_distance(px, py, p) > 1e-6):
+                        continue
+                    new = _copy.copy(t)
+                    new.start_x, new.start_y = ex, ey
+                    new.end_x, new.end_y = round(px, 6), round(py, 6)
+                    new.uuid = ''
+                    new.start_x_str = new.start_y_str = ''
+                    new.end_x_str = new.end_y_str = ''
+                    return new
+        return None
 
     def grade(nid, segs, vias, pads, zones):
         r = check_net_connectivity(nid, segs, vias, pads, zones)
@@ -3258,8 +3315,27 @@ def sweep_dangling_via_branches(board, net_ids, protected_ids=frozenset(),
             if (after[0] > base[0] or (after[1] - base[1])
                     or after[2] > base[2] or (after[3] - base[3])):
                 continue
+            # A tail that crossed a pad was the track's joint with it: with
+            # the tail gone the track ends at the pad's rim and joins through
+            # a web below the connection-width floor (#416). The part of the
+            # tail from that end to the pad's centre line stays as the joint.
+            stubs = []
+            thin = narrow_joints(nid, t_segs, pads) - narrow_joints(nid, segs, pads)
+            if thin:
+                stubs = [k for k in (pad_stub(j, dead, pads) for j in thin)
+                         if k is not None]
+                t_segs = t_segs + stubs
+                after = grade(nid, t_segs, vias, pads, zones)
+                if (len(stubs) != len(thin)
+                        or after[0] > base[0] or (after[1] - base[1])
+                        or after[2] > base[2] or (after[3] - base[3])
+                        or narrow_joints(nid, t_segs, pads)
+                        - narrow_joints(nid, segs, pads)):
+                    continue
             segs, base = t_segs, after
             removed_s.extend(dead)
+            added_s.extend(stubs)
+            _stub_ids.update(id(k) for k in stubs)
             tails.extend(dead)
             progressed = True
         if removed_s or removed_v:
@@ -3283,7 +3359,8 @@ def sweep_dangling_via_branches(board, net_ids, protected_ids=frozenset(),
                              + final_added})
         stats['tails'] = len([t for t in tails if id(t) not in _born])
         stats['added'] = final_added
-        stats['welds'] = len(final_added)
+        stats['pad_stubs'] = len([a for a in final_added if id(a) in _stub_ids])
+        stats['welds'] = len(final_added) - stats['pad_stubs']
     return removed_s, removed_v
 
 

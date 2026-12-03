@@ -1984,8 +1984,11 @@ def _late_dangling_via_sweep1166(pcb_data, output_file, return_results,
               f"{_stats.get('nets', 0)} net(s)"
               + (f" ({_tails} of the segments were dead tails on finished "
                  f"nets, #1372)" if _tails else "")
-              + (f"; welded {len(welded)} pair(s) of track ends that met "
-                 f"inside a removed via's barrel (#1372)" if welded else ""))
+              + (f"; welded {_stats.get('welds', 0)} pair(s) of track ends "
+                 f"that met inside a removed via's barrel (#1372)"
+                 if _stats.get('welds') else "")
+              + (f"; kept {_stats['pad_stubs']} pad-joint stub(s) of removed "
+                 f"tails" if _stats.get('pad_stubs') else ""))
         return n_s, n_v
     except Exception as _e:                                     # noqa: BLE001
         print(f"  (end-of-run dangling-via sweep skipped: "
