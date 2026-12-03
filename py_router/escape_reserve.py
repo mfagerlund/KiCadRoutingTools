@@ -284,6 +284,35 @@ def _fine_pins(pcb_data, config, net_ids, by_fp):
     return out
 
 
+def _add_named(parts, pcb_data, config, net_ids, by_fp, names):
+    """KICAD_ESCAPE_PINS: the named pins (REF.PAD) join the fine pins when
+    the width their net routes at now does not pass beside them. _fine_pins
+    judges a net by the width a floor recorded for it (fine_floor_from),
+    which is the narrowest over all layers: a net held at 0.18 mm on the
+    pad's layer and 0.1 mm inside counts as coarse there, and its row pins
+    would get nothing."""
+    wanted = set(net_ids)
+    have = {id(p) for _, _, fine, _ in parts for p in fine}
+    at = {t[0]: i for i, t in enumerate(parts)}
+    for ref in sorted({n.rsplit('.', 1)[0] for n in names if '.' in n}):
+        pads = by_fp.get(ref, [])
+        smd = [p for p in pads if not (getattr(p, 'drill', 0) or 0) > 0]
+        if len(smd) < 4:
+            continue
+        for p in smd:
+            if (f"{ref}.{p.pad_number}" not in names or id(p) in have
+                    or p.net_id not in wanted):
+                continue
+            layer = next((l for l in p.layers if l in config.layers), None)
+            if layer is None or not _held_wide(p, pads, config, layer):
+                continue
+            if ref not in at:
+                at[ref] = len(parts)
+                parts.append((ref, pads, [], _is_bga(smd)))
+            parts[at[ref]][2].append(p)
+    return parts
+
+
 def _local_mm():
     """Same-layer reach (mm) below which a row pin's net counts as local;
     KICAD_ESCAPE_LOCAL_MM < 0 reserves every fine row pin."""
@@ -658,6 +687,9 @@ def plan(pcb_data, config, net_ids, by_fp=None, only_pads=None, verbose=False,
     neck = bool(env_knobs.ESCAPE_NECK)
     planned, unplaced = {}, []
     parts = _fine_pins(pcb_data, config, net_ids, by_fp)
+    if env_knobs.ESCAPE_PINS:
+        parts = _add_named(parts, pcb_data, config, net_ids, by_fp,
+                           env_knobs.ESCAPE_PINS)
     zones = _zone_nets(pcb_data)
     local_mm = _local_mm()
     # BGAs first (every inner ball needs its via), then rows finest first: a
@@ -670,7 +702,12 @@ def plan(pcb_data, config, net_ids, by_fp=None, only_pads=None, verbose=False,
     # in front of the row are placed in one pass after every part: in front
     # at the board's minimum via (KICAD_RELAX_VIA), else behind the row,
     # under the part's body.
-    each = bool(env_knobs.ESCAPE_EACH_PART)
+    # KICAD_ESCAPE_PINS: the same for the named pins only (REF.PAD, the
+    # pins an earlier run left open). Every other pin plans as without the
+    # knob, so the vias behind the rows stay as few as the pins that need
+    # one.
+    only = env_knobs.ESCAPE_PINS
+    each = bool(env_knobs.ESCAPE_EACH_PART) or bool(only)
     small = None
     if each and env_knobs.RELAX_VIA:
         import relax_via
@@ -685,7 +722,9 @@ def plan(pcb_data, config, net_ids, by_fp=None, only_pads=None, verbose=False,
             if fe._has_own_copper(pcb_data, p):
                 continue  # already escaped (pre-existing route or stub)
             layer = next(l for l in p.layers if l in config.layers)
-            wide = each and not bga and _held_wide(p, pads, config, layer)
+            wide = (each and not bga
+                    and (not only or f"{p.component_ref}.{p.pad_number}" in only)
+                    and _held_wide(p, pads, config, layer))
             if not bga and only_pads is None and p.net_id in planned and not wide:
                 continue
             if wide:
@@ -765,6 +804,9 @@ def plan(pcb_data, config, net_ids, by_fp=None, only_pads=None, verbose=False,
         n = sum(1 for items in planned.values() for q, *_ in items if id(q) in held)
         ns = sum(1 for items in planned.values() for q, v, *_ in items
                  if id(q) in held and getattr(v, 'size', None))
+        if only:
+            print(f"Escape pins: {len(only)} pin(s) named (KICAD_ESCAPE_PINS), "
+                  f"{len(held)} of them a row pin of a net held at its width")
         print(f"Escape each part: {len(held)} row pin(s) of a net held at its width; "
               f"{n} dog-bone(s) reserved ({ns} at the board minimum via, "
               f"{board.behind} behind the row), {len(held) - n} without a legal site")
