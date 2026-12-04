@@ -4505,6 +4505,18 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             print("  KICAD_MIRROR_BUS=plan: the template is laid and nothing is routed")
             del net_ids[:]
             del single_ended_nets[:]
+    # Mirror pads: a front pad and a back pad of one net close to each other
+    # get one shared via and a short stub each (mirror_pads.py). After the
+    # bus template, whose pads then have copper and are not paired again.
+    if env_knobs.MIRROR_PADS and single_ended_nets:
+        from mirror_pads import mirror_pads_prepass
+        mirror_pads_prepass(pcb_data, config,
+                            [nid for _, nid in single_ended_nets],
+                            all_swap_vias, all_swap_segments, verbose=verbose)
+        if env_knobs.MIRROR_PADS == 'plan':
+            print("  KICAD_MIRROR_PADS=plan: the shared vias are laid and nothing is routed")
+            del net_ids[:]
+            del single_ended_nets[:]
     # Escape reservation: every fine-pitch pin's dog-bone (stub + via) is
     # planned jointly per part and reserved the same way (escape_reserve.py).
     if env_knobs.ESCAPE_RESERVE and single_ended_nets:
