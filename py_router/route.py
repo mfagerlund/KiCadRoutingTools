@@ -7715,6 +7715,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         summary['env_knobs'] = _ek653.active_env_knobs()   # dirty baseline
     except Exception:          # without re-reading logs
         pass
+    # The limits this run placed copper under, next to the board's own rules:
+    # a harness compares the two in both directions (board_rules).
+    import board_rules as _board_rules
+    summary['rules_used'] = _board_rules.report(pcb_data, config)
     print(f"JSON_SUMMARY: {json.dumps(summary)}")
     from route_summary import sink_summary
     sink_summary(summary)          # the sink and its printed-floor record

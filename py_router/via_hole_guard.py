@@ -301,6 +301,8 @@ def main(argv=None):
     h2h = a.hole_to_hole_clearance
     if h2h is None:
         from list_nets import resolve_cli_floor
+        # The board's own min_hole_to_hole wins; the default is the value for a
+        # board that states none (standalone command only: a run hands its floor in).
         import routing_defaults as defaults
         h2h = resolve_cli_floor(a.input_file, 'hole_to_hole', None,
                                 defaults.HOLE_TO_HOLE_CLEARANCE, '--hole-to-hole-clearance')

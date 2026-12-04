@@ -861,6 +861,14 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
                 if served:
                     continue
                 w2 = min(_vp_tw, p.size_x, p.size_y, 2 * vr)
+                # The bridge is a track on vp_layer: its width answers to that
+                # layer's track_width rule for the net, not to the run's
+                # layer-blind scalar (a 0.25 bridge on an outer layer whose
+                # rule says 0.3 is a track_width error).
+                _rwb = getattr(config, 'rule_width_bounds', None)
+                if _rwb is not None:
+                    from board_rules import _note
+                    w2 = _note('track_width', _rwb(vp_net, vp_layer, w2))
                 if not clears(vp_net, vx, vy, p.global_x, p.global_y,
                               vp_layer, w2):
                     continue  # bridge would graze foreign copper: leave for DRC

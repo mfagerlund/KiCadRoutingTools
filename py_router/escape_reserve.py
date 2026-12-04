@@ -36,6 +36,7 @@ zone on the board gets a plane via, kept at release (the via is the pin's
 plane connection). A power-like pin whose net has no zone is reported, never
 given an invented zone.
 """
+from board_rules import track_width as _lay_width
 import math
 import os
 import re
@@ -131,15 +132,18 @@ class _Board:
         self.behind = 0
         bb = pcb_data.board_info.board_bounds if pcb_data.board_info else None
         self.bounds = bb
-        self.edge = config.board_edge_clearance or config.clearance
+        # Every limit of the board comes from its rules (board_rules), never
+        # from a config scalar with a fallback: `board_edge_clearance or
+        # clearance` is the track clearance on a board whose edge rule the
+        # run was not handed.
+        from board_rules import BoardRules
+        self.rules = BoardRules.of(pcb_data, config)
+        self.edge = self.rules.edge
         # The board's copper-to-HOLE floor (min_hole_clearance): a new via's
         # drill is held that far off every other net's copper, which binds
         # over ring + clearance when the drill is large against the ring.
-        try:
-            from obstacle_map import resolve_hole_clearance
-            self.hole = float(resolve_hole_clearance(pcb_data, config) or 0.0)
-        except Exception:
-            self.hole = float(getattr(config, 'hole_clearance', 0.0) or 0.0)
+        self.hole = self.rules.hole_clearance
+        self.h2h = self.rules.hole_to_hole
 
     def _hole_need(self, ring_need, extra=0.0, drill=None):
         """Centre distance a new via keeps from other-net copper: the ring
@@ -162,7 +166,7 @@ class _Board:
             if x < x0 + m or x > x1 - m or y < y0 + m or y > y1 - m:
                 return False
         span = 3.0
-        h2h = cfg.hole_to_hole_clearance
+        h2h = self.h2h
         for q in self.pads:
             if abs(q.global_x - x) > span or abs(q.global_y - y) > span:
                 continue
@@ -487,7 +491,7 @@ def _single_cands(p, geo, config, dest):
     return out
 
 
-def _row_patterns(row, config, lean):
+def _row_patterns(row, config, lean, h2h):
     """Joint layouts for one row (pins sorted along it): each a list of
     (via, pts) in row order. Inline, staggered, and fanned at 45 degrees
     around the row centre (and shifted toward the row's destinations)."""
@@ -495,7 +499,7 @@ def _row_patterns(row, config, lean):
     geo0 = row[0][1]
     sgn, pitch, d0 = geo0['sgn'], geo0['pitch'], geo0['d0']
     sp = max(config.via_size + config.clearance,
-             config.via_drill + config.hole_to_hole_clearance)
+             config.via_drill + h2h)
     n = len(row)
     pats = []
     if pitch >= sp - 1e-6:
@@ -585,7 +589,7 @@ def _held_wide(p, pads, config, layer):
     (no floor narrowed it, a board rule holds it), so no track passes beside
     it and no lane is reserved for it. The via its net holds at another part
     does not let it out of this row."""
-    w = config.get_net_track_width(p.net_id, layer)
+    w = _lay_width(config, p.net_id, layer)
     clr = config.get_net_clearance(p.net_id)
     gaps = [_pad_gap(p, q) for q in pads
             if q is not p and q.net_id != p.net_id and fe._on_layer(q, layer)
@@ -734,7 +738,7 @@ def plan(pcb_data, config, net_ids, by_fp=None, only_pads=None, verbose=False,
                     continue
                 if not _needs_via(pcb_data, p, layer, zones, local_mm):
                     continue
-            w = config.get_net_track_width(p.net_id, layer)
+            w = _lay_width(config, p.net_id, layer)
             clr = config.get_net_clearance(p.net_id)
             jobs.append((p, layer, w, clr, _dest(pcb_data, p)))
         if bga:
@@ -761,7 +765,8 @@ def plan(pcb_data, config, net_ids, by_fp=None, only_pads=None, verbose=False,
             lean = sum(leans) / len(leans) if leans else 0.0
             best = None
             if len(row) > 1:
-                for pat in _row_patterns([(j[0], geo) for j, geo in row], config, lean):
+                for pat in _row_patterns([(j[0], geo) for j, geo in row], config, lean,
+                                         board.h2h):
                     mark = len(board.planned)
                     ok = []
                     for (j, geo), (via, pts) in zip(row, pat):
@@ -860,7 +865,7 @@ def _lane_pins(pcb_data, config, net_ids, by_fp, zones, weak):
             layer = next((l for l in p.layers if l in config.layers), None)
             if layer is None or _dest(pcb_data, p) is None:
                 continue
-            w = config.get_net_track_width(p.net_id, layer)
+            w = _lay_width(config, p.net_id, layer)
             clr = config.get_net_clearance(p.net_id)
             gaps = [_pad_gap(p, q) for q in smd
                     if q is not p and q.net_id != p.net_id and fe._on_layer(q, layer)]

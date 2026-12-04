@@ -1783,10 +1783,17 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
     width (`area_clearance.narrow_tracks`), which SPLITS tracks and rewrites
     the list: pass False when ``segments`` is a subset of the route's list
     (the pieces would land in the subset only), after necking the whole."""
+    layer_floor = None
     if floor is None:
         # #530: the fab floor raised to this net's own rule / board minimum.
         floor = config.track_floor(net_id, None, _fab_track_floor(pcb_data)) \
             if hasattr(config, 'track_floor') else _fab_track_floor(pcb_data)
+        if hasattr(config, 'track_floor'):
+            # The floor of the layer the piece is on: a track_width rule with
+            # a layer condition (outer 0.3 on a board whose minimum is 0.2)
+            # binds the neck there, and the layer-blind floor does not see it.
+            _fab = _fab_track_floor(pcb_data)
+            layer_floor = lambda layer: config.track_floor(net_id, layer, _fab)
     necked = 0
     hard = []
     # #1843: the width passes before this one rebuild every width
@@ -1810,8 +1817,9 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
             # diff-pair stub end) may neck to that track's width: copper that
             # wide already ends there, so a terminal no wider adds nothing at
             # the junction, where the graze sits.
-            s_floor = min(floor, _joined_track_width(pcb_data, net_id, s,
-                                                     term_pts, segments))
+            s_floor = min(layer_floor(s.layer) if layer_floor else floor,
+                          _joined_track_width(pcb_data, net_id, s,
+                                              term_pts, segments))
             # Hard test BEFORE necking, on the RAW track/via distance: a
             # centreline within floor/2 of a foreign copper EDGE overlaps it
             # at any emittable width -- a physical short, not a graze.

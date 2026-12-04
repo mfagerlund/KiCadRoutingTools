@@ -1,0 +1,238 @@
+{
+ "py_router/add_gnd_vias.py": {
+  "carrier": 24,
+  "fallback": 1
+ },
+ "py_router/area_clearance.py": {
+  "carrier": 4,
+  "fallback": 2
+ },
+ "py_router/bga_fanout/__init__.py": {
+  "carrier": 27,
+  "default": 8
+ },
+ "py_router/bga_fanout/area_view.py": {
+  "fallback": 1
+ },
+ "py_router/bga_fanout/class_clearance.py": {
+  "carrier": 1
+ },
+ "py_router/bga_fanout/reroute.py": {
+  "carrier": 4
+ },
+ "py_router/blocking_analysis.py": {
+  "carrier": 12
+ },
+ "py_router/board_rules.py": {
+  "carrier": 5,
+  "fallback": 2
+ },
+ "py_router/bus_corridor.py": {
+  "carrier": 3
+ },
+ "py_router/check_drc.py": {
+  "carrier": 34,
+  "constant": 5,
+  "default": 13,
+  "fallback": 11
+ },
+ "py_router/cleanup_pipeline.py": {
+  "carrier": 8,
+  "fallback": 1
+ },
+ "py_router/design_rules.py": {
+  "carrier": 2
+ },
+ "py_router/diff_pair_crossover.py": {
+  "carrier": 19,
+  "fallback": 1
+ },
+ "py_router/diff_pair_custody.py": {
+  "carrier": 4
+ },
+ "py_router/diff_pair_loop.py": {
+  "carrier": 11
+ },
+ "py_router/diff_pair_multipoint.py": {
+  "carrier": 7,
+  "fallback": 1
+ },
+ "py_router/diff_pair_routing.py": {
+  "carrier": 84,
+  "fallback": 4
+ },
+ "py_router/escape_reserve.py": {
+  "carrier": 17
+ },
+ "py_router/fab_tiers.py": {
+  "carrier": 2
+ },
+ "py_router/fine_escape.py": {
+  "carrier": 1
+ },
+ "py_router/fine_net_floor.py": {
+  "carrier": 5
+ },
+ "py_router/fix_kicad_drc_settings.py": {
+  "carrier": 7,
+  "fallback": 4
+ },
+ "py_router/global_plan.py": {
+  "carrier": 7
+ },
+ "py_router/hole_rule_routing.py": {
+  "carrier": 6,
+  "fallback": 3
+ },
+ "py_router/keep_away.py": {
+  "carrier": 1
+ },
+ "py_router/kicad_dru.py": {
+  "carrier": 2
+ },
+ "py_router/kicad_oracle.py": {
+  "carrier": 43,
+  "default": 1,
+  "fallback": 5
+ },
+ "py_router/kicad_parser.py": {
+  "constant": 10,
+  "default": 2
+ },
+ "py_router/layer_swap_optimization.py": {
+  "carrier": 9
+ },
+ "py_router/leg_rip.py": {
+  "carrier": 2
+ },
+ "py_router/length_matching.py": {
+  "carrier": 41,
+  "fallback": 2
+ },
+ "py_router/mirror_pads.py": {
+  "carrier": 5
+ },
+ "py_router/net_keepouts.py": {
+  "carrier": 6,
+  "fallback": 3
+ },
+ "py_router/net_rescue.py": {
+  "carrier": 49,
+  "fallback": 3
+ },
+ "py_router/obstacle_cache.py": {
+  "carrier": 16,
+  "fallback": 3
+ },
+ "py_router/obstacle_map.py": {
+  "carrier": 92,
+  "default": 5,
+  "fallback": 5
+ },
+ "py_router/pcb_modification.py": {
+  "carrier": 5,
+  "fallback": 7
+ },
+ "py_router/plane_blocker_detection.py": {
+  "carrier": 10
+ },
+ "py_router/plane_fill_model.py": {
+  "default": 1
+ },
+ "py_router/plane_fragility.py": {
+  "carrier": 1
+ },
+ "py_router/plane_obstacle_builder.py": {
+  "carrier": 19,
+  "default": 1,
+  "fallback": 2
+ },
+ "py_router/plane_pad_tap.py": {
+  "carrier": 24,
+  "constant": 1
+ },
+ "py_router/plane_region_connector.py": {
+  "carrier": 31,
+  "constant": 1,
+  "default": 5,
+  "fallback": 1
+ },
+ "py_router/plane_zone_geometry.py": {
+  "constant": 1
+ },
+ "py_router/pour_guard.py": {
+  "carrier": 1
+ },
+ "py_router/qfn_fanout/__init__.py": {
+  "carrier": 26,
+  "default": 2,
+  "fallback": 2
+ },
+ "py_router/relax_via.py": {
+  "carrier": 6
+ },
+ "py_router/repair_planes.py": {
+  "carrier": 43,
+  "default": 17,
+  "fallback": 5
+ },
+ "py_router/rip_restore.py": {
+  "carrier": 1,
+  "fallback": 1
+ },
+ "py_router/rip_up_reroute.py": {
+  "carrier": 2,
+  "fallback": 1
+ },
+ "py_router/route.py": {
+  "carrier": 46,
+  "default": 9,
+  "fallback": 1
+ },
+ "py_router/route_diff.py": {
+  "carrier": 65,
+  "default": 13
+ },
+ "py_router/route_planes.py": {
+  "carrier": 54,
+  "default": 17
+ },
+ "py_router/routing_config.py": {
+  "constant": 10
+ },
+ "py_router/routing_context.py": {
+  "carrier": 5
+ },
+ "py_router/routing_diagnostics.py": {
+  "carrier": 13
+ },
+ "py_router/routing_state.py": {
+  "constant": 1
+ },
+ "py_router/sense_branch.py": {
+  "carrier": 6
+ },
+ "py_router/single_ended_loop.py": {
+  "carrier": 4
+ },
+ "py_router/single_ended_routing.py": {
+  "carrier": 67,
+  "fallback": 2
+ },
+ "py_router/stub_layer_switching.py": {
+  "carrier": 28,
+  "fallback": 1
+ },
+ "py_router/via_hole_guard.py": {
+  "default": 1
+ },
+ "py_router/via_span.py": {
+  "carrier": 2
+ },
+ "rust_router/src/obstacle_map.rs": {
+  "constant": 1
+ },
+ "rust_router/src/ref_grid.rs": {
+  "constant": 1
+ }
+}

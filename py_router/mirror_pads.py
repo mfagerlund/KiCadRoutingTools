@@ -42,6 +42,7 @@ paired.
 
 `KICAD_MIRROR_PADS=plan` lays the shared vias and routes nothing.
 """
+from board_rules import track_width as _lay_width
 import math
 
 import fine_escape as fe
@@ -99,11 +100,9 @@ class _Plan:
     """The rules, the edge and what is laid so far, for all three steps."""
 
     def __init__(self, pcb_data, config):
-        from check_drc import BoardEdgeGate, laid_copper_edge_clearance
         self.board = _Board(pcb_data, config)
         # The real outline (arcs, notches, cut-outs) at the board's own rule.
-        self.gate = BoardEdgeGate(pcb_data, max(self.board.edge, laid_copper_edge_clearance(
-            pcb_data, config.clearance)))
+        self.gate = self.board.rules.edge_gate()
         self.bones = []
         self.taken = set()                # id(pad) with a stub
         self.stats = dict.fromkeys(_COUNT, 0)
@@ -315,13 +314,13 @@ def _plan_groups(pl, pcb_data, config, net_ids, by_fp):
         axis = line[0][2]
         order = _slots(line, bus)
         clr = max(config.get_net_clearance(n) for n in order)
-        wmax = max(config.get_net_track_width(n, l) for n in order
+        wmax = max(_lay_width(config, n, l) for n in order
                    for l in (front, back, trunk_layer))
         # One track passes between two vias of a column: ring at clearance
         # or drill at the hole floor, whichever is more, plus half a track.
         pitch = _snap_up(max(size[0] / 2 + clr, size[1] / 2 + board.hole) + wmax / 2, g)
         # The next slot is in the other column: ring to ring and hole to hole.
-        need = max(size[0] + clr, size[1] + config.hole_to_hole_clearance,
+        need = max(size[0] + clr, size[1] + board.h2h,
                    size[0] / 2 + size[1] / 2 + board.hole)
         du = _snap_up(math.sqrt(max(need * need - pitch * pitch, 0.0)), g) if need > pitch else 0.0
         du = max(du, g)
@@ -368,7 +367,7 @@ def _plan_groups(pl, pcb_data, config, net_ids, by_fp):
         # Stubs after every via of the line is known.
         for i, nid, p, is_front, cu, vv in todo:
             layer = front if is_front else back
-            w = config.get_net_track_width(nid, layer)
+            w = _lay_width(config, nid, layer)
             nclr = config.get_net_clearance(nid)
             pu, pv = _uv(p, axis)
             hx, hy = _half_extents(p)
@@ -384,7 +383,7 @@ def _plan_groups(pl, pcb_data, config, net_ids, by_fp):
         trunked = set()
         for nid in order:
             at = [placed[(i, nid)] for i in range(len(line)) if (i, nid) in placed]
-            w = config.get_net_track_width(nid, trunk_layer)
+            w = _lay_width(config, nid, trunk_layer)
             nclr = config.get_net_clearance(nid)
             for a, b in zip(at, at[1:]):
                 if _joined(pcb_data, nid, a, b, trunk_layer):
@@ -435,7 +434,9 @@ def reach(config, pf, pb, by_fp, clr=None):
     import env_knobs
     if getattr(env_knobs, 'MIRROR_PADS_REACH', 0) > 0:
         return env_knobs.MIRROR_PADS_REACH
-    clr = config.clearance if clr is None else clr
+    if clr is None:
+        from board_rules import BoardRules
+        clr = BoardRules(None, config).clearance()
     pitches = [t for t in (_pitch(pf, by_fp), _pitch(pb, by_fp)) if t > 0]
     return 2 * (config.via_size + clr) + (min(pitches) if pitches else 0.0)
 
@@ -572,8 +573,8 @@ def _plan_pairs(pl, pcb_data, config, net_ids, by_fp):
     for _d, pf, pb, x in pairs:
         nid = pf.net_id
         clr = config.get_net_clearance(nid)
-        wf = config.get_net_track_width(nid, front)
-        wb = config.get_net_track_width(nid, back)
+        wf = _lay_width(config, nid, front)
+        wb = _lay_width(config, nid, back)
         hit = None
         for size in sizes:
             for vx, vy in _sites(pf, pb, size[0] / 2, g, x, by_fp):
