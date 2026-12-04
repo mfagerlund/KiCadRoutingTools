@@ -4493,25 +4493,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     if env_knobs.PAIR_RIP:
         print("Pair rip: armed (KICAD_PAIR_RIP): a tap rip-up of one half of a "
               "named P/N pair rips and re-routes its partner with it")
-    # Mirror bus: mirrored front/back part pairs get one shared via per bus
-    # net, inward stubs and a straight inner trunk (mirror_bus.py), laid as
-    # the nets' own copper before the reservations and the base map.
-    if env_knobs.MIRROR_BUS and single_ended_nets:
-        from mirror_bus import mirror_bus_prepass
-        mirror_bus_prepass(pcb_data, config,
-                           [nid for _, nid in single_ended_nets],
-                           all_swap_vias, all_swap_segments, verbose=verbose)
-        if env_knobs.MIRROR_BUS == 'plan':
-            print("  KICAD_MIRROR_BUS=plan: the template is laid and nothing is routed")
-            del net_ids[:]
-            del single_ended_nets[:]
     # Mirror pads: a front pad and a back pad of one net close to each other
-    # get one shared via and a short stub each (mirror_pads.py). After the
-    # bus template, whose pads then have copper and are not paired again.
+    # get one shared via and a stub each; mirrored part pairs are the group
+    # case, with a straight inner trunk per net (mirror_pads.py). Laid as the
+    # nets' own copper before the reservations and the base map.
     if env_knobs.MIRROR_PADS and single_ended_nets:
         from mirror_pads import mirror_pads_prepass
-        mirror_pads_prepass(pcb_data, config,
-                            [nid for _, nid in single_ended_nets],
+        _mirror_pad_nets = [nid for _, nid in single_ended_nets]
+        mirror_pads_prepass(pcb_data, config, _mirror_pad_nets,
                             all_swap_vias, all_swap_segments, verbose=verbose)
         if env_knobs.MIRROR_PADS == 'plan':
             print("  KICAD_MIRROR_PADS=plan: the shared vias are laid and nothing is routed")
@@ -5279,6 +5268,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         import fine_escape as _fe_rel
         _fe_rel.release(pcb_data, state.working_obstacles,
                         state.net_obstacles_cache, config)
+
+    # Mirror pads: shared vias in the way of a net that is still open leave
+    # the board; their nets and the open nets are routed once more.
+    if env_knobs.MIRROR_PADS and not _ckpt_stop and getattr(pcb_data, '_mirror_pads', None):
+        import mirror_pads as _mp_back
+        _mp_back.back_down(pcb_data, config, state, _mirror_pad_nets,
+                           all_swap_vias, all_swap_segments, route_index=route_index,
+                           cancel_check=cancel_check, progress_callback=progress_callback)
 
     # Issue #134: nets whose stale copper would have shorted another net on
     # restore were left ripped instead of re-added (collision-safe restore).

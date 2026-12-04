@@ -5,18 +5,28 @@ A pad on the front and a pad on the back that carry the same net and sit
 close to each other need one via between them, whatever their parts are.
 Routed pin by pin, each pad takes its own via.
 
-KICAD_MIRROR_PADS gives every such pair one through via beside the pads and
-a short stub from each pad on its own layer, before the main route. The
-reach is 2 * (via size + clearance) + the pads' pitch, centre to centre.
+KICAD_MIRROR_PADS gives every such pair one through via and a stub from each
+pad on its own layer, before the main route. The reach is
+2 * (via size + clearance) + the pads' pitch, centre to centre. Two parts
+mirrored at the same place are a group of pairs: their vias stand in row
+order in two staggered columns on the package centre line, and one straight
+inner track per net joins the groups. After the route, a shared via beside
+a net that is still open leaves the board again.
 
-Fixture: one two-column part on the front, with no mirror of it on the back.
+Fixture 1, single pairs: one two-column part on the front.
   * PA: a pin of the part and a pad of a two-pad part on the back, one pin
-    pitch to the side (a mirrored pad pair on a single part);
+    pitch to the side;
   * PB: a pin of the part and a capacitor pad on the back right under it;
-  * PC: a pin of the part and a back pad 6 mm away, which must NOT share.
+  * PC: a pin of the part and a back pad 6 mm away, which must NOT share;
+  * PE: two small parts back to back beside the board edge; the nearest via
+    site is towards the edge and inside the board's edge clearance.
+Fixture 2, groups: two mirrored part pairs side by side. Five rows carry
+ten bus nets that run through all four parts; two more rows carry nets whose
+front and back pins face each other at the same place (single pairs).
 """
 import contextlib
 import io
+import json
 import math
 import os
 import shutil
@@ -30,11 +40,17 @@ from run_utils import evidence  # noqa: E402
 
 KNOB = 'KICAD_MIRROR_PADS'
 CX, CY = 110.0, 110.0
-PITCH, COL, PAD = 0.8, 3.0, (1.5, 0.458)
-ROWS = 8
+PITCH, PAD = 0.8, (1.5, 0.458)
 SMALL = (0.6, 0.6)
 LAYERS = ['F.Cu', 'In1.Cu', 'B.Cu']
-VIA, CLR = 0.6, 0.1016
+VIA, CLR, EDGE = 0.6, 0.1016, 0.5
+# Fixture 1
+COL, ROWS = 3.0, 8
+BOX1 = (CX - 14, CY - 8, CX + 10, CY + 8)
+EX, EY = BOX1[0] + 1.2, CY - 6.0
+# Fixture 2
+GCOL, GROWS, DATA, PAIR_DX = 5.0, 5, 2, 15.0
+BOX2 = (CX - 12, CY - 8, CX + PAIR_DX + 12, CY + 8)
 
 
 def _smd(num, x, y, net, name, layer, size=PAD):
@@ -52,14 +68,27 @@ def _fp(ref, x, y, pads, layer):
             + ''.join(pads) + '\t)\n')
 
 
+def _board(names, body, box):
+    nets = ['(net 0 "")'] + [f'(net {1 + i} "{n}")' for i, n in enumerate(names)]
+    return ('(kicad_pcb\n\t(version 20241229)\n\t(generator "test_NNNN_mirror_pads")\n'
+            '\t(general\n\t\t(thickness 1.6)\n\t)\n'
+            '\t(layers\n\t\t(0 "F.Cu" signal)\n\t\t(4 "In1.Cu" signal)\n'
+            '\t\t(2 "B.Cu" signal)\n\t\t(44 "Edge.Cuts" user)\n\t)\n\t'
+            + '\n\t'.join(nets) + '\n' + body +
+            f'\t(gr_rect\n\t\t(start {box[0]:.4f} {box[1]:.4f})\n'
+            f'\t\t(end {box[2]:.4f} {box[3]:.4f})\n'
+            '\t\t(stroke (width 0.1) (type default))\n'
+            '\t\t(layer "Edge.Cuts")\n\t)\n)\n')
+
+
 def _row(k):
     return (k - (ROWS - 1) / 2) * PITCH
 
 
-def board_text():
-    names = ([f'N{k}' for k in range(2 * ROWS)] + ['PA', 'PB', 'PC', 'XA', 'XB', 'XC'])
+def pairs_board():
+    names = ([f'N{k}' for k in range(2 * ROWS)]
+             + ['PA', 'PB', 'PC', 'PE', 'XA', 'XB', 'XC', 'XE', 'XF'])
     ids = {n: 1 + i for i, n in enumerate(names)}
-    nets = ['(net 0 "")'] + [f'(net {ids[n]} "{n}")' for n in names]
     special = {(0, 2): 'PA', (1, 5): 'PB', (0, 6): 'PC'}     # (column, row) of U1
     u1 = []
     for k in range(ROWS):
@@ -79,18 +108,46 @@ def board_text():
     body += _fp('R1', CX - COL - 6.0, CY + _row(6), [
         _smd('1', 0.0, 0.0, ids['PC'], 'PC', 'B.Cu', SMALL),
         _smd('2', -1.0, 0.0, ids['XC'], 'XC', 'B.Cu', SMALL)], 'B.Cu')
-    return ('(kicad_pcb\n\t(version 20241229)\n\t(generator "test_NNNN_mirror_pads")\n'
-            '\t(general\n\t\t(thickness 1.6)\n\t)\n'
-            '\t(layers\n\t\t(0 "F.Cu" signal)\n\t\t(4 "In1.Cu" signal)\n'
-            '\t\t(2 "B.Cu" signal)\n\t\t(44 "Edge.Cuts" user)\n\t)\n\t'
-            + '\n\t'.join(nets) + '\n' + body +
-            f'\t(gr_rect\n\t\t(start {CX - 14:.4f} {CY - 8:.4f})\n'
-            f'\t\t(end {CX + 10:.4f} {CY + 8:.4f})\n'
-            '\t\t(stroke (width 0.1) (type default))\n'
-            '\t\t(layer "Edge.Cuts")\n\t)\n)\n')
+    # E1 / E2 back to back, 1.2 mm from the board edge.
+    body += _fp('E1', EX, EY, [
+        _smd('1', 0.0, 0.0, ids['PE'], 'PE', 'F.Cu', SMALL),
+        _smd('2', 1.0, 0.0, ids['XE'], 'XE', 'F.Cu', SMALL)], 'F.Cu')
+    body += _fp('E2', EX, EY, [
+        _smd('1', 0.0, 0.0, ids['PE'], 'PE', 'B.Cu', SMALL),
+        _smd('2', 1.0, 0.0, ids['XF'], 'XF', 'B.Cu', SMALL)], 'B.Cu')
+    return _board(names, body, BOX1)
 
 
-def _run(d, value):
+def groups_board():
+    names = ([f'A{k}' for k in range(GROWS)] + [f'B{k}' for k in range(GROWS)]
+             + [f'D{i}_{c}{k}' for i in range(2) for c in 'LR' for k in range(DATA)])
+    ids = {n: 1 + i for i, n in enumerate(names)}
+    body = ''
+    n = GROWS + DATA
+    for i in range(2):
+        front, back = [], []
+        for k in range(n):
+            y = (k - (n - 1) / 2) * PITCH
+            if k < GROWS:
+                # The back part is the same part seen from below: a bus net
+                # is on the same row in the other column.
+                left, right = f'A{k}', f'B{k}'
+                bleft, bright = right, left
+            else:
+                # Data: the facing pins carry the same net.
+                left, right = f'D{i}_L{k - GROWS}', f'D{i}_R{k - GROWS}'
+                bleft, bright = left, right
+            front.append(_smd(str(1 + k), -GCOL, y, ids[left], left, 'F.Cu'))
+            front.append(_smd(str(1 + k + n), GCOL, y, ids[right], right, 'F.Cu'))
+            back.append(_smd(str(1 + k), GCOL, y, ids[bright], bright, 'B.Cu'))
+            back.append(_smd(str(1 + k + n), -GCOL, y, ids[bleft], bleft, 'B.Cu'))
+        x = CX + i * PAIR_DX
+        body += _fp(f'U{1 + 2 * i}', x, CY, front, 'F.Cu') + _fp(f'U{2 + 2 * i}', x, CY, back, 'B.Cu')
+    return _board(names, body, BOX2)
+
+
+def _run(d, name, text, value='plan'):
+    """The prepass as route.py calls it, twice, with the knob at `value`."""
     import env_knobs
     from kicad_parser import parse_kicad_pcb
     from routing_config import GridRouteConfig
@@ -99,25 +156,32 @@ def _run(d, value):
     env_knobs.refresh()
     try:
         mode = env_knobs.MIRROR_PADS
-        p = os.path.join(d, 'pads.kicad_pcb')
+        p = os.path.join(d, name + '.kicad_pcb')
         with open(p, 'w', encoding='utf-8') as f:
-            f.write(board_text())
+            f.write(text)
+        # The board's own copper-to-edge rule, in its project file.
+        with open(os.path.join(d, name + '.kicad_pro'), 'w', encoding='utf-8') as f:
+            json.dump({'board': {'design_settings': {
+                'rules': {'min_copper_edge_clearance': EDGE}}}}, f)
         pcb = parse_kicad_pcb(evidence(p))
         cfg = GridRouteConfig(track_width=0.18, clearance=CLR, via_size=VIA,
                               via_drill=0.3, grid_step=0.1,
+                              # A plane layer follows the back layer in a real run's list.
                               layers=list(LAYERS) + ['In2.Cu'])
         vias, segs, log = [], [], io.StringIO()
         from mirror_pads import mirror_pads_prepass
+        nets = [n for n in pcb.nets if n]
         with contextlib.redirect_stdout(log):
-            mirror_pads_prepass(pcb, cfg, [n for n in pcb.nets if n], vias, segs)
-            again = mirror_pads_prepass(pcb, cfg, [n for n in pcb.nets if n], [], [])
+            first = mirror_pads_prepass(pcb, cfg, nets, vias, segs)
+            again = mirror_pads_prepass(pcb, cfg, nets, [], [])
     finally:
         if old is None:
             os.environ.pop(KNOB, None)
         else:
             os.environ[KNOB] = old
         env_knobs.refresh()
-    return pcb, cfg, vias, segs, log.getvalue(), mode, again
+    return {'pcb': pcb, 'cfg': cfg, 'vias': vias, 'segs': segs, 'log': log.getvalue(),
+            'mode': mode, 'first': first, 'again': again}
 
 
 def _groups(pcb, nid):
@@ -145,76 +209,165 @@ def _groups(pcb, nid):
     return len({find(i) for i in range(n_pads)})
 
 
-def main():
+def _net_gap(r):
+    """Smallest gap between the laid copper and copper of another net."""
     import escape_reserve as er
-    d = tempfile.mkdtemp(prefix='t_mirror_pads_')
-    try:
-        pcb, cfg, vias, segs, log, mode, again = _run(d, 'plan')
-        import env_knobs
-        os.environ.pop(KNOB, None)
-        env_knobs.refresh()
-        off = env_knobs.MIRROR_PADS
-    finally:
-        shutil.rmtree(d, ignore_errors=True)
-    errs = []
-    for line in log.splitlines()[:1]:
-        print(f"  {line}")
+    vias, segs = r['vias'], r['segs']
+    pads = [p for plist in r['pcb'].pads_by_net.values() for p in plist]
+    gaps = []
+    for v in vias:
+        gaps += [er._pad_dist_pt(p, v.x, v.y) - v.size / 2 for p in pads if p.net_id != v.net_id]
+        gaps += [math.hypot(w.x - v.x, w.y - v.y) - v.size / 2 - w.size / 2
+                 for w in vias if w.net_id != v.net_id]
+    for i, s in enumerate(segs):
+        a, b = (s.start_x, s.start_y), (s.end_x, s.end_y)
+        gaps += [er._pad_dist_seg(p, a, b) - s.width / 2 for p in pads
+                 if p.net_id != s.net_id and s.layer in p.layers]
+        gaps += [er._pt_seg(v.x, v.y, *a, *b) - v.size / 2 - s.width / 2
+                 for v in vias if v.net_id != s.net_id]
+        gaps += [er._seg_seg(a, b, (t.start_x, t.start_y), (t.end_x, t.end_y))
+                 - s.width / 2 - t.width / 2
+                 for t in segs[i + 1:] if t.net_id != s.net_id and t.layer == s.layer]
+    return min(gaps) if gaps else None
+
+
+def _edge_gap(r, box):
+    """Smallest distance from the laid copper to the board outline."""
+    def inside(x, y, half):
+        return min(x - box[0], box[2] - x, y - box[1], box[3] - y) - half
+    gaps = [inside(v.x, v.y, v.size / 2) for v in r['vias']]
+    for s in r['segs']:
+        gaps += [inside(x, y, s.width / 2) for x, y in
+                 ((s.start_x, s.start_y), (s.end_x, s.end_y))]
+    return min(gaps) if gaps else None
+
+
+def _common(r, box, what, errs):
+    print(f"  {r['log'].splitlines()[0]}")
+    gap, edge = _net_gap(r), _edge_gap(r, box)
+    print(f"  {what}: {len(r['vias'])} via(s), {len(r['segs'])} segment(s), smallest gap "
+          f"between nets {'-' if gap is None else format(gap, '.3f')} mm, to the edge "
+          f"{'-' if edge is None else format(edge, '.3f')} mm")
+    if gap is None or gap < r['cfg'].clearance - 1e-6:
+        errs.append(f"{what}: copper of two nets is closer than the clearance ({gap})")
+    # The outline is drawn 0.1 mm wide: its copper side is 0.05 mm inside.
+    if edge is None or edge < EDGE - 1e-6:
+        errs.append(f"{what}: copper is {edge} mm from the board edge, the rule is {EDGE}")
+    if any(s.layer not in LAYERS for s in r['segs']):
+        errs.append(f"{what}: a segment is on a layer outside the run")
+    a = r['again']
+    if a['vias'] or a['stubs'] or a['trunks']:
+        errs.append(f"{what}: a second pass over the laid copper adds copper ({a})")
+
+
+def check_pairs(r, errs):
+    import escape_reserve as er
+    import mirror_pads as mp
+    pcb, vias, segs = r['pcb'], r['vias'], r['segs']
+    _common(r, BOX1, 'pairs', errs)
     name = {nid: n.name for nid, n in pcb.nets.items()}
     ids = {n: nid for nid, n in name.items()}
-    if mode != 'plan' or off:
-        errs.append(f"knob: 'plan' reads as {mode!r}, unset as {off!r}")
     got = sorted(name[v.net_id] for v in vias)
-    if got != ['PA', 'PB']:
-        errs.append(f"shared vias on {got}, want one each on PA and PB")
-    if any(name[s.net_id] not in ('PA', 'PB') for s in segs):
-        errs.append("a stub is on a net without a pair in reach")
-    if any(name[c.net_id] == 'PC' for c in vias + segs):
-        errs.append("the pair 6 mm apart shares a via")
-    for n in ('PA', 'PB'):
+    if got != ['PA', 'PB', 'PE']:
+        errs.append(f"shared vias on {got}, want one each on PA, PB and PE")
+    if any(name[c.net_id] not in ('PA', 'PB', 'PE') for c in vias + segs):
+        errs.append("copper on a net without a pair in reach (PC is 6 mm apart)")
+    for n in ('PA', 'PB', 'PE'):
         if _groups(pcb, ids[n]) != 1:
             errs.append(f"{n}: the front and the back pad are not joined by the shared via alone")
     if _groups(pcb, ids['PC']) != 2:
         errs.append("PC: the far pair is joined")
     reach = 2 * (VIA + CLR) + PITCH
-    pads = [p for plist in pcb.pads_by_net.values() for p in plist]
     for v in vias:
-        own = [p for p in pads if p.net_id == v.net_id]
+        own = pcb.pads_by_net[v.net_id]
         if any(er._pad_dist_pt(p, v.x, v.y) < v.size / 2 - 1e-6 for p in own):
             errs.append(f"{name[v.net_id]}: the via overlaps a pad of its pair")
         far = max(math.hypot(p.global_x - v.x, p.global_y - v.y) for p in own)
         if far > reach + 1e-6:
             errs.append(f"{name[v.net_id]}: the via is {far:.2f} mm from a pad, reach is {reach:.2f}")
+        # Inward: not beyond the outer end of its part's pad row.
+        if name[v.net_id] in ('PA', 'PB') and abs(v.x - CX) > COL + PAD[0] / 2 - 1e-6:
+            errs.append(f"{name[v.net_id]}: the via is outside its part's pad row (x={v.x})")
     if any(s.layer not in ('F.Cu', 'B.Cu') for s in segs):
         errs.append("a stub is on an inner layer")
-    # No copper closer to another net's copper than the clearance.
-    worst = None
-    for v in vias:
-        for p in pads:
-            if p.net_id != v.net_id:
-                gap = er._pad_dist_pt(p, v.x, v.y) - v.size / 2
-                worst = gap if worst is None else min(worst, gap)
-        for w in vias:
-            if w is not v and w.net_id != v.net_id:
-                gap = math.hypot(w.x - v.x, w.y - v.y) - v.size / 2 - w.size / 2
-                worst = gap if worst is None else min(worst, gap)
-    for s in segs:
-        a, b = (s.start_x, s.start_y), (s.end_x, s.end_y)
-        for p in pads:
-            if p.net_id != s.net_id and s.layer in p.layers:
-                gap = er._pad_dist_seg(p, a, b) - s.width / 2
-                worst = gap if worst is None else min(worst, gap)
-        for v in vias:
-            if v.net_id != s.net_id:
-                gap = er._pt_seg(v.x, v.y, *a, *b) - v.size / 2 - s.width / 2
-                worst = gap if worst is None else min(worst, gap)
-    print(f"  {len(vias)} via(s), {len(segs)} segment(s), smallest gap between nets "
-          f"{'-' if worst is None else format(worst, '.3f')} mm")
-    if worst is None or worst < cfg.clearance - 1e-6:
-        errs.append(f"copper of two nets is closer than the clearance ({worst})")
-    if again['vias'] or again['stubs']:
-        errs.append(f"a second pass over the laid vias adds copper ({again})")
-    if 'Mirror pads: 2 front/back pad pair(s) within reach (2.20 mm), 2 shared via(s), 4 stub(s) on 2 net(s)' not in log:
-        errs.append("log: the count of pairs, vias and stubs is missing")
+    f = r['first']
+    if (f['groups'], f['pairs'], f['vias'], f['stubs'], f['nets']) != (0, 3, 3, 6, 3):
+        errs.append(f"counts: {f}")
+    # Back down: XA stays open beside PA's shared via; that via leaves the
+    # board and the lists to write, the others stay.
+    with contextlib.redirect_stdout(io.StringIO()):
+        nets = [ids[n] for n in ('PA', 'PB', 'PE')]
+        if mp.open_nets(pcb, nets):
+            errs.append(f"open before backing down: {mp.open_nets(pcb, nets)}")
+        out = mp.blockers(pcb, r['cfg'], [ids['XA']])
+        if sorted(name[b['net']] for b in out) != ['PA']:
+            errs.append(f"blockers of XA: {sorted(name[b['net']] for b in out)}, want PA's")
+        mp.remove_bones(pcb, out, vias, segs)
+        left = sorted({name[c.net_id] for c in vias + segs})
+        on_board = sorted({name[c.net_id] for c in pcb.vias + pcb.segments})
+        if left != ['PB', 'PE'] or on_board != ['PB', 'PE']:
+            errs.append(f"after backing down, copper to write on {left}, on the board {on_board}")
+        if [name[n] for n in mp.open_nets(pcb, nets)] != ['PA']:
+            errs.append("PA is not open again after its shared via left")
+        own = mp.blockers(pcb, r['cfg'], [ids['PB']])
+        if sorted(name[b['net']] for b in own) != ['PB']:
+            errs.append("an open net's own shared via is not backed down")
+
+
+def check_groups(r, errs):
+    pcb, vias, segs = r['pcb'], r['vias'], r['segs']
+    _common(r, BOX2, 'groups', errs)
+    name = {nid: n.name for nid, n in pcb.nets.items()}
+    bus = sorted(nid for nid in name if name[nid][:1] in ('A', 'B'))
+    by_net = {nid: sorted((v.x, v.y) for v in vias if v.net_id == nid) for nid in bus}
+    if any(len(by_net[nid]) != 2 for nid in bus):
+        errs.append(f"vias per bus net: {[len(by_net[n]) for n in bus]}, want one per group (2)")
+    else:
+        # Staggered columns at the package centre, row order kept.
+        for i in range(2):
+            c = CX + i * PAIR_DX
+            col = [by_net[nid][i] for nid in sorted(bus, key=lambda n: (name[n][1:], name[n][0]))]
+            if any(abs(x - c) > 1.0 for x, _ in col):
+                errs.append(f"group {i}: a via is off the package centre line ({col})")
+            if len({round(x, 3) for x, _ in col}) != 2:
+                errs.append(f"group {i}: the vias are not in two columns ({col})")
+            if any(b[1] <= a[1] for a, b in zip(col, col[1:])):
+                errs.append(f"group {i}: the vias are not in row order ({col})")
+        if any(abs(by_net[nid][0][1] - by_net[nid][1][1]) > 1e-6 for nid in bus):
+            errs.append("a net's vias are not at the same height in both groups")
+    trunks = [s for s in segs if s.layer == 'In1.Cu']
+    if len(trunks) != len(bus) or any(abs(s.start_y - s.end_y) > 1e-6 for s in trunks):
+        errs.append(f"trunks: {len(trunks)} on In1.Cu, want {len(bus)} straight ones")
+    not_joined = [name[nid] for nid in bus if _groups(pcb, nid) != 1]
+    if not_joined:
+        errs.append(f"bus nets not joined by the shared vias and trunks alone: {not_joined}")
+    # The facing pins are single pairs: one via each, never two.
+    data = sorted(nid for nid in name if name[nid][:1] == 'D')
+    if any(sum(1 for v in vias if v.net_id == nid) > 1 for nid in data):
+        errs.append("a pair of facing pins has more than one via")
+    if any(_groups(pcb, nid) != 1 for nid in data
+           if any(v.net_id == nid for v in vias)):
+        errs.append("a pair of facing pins has a via that does not join it")
+    f = r['first']
+    if (f['groups'], f['trunks']) != (2, 10) or f['pairs'] != len(data):
+        errs.append(f"counts: {f}")
+
+
+def main():
+    d = tempfile.mkdtemp(prefix='t_mirror_pads_')
+    errs = []
+    try:
+        r1 = _run(d, 'pairs', pairs_board())
+        r2 = _run(d, 'groups', groups_board())
+        import env_knobs
+        os.environ.pop(KNOB, None)
+        env_knobs.refresh()
+        if r1['mode'] != 'plan' or env_knobs.MIRROR_PADS:
+            errs.append(f"knob: 'plan' reads as {r1['mode']!r}, unset as {env_knobs.MIRROR_PADS!r}")
+        check_pairs(r1, errs)
+        check_groups(r2, errs)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
     for e in errs:
         print(f"FAIL: {e}")
     print("PASS" if not errs else "FAILED")
