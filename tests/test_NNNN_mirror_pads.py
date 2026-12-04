@@ -23,6 +23,12 @@ Fixture 1, single pairs: one two-column part on the front.
 Fixture 2, groups: two mirrored part pairs side by side. Five rows carry
 ten bus nets that run through all four parts; two more rows carry nets whose
 front and back pins face each other at the same place (single pairs).
+
+Hostile rules: both fixtures again under board rules far from the router's
+defaults (clearance 0.25, tracks 0.3, vias 0.9/0.45, copper to edge 1.0 mm),
+declared in the board's project file. Every limit the stage holds must be the
+board's: KiCad's own DRC, under those rules, finds nothing on the laid copper
+(skipped without kicad-cli).
 """
 import contextlib
 import io
@@ -30,6 +36,7 @@ import json
 import math
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -44,6 +51,8 @@ PITCH, PAD = 0.8, (1.5, 0.458)
 SMALL = (0.6, 0.6)
 LAYERS = ['F.Cu', 'In1.Cu', 'B.Cu']
 VIA, CLR, EDGE = 0.6, 0.1016, 0.5
+RULES = {'track': 0.18, 'clearance': CLR, 'via': VIA, 'drill': 0.3, 'edge': EDGE}
+HOSTILE = {'track': 0.3, 'clearance': 0.25, 'via': 0.9, 'drill': 0.45, 'edge': 1.0}
 # Fixture 1
 COL, ROWS = 3.0, 8
 BOX1 = (CX - 14, CY - 8, CX + 10, CY + 8)
@@ -73,7 +82,7 @@ def _board(names, body, box):
     return ('(kicad_pcb\n\t(version 20241229)\n\t(generator "test_NNNN_mirror_pads")\n'
             '\t(general\n\t\t(thickness 1.6)\n\t)\n'
             '\t(layers\n\t\t(0 "F.Cu" signal)\n\t\t(4 "In1.Cu" signal)\n'
-            '\t\t(2 "B.Cu" signal)\n\t\t(44 "Edge.Cuts" user)\n\t)\n\t'
+            '\t\t(6 "In2.Cu" signal)\n\t\t(2 "B.Cu" signal)\n\t\t(44 "Edge.Cuts" user)\n\t)\n\t'
             + '\n\t'.join(nets) + '\n' + body +
             f'\t(gr_rect\n\t\t(start {box[0]:.4f} {box[1]:.4f})\n'
             f'\t\t(end {box[2]:.4f} {box[3]:.4f})\n'
@@ -146,8 +155,22 @@ def groups_board():
     return _board(names, body, BOX2)
 
 
-def _run(d, name, text, value='plan'):
-    """The prepass as route.py calls it, twice, with the knob at `value`."""
+def _project(q):
+    """A project file that declares the rules `q` as the board's own."""
+    ring = (q['via'] - q['drill']) / 2
+    return {'board': {'design_settings': {'rules': {
+        'min_clearance': q['clearance'], 'min_track_width': q['track'],
+        'min_via_diameter': q['via'], 'min_through_hole_diameter': q['drill'],
+        'min_via_annular_width': ring, 'min_copper_edge_clearance': q['edge'],
+        'min_hole_clearance': q['clearance'], 'min_hole_to_hole': q['clearance']}}},
+        'net_settings': {'classes': [{
+            'name': 'Default', 'clearance': q['clearance'], 'track_width': q['track'],
+            'via_diameter': q['via'], 'via_drill': q['drill']}]}}
+
+
+def _run(d, name, text, value='plan', q=RULES):
+    """The prepass as route.py calls it, twice, with the knob at `value` and
+    the route given the board's rules `q`."""
     import env_knobs
     from kicad_parser import parse_kicad_pcb
     from routing_config import GridRouteConfig
@@ -161,11 +184,10 @@ def _run(d, name, text, value='plan'):
             f.write(text)
         # The board's own copper-to-edge rule, in its project file.
         with open(os.path.join(d, name + '.kicad_pro'), 'w', encoding='utf-8') as f:
-            json.dump({'board': {'design_settings': {
-                'rules': {'min_copper_edge_clearance': EDGE}}}}, f)
+            json.dump(_project(q), f)
         pcb = parse_kicad_pcb(evidence(p))
-        cfg = GridRouteConfig(track_width=0.18, clearance=CLR, via_size=VIA,
-                              via_drill=0.3, grid_step=0.1,
+        cfg = GridRouteConfig(track_width=q['track'], clearance=q['clearance'],
+                              via_size=q['via'], via_drill=q['drill'], grid_step=0.1,
                               # A plane layer follows the back layer in a real run's list.
                               layers=list(LAYERS) + ['In2.Cu'])
         vias, segs, log = [], [], io.StringIO()
@@ -181,7 +203,7 @@ def _run(d, name, text, value='plan'):
             os.environ[KNOB] = old
         env_knobs.refresh()
     return {'pcb': pcb, 'cfg': cfg, 'vias': vias, 'segs': segs, 'log': log.getvalue(),
-            'mode': mode, 'first': first, 'again': again}
+            'mode': mode, 'first': first, 'again': again, 'path': p, 'text': text, 'q': q}
 
 
 def _groups(pcb, nid):
@@ -244,15 +266,15 @@ def _edge_gap(r, box):
 
 def _common(r, box, what, errs):
     print(f"  {r['log'].splitlines()[0]}")
-    gap, edge = _net_gap(r), _edge_gap(r, box)
+    gap, edge, rule = _net_gap(r), _edge_gap(r, box), r['q']['edge']
     print(f"  {what}: {len(r['vias'])} via(s), {len(r['segs'])} segment(s), smallest gap "
           f"between nets {'-' if gap is None else format(gap, '.3f')} mm, to the edge "
           f"{'-' if edge is None else format(edge, '.3f')} mm")
     if gap is None or gap < r['cfg'].clearance - 1e-6:
         errs.append(f"{what}: copper of two nets is closer than the clearance ({gap})")
     # The outline is drawn 0.1 mm wide: its copper side is 0.05 mm inside.
-    if edge is None or edge < EDGE - 1e-6:
-        errs.append(f"{what}: copper is {edge} mm from the board edge, the rule is {EDGE}")
+    if edge is None or edge < rule - 1e-6:
+        errs.append(f"{what}: copper is {edge} mm from the board edge, the rule is {rule}")
     if any(s.layer not in LAYERS for s in r['segs']):
         errs.append(f"{what}: a segment is on a layer outside the run")
     a = r['again']
@@ -353,6 +375,67 @@ def check_groups(r, errs):
         errs.append(f"counts: {f}")
 
 
+def _kicad_drc(r):
+    """KiCad's own violations that name a laid track or via, under the rules
+    of the board's project file; None without kicad-cli."""
+    from kicad_oracle import find_kicad_cli
+    from kicad_writer import generate_segment_sexpr, generate_via_sexpr
+    cli = find_kicad_cli(warn=False)
+    if not cli:
+        return None
+    name = {nid: n.name for nid, n in r['pcb'].nets.items()}
+    laid = [generate_via_sexpr(v.x, v.y, v.size, v.drill, ['F.Cu', 'B.Cu'], v.net_id,
+                               net_name=name[v.net_id]) for v in r['vias']]
+    laid += [generate_segment_sexpr((s.start_x, s.start_y), (s.end_x, s.end_y), s.width,
+                                    s.layer, s.net_id, net_name=name[s.net_id])
+             for s in r['segs']]
+    text = r['text'].rstrip()
+    assert text.endswith(')')
+    with open(r['path'], 'w', encoding='utf-8', newline='\n') as f:
+        f.write(text[:-1] + '\n'.join(laid) + '\n)\n')
+    rep = os.path.splitext(r['path'])[0] + '.drc.json'
+    subprocess.run([cli, 'pcb', 'drc', '--format', 'json', '--severity-all',
+                    '--output', rep, r['path']], capture_output=True, timeout=300,
+                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    with open(evidence(rep, 'kicad-cli DRC report'), encoding='utf-8') as f:
+        data = json.load(f)
+    # The fixture's own pads (a pad beside the edge) are not this test's subject,
+    # and the stage leaves the rest of each net to the route: a via that waits
+    # for its pad is unfinished, not against a rule.
+    return [f"{v.get('type')}: {v.get('description')} "
+            f"{[i.get('description') for i in v.get('items', [])]}"
+            for v in data.get('violations', [])
+            if v.get('type') not in ('via_dangling', 'track_dangling')
+            and any(i.get('description', '').startswith(('Track', 'Via'))
+                   for i in v.get('items', []))]
+
+
+def check_hostile(d, errs):
+    """Both fixtures under board rules far from the router's defaults."""
+    laid = 0
+    for what, text, box in (('hostile pairs', pairs_board(), BOX1),
+                            ('hostile groups', groups_board(), BOX2)):
+        r = _run(d, what.replace(' ', '_'), text, q=HOSTILE)
+        _common(r, box, what, errs)
+        laid += len(r['vias'])
+        if any(abs(v.size - HOSTILE['via']) > 1e-6 or abs(v.drill - HOSTILE['drill']) > 1e-6
+               for v in r['vias']):
+            errs.append(f"{what}: a via is not the board's size "
+                        f"({sorted({(v.size, v.drill) for v in r['vias']})})")
+        if any(abs(s.width - HOSTILE['track']) > 1e-6 for s in r['segs']):
+            errs.append(f"{what}: a track is not the board's width "
+                        f"({sorted({s.width for s in r['segs']})})")
+        bad = _kicad_drc(r)
+        if bad is None:
+            print(f"  [skip] kicad-cli not installed: KiCad's DRC on {what}")
+        else:
+            print(f"  {what}: KiCad DRC under the board's rules, "
+                  f"{len(bad)} violation(s) on the laid copper")
+            errs.extend(f"{what}: KiCad DRC: {b}" for b in bad[:6])
+    if not laid:
+        errs.append("hostile rules: no shared via was laid, the check is vacuous")
+
+
 def main():
     d = tempfile.mkdtemp(prefix='t_mirror_pads_')
     errs = []
@@ -366,6 +449,7 @@ def main():
             errs.append(f"knob: 'plan' reads as {r1['mode']!r}, unset as {env_knobs.MIRROR_PADS!r}")
         check_pairs(r1, errs)
         check_groups(r2, errs)
+        check_hostile(d, errs)
     finally:
         shutil.rmtree(d, ignore_errors=True)
     for e in errs:
