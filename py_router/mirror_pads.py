@@ -1,0 +1,1013 @@
+"""KICAD_MIRROR_PADS: one shared via for a front pad and a back pad of a net.
+
+A pad on the front and a pad on the back that carry the same net and sit
+close to each other are a mirrored pad pair, whatever their parts are: two
+mirrored chips, a capacitor or resistor under a chip pin, a connector with
+pins on both sides. Routed pin by pin, each pad takes its own via and the
+two vias compete for the same room.
+
+The pre-pass gives every pair one through via and a stub from each pad to it
+on the pad's own layer, before the main route. The router then sees the pair
+as one joined piece of its net. Three steps, one set of rules:
+
+  1. Groups. Two two-column parts at the same place, one per side, are a
+     whole group of pairs (mirroring swaps the columns, so the two pins of a
+     net sit on one row in opposite columns). Their bus nets take one slot
+     each along the package centre line, in row order, alternating between
+     two staggered via columns; the slot pitch lets one track pass between
+     two vias of a column. Every pin escapes inward (pad, straight, one 45
+     degree run, straight into the via), so row order equals slot order and
+     no two stubs cross. Groups lined up along the cross axis share the slot
+     list, and one straight track per net on the first inner layer joins
+     their vias (the trunk).
+  2. Pairs. Every other front pad and back pad of a net within reach X of
+     each other, part by part in row order. The via is the legal site on the
+     run grid around the pair that is inward of both pads' rows where there
+     is one, then the one with the shortest stubs, outside both pads (a
+     dog-bone, no via in a pad).
+  3. Back down, after the route (`back_down`): a net that is still open has
+     the shared vias and stubs of other nets beside its pads removed, and its
+     own; those nets and the open net are routed again without them.
+
+Reach X (centre to centre): 2 * (via size + clearance) + the pads' pitch,
+per pair. Each pad's own dog-bone via lands within about one via size plus
+clearance of its pad, so the vias of two pads up to that far apart want the
+same site; one pad pitch more covers a pair offset by one pin.
+`KICAD_MIRROR_PADS_REACH=<mm>` sets X for every pair instead.
+
+Every via, stub and trunk span is tested against the board's own rules,
+the board edge included, and dropped when it does not hold; what is dropped
+is left to the router. A pad that already has copper of its net is not
+paired.
+
+`KICAD_MIRROR_PADS=plan` lays the shared vias and routes nothing.
+"""
+import math
+
+
+# ---- geometry -------------------------------------------------------------
+
+def _half_extents(pad):
+    hx, hy = pad.size_x / 2, pad.size_y / 2
+    rr = getattr(pad, 'rect_rotation', 0.0) or 0.0
+    if rr:
+        r = math.radians(rr)
+        c, s = abs(math.cos(r)), abs(math.sin(r))
+        hx, hy = hx * c + hy * s, hx * s + hy * c
+    return hx, hy
+
+
+def _on_layer(q, layer):
+    return layer in q.layers or '*.Cu' in q.layers
+
+
+def _all_pads(pcb_data):
+    return [p for plist in pcb_data.pads_by_net.values() for p in plist]
+
+
+def _footprints(pcb_data):
+    by_fp = {}
+    for p in _all_pads(pcb_data):
+        by_fp.setdefault(p.component_ref, []).append(p)
+    return by_fp
+
+
+def _has_own_copper(pcb_data, pad):
+    hx, hy = _half_extents(pad)
+    for s in pcb_data.segments:
+        if s.net_id != pad.net_id:
+            continue
+        for x, y in ((s.start_x, s.start_y), (s.end_x, s.end_y)):
+            if abs(x - pad.global_x) <= hx + 1e-6 and abs(y - pad.global_y) <= hy + 1e-6:
+                return True
+    return False
+
+
+def _pt_box(px, py, cx, cy, hx, hy):
+    dx = max(abs(px - cx) - hx, 0.0)
+    dy = max(abs(py - cy) - hy, 0.0)
+    return math.hypot(dx, dy)
+
+
+def _pt_seg(px, py, ax, ay, bx, by):
+    dx, dy = bx - ax, by - ay
+    L2 = dx * dx + dy * dy
+    t = 0.0 if L2 <= 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / L2))
+    return math.hypot(px - ax - t * dx, py - ay - t * dy)
+
+
+def _cross(o, a, b):
+    return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+
+def _segs_cross(a, b, c, d):
+    d1, d2 = _cross(c, d, a), _cross(c, d, b)
+    d3, d4 = _cross(a, b, c), _cross(a, b, d)
+    return (d1 * d2 < 0) and (d3 * d4 < 0)
+
+
+def _seg_seg(a, b, c, d):
+    if _segs_cross(a, b, c, d):
+        return 0.0
+    return min(_pt_seg(*a, *c, *d), _pt_seg(*b, *c, *d),
+               _pt_seg(*c, *a, *b), _pt_seg(*d, *a, *b))
+
+
+def _seg_box(a, b, cx, cy, hx, hy):
+    if _pt_box(*a, cx, cy, hx, hy) == 0.0 or _pt_box(*b, cx, cy, hx, hy) == 0.0:
+        return 0.0
+    cs = [(cx - hx, cy - hy), (cx + hx, cy - hy), (cx + hx, cy + hy), (cx - hx, cy + hy)]
+    return min(_seg_seg(a, b, cs[i], cs[(i + 1) % 4]) for i in range(4))
+
+
+def _pad_geom(q):
+    """(cx, cy, hx, hy, r): a box (r = 0) or a circle (hx = hy = r)."""
+    hx, hy = _half_extents(q)
+    if q.shape == 'circle':
+        r = min(hx, hy)
+        return q.global_x, q.global_y, 0.0, 0.0, r
+    return q.global_x, q.global_y, hx, hy, 0.0
+
+
+def _pad_dist_pt(q, x, y):
+    cx, cy, hx, hy, r = _pad_geom(q)
+    return max(_pt_box(x, y, cx, cy, hx, hy) - r, 0.0)
+
+
+def _pad_dist_seg(q, a, b):
+    cx, cy, hx, hy, r = _pad_geom(q)
+    return max(_seg_box(a, b, cx, cy, hx, hy) - r, 0.0)
+
+
+def _zone_nets(pcb_data):
+    from kicad_parser import pour_zones
+    return {z.net_id for z in pour_zones(getattr(pcb_data, 'zones', []) or [])}
+
+
+# ---- obstacles ------------------------------------------------------------
+
+class _Board:
+    """The copper a candidate must clear, gathered once per plan."""
+
+    def __init__(self, pcb_data, config):
+        self.pcb = pcb_data
+        self.cfg = config
+        self.pads = _all_pads(pcb_data)
+        self.vias = list(pcb_data.vias)        # (other nets filtered per test)
+        self.segs = list(pcb_data.segments)
+        self.planned = []                       # copper planned in this run
+        self.behind = 0
+        bb = pcb_data.board_info.board_bounds if pcb_data.board_info else None
+        self.bounds = bb
+        self.edge = config.board_edge_clearance or config.clearance
+        # The board's copper-to-HOLE floor (min_hole_clearance): a new via's
+        # drill is held that far off every other net's copper, which binds
+        # over ring + clearance when the drill is large against the ring.
+        try:
+            from obstacle_map import resolve_hole_clearance
+            self.hole = float(resolve_hole_clearance(pcb_data, config) or 0.0)
+        except Exception:
+            self.hole = float(getattr(config, 'hole_clearance', 0.0) or 0.0)
+
+    def _hole_need(self, ring_need, extra=0.0, drill=None):
+        """Centre distance a new via keeps from other-net copper: the ring
+        at `ring_need`, or the drill at the hole floor, whichever is more."""
+        dr = (drill or self.cfg.via_drill) / 2
+        return max(ring_need + extra, dr + self.hole)
+
+    def _near(self, items, x, y, span, key):
+        return [o for o in items if abs(key(o)[0] - x) <= span and abs(key(o)[1] - y) <= span]
+
+    def via_ok(self, net_id, x, y, clr, size=None):
+        """`size` (diameter, drill) tests a via other than the run's."""
+        cfg = self.cfg
+        vr, dr = cfg.via_size / 2, cfg.via_drill / 2
+        if size:
+            vr, dr = size[0] / 2, size[1] / 2
+        if self.bounds:
+            x0, y0, x1, y1 = self.bounds
+            m = vr + self.edge
+            if x < x0 + m or x > x1 - m or y < y0 + m or y > y1 - m:
+                return False
+        span = 3.0
+        h2h = cfg.hole_to_hole_clearance
+        for q in self.pads:
+            hx, hy = _half_extents(q)
+            if abs(q.global_x - x) > span + hx or abs(q.global_y - y) > span + hy:
+                continue
+            qd = getattr(q, 'drill', 0) or 0
+            if qd > 0 and math.hypot(q.global_x - x, q.global_y - y) < dr + qd / 2 + h2h - 1e-9:
+                return False
+            if q.net_id == net_id:
+                continue
+            if not any(l in cfg.layers or l == '*.Cu' for l in q.layers):
+                continue
+            need = self._hole_need(vr + clr, self.cfg.via_hole_extra(clr, pad=q), 2 * dr)
+            if _pad_dist_pt(q, x, y) < need - 1e-9:
+                return False
+        for v in self.vias + [o for o in self.planned if o[0] == 'via']:
+            vx, vy, vsize, vdrill, vnet = (v.x, v.y, v.size, v.drill, v.net_id) \
+                if not isinstance(v, tuple) else v[1:]
+            if abs(vx - x) > span or abs(vy - y) > span:
+                continue
+            d = math.hypot(vx - x, vy - y)
+            if d < dr + vdrill / 2 + h2h - 1e-9:
+                return False
+            # Another net's via: ring to ring at clearance, and each drill
+            # off the other's ring at the hole floor.
+            if vnet != net_id and d < max(vr + vsize / 2 + clr,
+                                          dr + vsize / 2 + self.hole,
+                                          vr + vdrill / 2 + self.hole) - 1e-9:
+                return False
+        for s in self.segs + [o for o in self.planned if o[0] == 'seg']:
+            if isinstance(s, tuple):
+                _, a, b, w, layer, snet = s
+            else:
+                a, b, w, layer, snet = ((s.start_x, s.start_y), (s.end_x, s.end_y),
+                                        s.width, s.layer, s.net_id)
+            if snet == net_id or layer not in cfg.layers:
+                continue
+            if (min(a[0], b[0]) > x + span or max(a[0], b[0]) < x - span
+                    or min(a[1], b[1]) > y + span or max(a[1], b[1]) < y - span):
+                continue
+            need = self._hole_need(vr + clr, self.cfg.via_hole_extra(clr), 2 * dr)
+            if _pt_seg(x, y, *a, *b) < need + w / 2 - 1e-9:
+                return False
+        return True
+
+    def stub_ok(self, net_id, a, b, w, layer, clr, own_pad):
+        hw = w / 2
+        span = 3.0 + math.hypot(b[0] - a[0], b[1] - a[1])
+        for q in self.pads:
+            if q is own_pad or q.net_id == net_id or not _on_layer(q, layer):
+                continue
+            hx, hy = _half_extents(q)
+            if abs(q.global_x - a[0]) > span + hx or abs(q.global_y - a[1]) > span + hy:
+                continue
+            if _pad_dist_seg(q, a, b) < hw + clr - 1e-9:
+                return False
+        for v in self.vias + [o for o in self.planned if o[0] == 'via']:
+            vx, vy, vsize, vdrill, vnet = (v.x, v.y, v.size, v.drill, v.net_id) \
+                if not isinstance(v, tuple) else v[1:]
+            if vnet == net_id or abs(vx - a[0]) > span or abs(vy - a[1]) > span:
+                continue
+            # Ring at clearance, and the drill at the board's hole floor.
+            if _pt_seg(vx, vy, *a, *b) < max(vsize / 2 + clr, vdrill / 2 + self.hole) + hw - 1e-9:
+                return False
+        for s in self.segs + [o for o in self.planned if o[0] == 'seg']:
+            if isinstance(s, tuple):
+                _, c, d, sw, sl, snet = s
+            else:
+                c, d, sw, sl, snet = ((s.start_x, s.start_y), (s.end_x, s.end_y),
+                                      s.width, s.layer, s.net_id)
+            if snet == net_id or sl != layer:
+                continue
+            if (min(c[0], d[0]) > a[0] + span or max(c[0], d[0]) < a[0] - span
+                    or min(c[1], d[1]) > a[1] + span or max(c[1], d[1]) < a[1] - span):
+                continue
+            if _seg_seg(a, b, c, d) < hw + sw / 2 + clr - 1e-9:
+                return False
+        return True
+
+
+MIN_PADS = 8          # pads of a part that can be half of a group
+RAIL_PADS = 16        # an open net on more pads keeps its own shared vias
+DEBUG = False
+_STATE = '_mirror_pads'
+_COUNT = {'groups': 0, 'pairs': 0, 'vias': 0, 'stubs': 0, 'trunks': 0,
+          'no_site': 0, 'nets': 0}
+
+
+# ---------------------------------------------------------------- geometry
+
+def _key(x, y):
+    return (round(x, 2), round(y, 2))
+
+
+def _layers(config):
+    """(front, back, trunk layer or None). The run's layer list is not in
+    stack order: a plane layer may follow the back layer."""
+    names = list(config.layers)
+    front = 'F.Cu' if 'F.Cu' in names else names[0]
+    back = 'B.Cu' if 'B.Cu' in names else names[-1]
+    inner = [l for l in names if l not in (front, back)]
+    return front, back, (inner[0] if inner else None)
+
+
+def _uv(p, axis):
+    return (p.global_x, p.global_y) if axis == 0 else (p.global_y, p.global_x)
+
+
+def _xy(u, v, axis):
+    return (u, v) if axis == 0 else (v, u)
+
+
+def _snap_up(v, g):
+    return math.ceil(v / g - 1e-6) * g
+
+
+def _length(pts):
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
+
+
+class _Plan:
+    """The rules, the edge and what is laid so far, for all three steps."""
+
+    def __init__(self, pcb_data, config):
+        from check_drc import BoardEdgeGate, laid_copper_edge_clearance
+        self.board = _Board(pcb_data, config)
+        # The real outline (arcs, notches, cut-outs) at the board's own rule.
+        self.gate = BoardEdgeGate(pcb_data, max(self.board.edge, laid_copper_edge_clearance(
+            pcb_data, config.clearance)))
+        self.bones = []
+        self.taken = set()                # id(pad) with a stub
+        self.stats = dict.fromkeys(_COUNT, 0)
+        self.stats['reach'] = (0.0, 0.0)
+
+    def via_ok(self, nid, x, y, clr, size):
+        return (self.board.via_ok(nid, x, y, clr, size=size)
+                and not self.gate.via_refused(x, y, size[0]))
+
+    def path_ok(self, nid, pts, w, layer, clr, pad):
+        return all(not self.gate.segment_refused(*a, *b, w)
+                   and self.board.stub_ok(nid, a, b, w, layer, clr, pad)
+                   for a, b in zip(pts, pts[1:]))
+
+    def bone(self, nid, kind):
+        b = {'net': nid, 'kind': kind, 'via': None, 'segs': [], 'pads': []}
+        self.bones.append(b)
+        return b
+
+    def lay_via(self, bone, x, y, size):
+        self.board.planned.append(('via', x, y, size[0], size[1], bone['net']))
+        bone['via'] = (x, y, size[0], size[1])
+
+    def lay_path(self, bone, pts, w, layer, pad=None):
+        for a, b in zip(pts, pts[1:]):
+            self.board.planned.append(('seg', a, b, w, layer, bone['net']))
+            bone['segs'].append((a, b, w, layer))
+        if pad is not None:
+            bone['pads'].append(pad)
+            self.taken.add(id(pad))
+
+    def drop(self, bone):
+        """A via nothing came to use."""
+        x, y, s, d = bone['via']
+        self.board.planned.remove(('via', x, y, s, d, bone['net']))
+        self.bones.remove(bone)
+
+
+def _via_sizes(config, pcb_data):
+    return [(config.via_size, config.via_drill)]
+
+
+
+
+# ------------------------------------------------------------------ groups
+
+def _columns(pads):
+    """(axis, [column coordinate low, high]) of a two-column part, or None.
+    axis 0: the columns are apart in x and the rows run along y."""
+    for axis in (0, 1):
+        cs = sorted({round(p.global_x if axis == 0 else p.global_y, 2) for p in pads})
+        if len(cs) == 2:
+            other = {round(p.global_y if axis == 0 else p.global_x, 2) for p in pads}
+            if len(other) * 2 >= len(pads):
+                return axis, cs
+    return None
+
+
+def find_groups(pcb_data, config, by_fp=None):
+    """[(front ref, back ref, axis, (c_low, c_high))]: two-column parts on
+    the two outer layers whose pads sit at the same places."""
+    by_fp = by_fp if by_fp is not None else _footprints(pcb_data)
+    front, back, _ = _layers(config)
+    sides = {front: {}, back: {}}
+    for ref, pads in by_fp.items():
+        if len(pads) < MIN_PADS:
+            continue
+        layers = {l for p in pads for l in p.layers}
+        if any(getattr(p, 'drill', 0) for p in pads):
+            continue
+        for side in (front, back):
+            if side in layers and not ({front, back} - {side}) & layers:
+                sides[side][frozenset(_key(p.global_x, p.global_y) for p in pads)] = ref
+    out = []
+    for sig, fref in sides[front].items():
+        bref = sides[back].get(sig)
+        if bref is None:
+            continue
+        cols = _columns(by_fp[fref])
+        if cols:
+            out.append((fref, bref, cols[0], tuple(cols[1])))
+    return sorted(out)
+
+
+def _lined_up(groups, by_fp):
+    """Groups lined up along the cross axis: same axis, same row extent."""
+    out = {}
+    for fref, bref, axis, cols in groups:
+        vs = [_uv(p, axis)[1] for p in by_fp[fref]]
+        out.setdefault((axis, round(min(vs), 2), round(max(vs), 2)), []).append(
+            (fref, bref, axis, cols))
+    return [sorted(g, key=lambda t: t[3][0]) for _, g in sorted(out.items())]
+
+
+def _bus_nets(line, by_fp, net_ids, zones):
+    """{net_id: [(group index, pad, is_front)]}: nets with one pin per part,
+    on both parts of a group at different places or in two groups or more.
+    A net whose two pins face each other at the same place is a plain pair."""
+    wanted = set(net_ids) - set(zones)
+    seen = {}
+    for i, (fref, bref, _axis, _cols) in enumerate(line):
+        for ref, is_front in ((fref, True), (bref, False)):
+            for p in by_fp[ref]:
+                if p.net_id in wanted and p.net_id:
+                    seen.setdefault(p.net_id, []).append((i, p, is_front))
+    bus = {}
+    for nid, hits in seen.items():
+        per_part = {}
+        for i, _p, f in hits:
+            per_part[(i, f)] = per_part.get((i, f), 0) + 1
+        if max(per_part.values()) > 1:
+            continue                      # several pins on one part: a supply
+        if len({i for i, _, _ in hits}) >= 2:
+            bus[nid] = hits
+            continue
+        fronts = {_key(p.global_x, p.global_y) for _, p, f in hits if f}
+        backs = {_key(p.global_x, p.global_y) for _, p, f in hits if not f}
+        if fronts and backs and not fronts & backs:
+            bus[nid] = hits
+    return bus
+
+
+def _slots(line, bus):
+    """Bus nets in slot order: by row, then by the column of the front pin
+    (a back pin counts as the column it mirrors to), then by name."""
+    axis = line[0][2]
+    keys = {}
+    for nid, hits in bus.items():
+        best = None
+        for i, p, is_front in hits:
+            u, v = _uv(p, axis)
+            cols = line[i][3]
+            low = abs(u - cols[0]) < abs(u - cols[1])
+            side = 0 if low == is_front else 1
+            k = (round(v, 2), side, p.net_name or '')
+            if best is None or k < best:
+                best = k
+        keys[nid] = best
+    return sorted(bus, key=lambda n: keys[n])
+
+
+def _stub_points(pu, pv, hu, cu, vv, g, lead):
+    """Pad centre, straight inward, one 45 degree run, straight into the via."""
+    s = 1.0 if cu > pu else -1.0
+    bu = pu + s * (hu + lead)
+    bu = (math.ceil(bu / g - 1e-6) if s > 0 else math.floor(bu / g + 1e-6)) * g
+    dv = vv - pv
+    eu = bu + s * abs(dv)
+    if (cu - eu) * s < -1e-9:
+        return None                       # no room for the 45 degree run
+    pts = [(pu, pv), (bu, pv)]
+    if abs(dv) > 1e-6:
+        pts.append((eu, vv))
+    if abs(cu - eu) > 1e-6:
+        pts.append((cu, vv))
+    return pts
+
+
+def _trunk_paths(a, b, axis, lead, pitch, g):
+    """The straight span first, then the span moved sideways by up to one
+    grid step short of the slot pitch, with a 45 degree run at each end
+    past the via columns."""
+    yield [a, b]
+    (au, av), (bu, bv) = _xy(*a, axis), _xy(*b, axis)
+    if abs(av - bv) > 1e-6:
+        return
+    s = 1.0 if bu > au else -1.0
+    k = 1
+    while k * g < pitch - 1e-9:
+        for off in (k * g, -k * g):
+            u1, u2 = au + s * lead, bu - s * lead
+            if (u2 - u1) * s <= 2 * abs(off):
+                continue
+            yield [_xy(u, v, axis) for u, v in (
+                (au, av), (u1, av), (u1 + s * abs(off), av + off),
+                (u2 - s * abs(off), av + off), (u2, av), (bu, bv))]
+        k += 1
+
+
+def _joined(pcb_data, nid, a, b, layer):
+    for s in pcb_data.segments:
+        if s.net_id != nid or s.layer != layer:
+            continue
+        e = ((s.start_x, s.start_y), (s.end_x, s.end_y))
+        if all(min(math.hypot(q[0] - x, q[1] - y) for x, y in e) < 1e-3 for q in (a, b)):
+            return True
+    return False
+
+
+def _plan_groups(pl, pcb_data, config, net_ids, by_fp):
+    groups = find_groups(pcb_data, config, by_fp)
+    front, back, trunk_layer = _layers(config)
+    if not groups or trunk_layer is None:
+        return
+    board, stats = pl.board, pl.stats
+    zones = _zone_nets(pcb_data)
+    g = config.grid_step
+    sizes = _via_sizes(config, pcb_data)
+    size = sizes[0]
+    for line in _lined_up(groups, by_fp):
+        bus = _bus_nets(line, by_fp, net_ids, zones)
+        if not bus:
+            continue
+        axis = line[0][2]
+        order = _slots(line, bus)
+        clr = max(config.get_net_clearance(n) for n in order)
+        wmax = max(config.get_net_track_width(n, l) for n in order
+                   for l in (front, back, trunk_layer))
+        # One track passes between two vias of a column: ring at clearance
+        # or drill at the hole floor, whichever is more, plus half a track.
+        pitch = _snap_up(max(size[0] / 2 + clr, size[1] / 2 + board.hole) + wmax / 2, g)
+        # The next slot is in the other column: ring to ring and hole to hole.
+        need = max(size[0] + clr, size[1] + config.hole_to_hole_clearance,
+                   size[0] / 2 + size[1] / 2 + board.hole)
+        du = _snap_up(math.sqrt(max(need * need - pitch * pitch, 0.0)), g) if need > pitch else 0.0
+        du = max(du, g)
+        rows = [_uv(p, axis)[1] for hits in bus.values() for _, p, _ in hits]
+        allv = [_uv(p, axis)[1] for p in by_fp[line[0][0]]]
+        span = (len(order) - 1) * pitch
+        v0 = (min(rows) + max(rows)) / 2 - span / 2
+        v0 = min(max(v0, min(allv)), max(max(allv) - span, min(allv)))
+        v0 = _snap_up(v0, g)
+        slot_v = {n: v0 + k * pitch for k, n in enumerate(order)}
+        slot_c = {n: k % 2 for k, n in enumerate(order)}
+        placed = {}                               # (group index, net) -> (x, y)
+        bone_at = {}
+        todo = []
+        for i, (_fref, _bref, _axis, cols) in enumerate(line):
+            c0 = round(((cols[0] + cols[1]) / 2 - du / 2) / g) * g
+            fired = False
+            for nid in order:
+                hits = [(p, f) for j, p, f in bus[nid] if j == i]
+                if not hits:
+                    continue
+                cu, vv = c0 + slot_c[nid] * du, slot_v[nid]
+                x, y = _xy(cu, vv, axis)
+                free = [(p, f) for p, f in hits if not _has_own_copper(pcb_data, p)]
+                held = [v for v in pcb_data.vias if v.net_id == nid
+                        and abs(v.x - x) < 1e-3 and abs(v.y - y) < 1e-3]
+                if held:
+                    placed[(i, nid)] = (x, y)
+                    bone_at[(i, nid)] = pl.bone(nid, 'group')
+                elif free:
+                    nclr = config.get_net_clearance(nid)
+                    use = next((s for s in sizes if pl.via_ok(nid, x, y, nclr, s)), None)
+                    if use is None:
+                        stats['no_site'] += 1
+                        continue
+                    bone_at[(i, nid)] = pl.bone(nid, 'group')
+                    pl.lay_via(bone_at[(i, nid)], x, y, use)
+                    placed[(i, nid)] = (x, y)
+                    fired = True
+                else:
+                    continue
+                todo.extend((i, nid, p, f, cu, vv) for p, f in free)
+            stats['groups'] += bool(fired)
+        # Stubs after every via of the line is known.
+        for i, nid, p, is_front, cu, vv in todo:
+            layer = front if is_front else back
+            w = config.get_net_track_width(nid, layer)
+            nclr = config.get_net_clearance(nid)
+            pu, pv = _uv(p, axis)
+            hx, hy = _half_extents(p)
+            pts = _stub_points(pu, pv, hx if axis == 0 else hy, cu, vv, g, nclr + w)
+            pts = pts and [_xy(u, v, axis) for u, v in pts]
+            if not pts or not pl.path_ok(nid, pts, w, layer, nclr, p):
+                if DEBUG:
+                    print('  no stub', p.component_ref, p.pad_number, p.net_name, pts)
+                continue
+            pl.lay_path(bone_at[(i, nid)], pts, w, layer, p)
+            stats['stubs'] += 1
+        # Trunks: one straight inner track per net between consecutive groups.
+        trunked = set()
+        for nid in order:
+            at = [placed[(i, nid)] for i in range(len(line)) if (i, nid) in placed]
+            w = config.get_net_track_width(nid, trunk_layer)
+            nclr = config.get_net_clearance(nid)
+            for a, b in zip(at, at[1:]):
+                if _joined(pcb_data, nid, a, b, trunk_layer):
+                    continue
+                path = next((pts for pts in _trunk_paths(a, b, axis, du + pitch, pitch, g)
+                             if pl.path_ok(nid, pts, w, trunk_layer, nclr, None)), None)
+                if path is None:
+                    if DEBUG:
+                        print('  no trunk', nid, a, b)
+                    continue
+                t = pl.bone(nid, 'trunk')
+                t['ends'] = (a, b)
+                pl.lay_path(t, path, w, trunk_layer)
+                trunked.update(((nid, _key(*a)), (nid, _key(*b))))
+                stats['trunks'] += 1
+        # A via without a stub or a trunk span serves nobody.
+        for k, bone in bone_at.items():
+            if bone['segs']:
+                continue
+            if bone['via'] is None:
+                pl.bones.remove(bone)
+            elif (bone['net'], _key(*placed[k])) not in trunked:
+                pl.drop(bone)
+        stats['vias'] += sum(1 for b in bone_at.values() if b in pl.bones and b['via'])
+
+
+# ------------------------------------------------------------------- pairs
+
+def _smd_on(pad, layer, other):
+    return (layer in pad.layers and other not in pad.layers
+            and '*.Cu' not in pad.layers and not (getattr(pad, 'drill', 0) or 0) > 0)
+
+
+def _pitch(pad, by_fp):
+    """Centre distance to the nearest pad of the same part on a shared layer."""
+    best = None
+    for q in by_fp.get(pad.component_ref, []):
+        if q is pad or not set(q.layers) & set(pad.layers):
+            continue
+        d = math.hypot(q.global_x - pad.global_x, q.global_y - pad.global_y)
+        if d > 1e-6 and (best is None or d < best):
+            best = d
+    return best or 0.0
+
+
+def reach(config, pf, pb, by_fp, clr=None):
+    """X for one pair: 2 * (via size + clearance) + the smaller pad pitch."""
+    import env_knobs
+    if getattr(env_knobs, 'MIRROR_PADS_REACH', 0) > 0:
+        return env_knobs.MIRROR_PADS_REACH
+    clr = config.clearance if clr is None else clr
+    pitches = [t for t in (_pitch(pf, by_fp), _pitch(pb, by_fp)) if t > 0]
+    return 2 * (config.via_size + clr) + (min(pitches) if pitches else 0.0)
+
+
+def find_pad_pairs(pcb_data, config, net_ids, by_fp=None, taken=()):
+    """[(distance, front pad, back pad, X)]: per net of the run, front-only
+    and back-only SMD pads without copper of their own, matched one to one,
+    closest first, when their centres are within X. In row order: by the
+    part with more pads, then along it."""
+    by_fp = by_fp if by_fp is not None else _footprints(pcb_data)
+    front, back, _ = _layers(config)
+    out = []
+    for nid in sorted(set(net_ids)):
+        pads = pcb_data.pads_by_net.get(nid, [])
+        fs = [p for p in pads if _smd_on(p, front, back) and id(p) not in taken]
+        bs = [p for p in pads if _smd_on(p, back, front) and id(p) not in taken]
+        if not fs or not bs:
+            continue
+        clr = config.get_net_clearance(nid)
+        cand = []
+        for pf in fs:
+            for pb in bs:
+                d = math.hypot(pf.global_x - pb.global_x, pf.global_y - pb.global_y)
+                x = reach(config, pf, pb, by_fp, clr)
+                if d <= x + 1e-9:
+                    cand.append((round(d, 4), pf.component_ref, str(pf.pad_number),
+                                 pb.component_ref, str(pb.pad_number), pf, pb, x))
+        cand.sort(key=lambda t: t[:5])
+        used = set()
+        for d, _, _, _, _, pf, pb, x in cand:
+            if id(pf) in used or id(pb) in used:
+                continue
+            if _has_own_copper(pcb_data, pf) or _has_own_copper(pcb_data, pb):
+                continue
+            used.update((id(pf), id(pb)))
+            out.append((d, pf, pb, x))
+
+    def row(t):
+        _, pf, pb, _ = t
+        lead = pf if (len(by_fp.get(pf.component_ref, []))
+                      >= len(by_fp.get(pb.component_ref, []))) else pb
+        return (lead.component_ref, round(lead.global_y, 3), round(lead.global_x, 3),
+                str(pf.pad_number), str(pb.pad_number))
+    out.sort(key=row)
+    return out
+
+
+def _outward(pad, by_fp):
+    """(axis, sign, half extent) of the way out of the pad's part across its
+    row, or None: the pad's long side on a part with rows, else the larger
+    offset from the part's middle."""
+    pads = by_fp.get(pad.component_ref, [])
+    if len(pads) < 4:
+        return None
+    cx = sum(p.global_x for p in pads) / len(pads)
+    cy = sum(p.global_y for p in pads) / len(pads)
+    hx, hy = _half_extents(pad)
+    off = (pad.global_x - cx, pad.global_y - cy)
+    if abs(hx - hy) > 1e-6:
+        axis = 0 if hx > hy else 1
+    else:
+        axis = 0 if abs(off[0]) >= abs(off[1]) else 1
+    if abs(off[axis]) < 1e-6:
+        return None
+    return axis, math.copysign(1.0, off[axis]), (hx, hy)[axis]
+
+
+def _sites(pf, pb, vr, g, limit, by_fp):
+    """Run-grid points around the pair outside both pads: inward of both
+    pads' rows first, then the shortest total distance to the pad centres."""
+    hf, hb = _half_extents(pf), _half_extents(pb)
+    m = max(hf + hb) + vr + 3 * g
+    x0 = min(pf.global_x, pb.global_x) - m
+    x1 = max(pf.global_x, pb.global_x) + m
+    y0 = min(pf.global_y, pb.global_y) - m
+    y1 = max(pf.global_y, pb.global_y) + m
+    ways = [(p, _outward(p, by_fp)) for p in (pf, pb)]
+    out = []
+    for i in range(int(math.ceil(x0 / g - 1e-9)), int(math.floor(x1 / g + 1e-9)) + 1):
+        for j in range(int(math.ceil(y0 / g - 1e-9)), int(math.floor(y1 / g + 1e-9)) + 1):
+            x, y = round(i * g, 6), round(j * g, 6)
+            df = math.hypot(x - pf.global_x, y - pf.global_y)
+            db = math.hypot(x - pb.global_x, y - pb.global_y)
+            if df > limit or db > limit:
+                continue
+            if _pad_dist_pt(pf, x, y) < vr - 1e-9 or _pad_dist_pt(pb, x, y) < vr - 1e-9:
+                continue
+            outward = 0
+            for p, way in ways:
+                if way:
+                    axis, sign, half = way
+                    d = ((x - p.global_x) if axis == 0 else (y - p.global_y)) * sign
+                    outward += d > half - 1e-9
+            out.append((outward, round(df + db, 6), round(abs(df - db), 6), x, y))
+    out.sort()
+    return [(x, y) for _, _, _, x, y in out]
+
+
+def _paths(p, v):
+    """Pad centre to via: straight then 45 degrees, 45 degrees then straight,
+    then the direct line."""
+    dx, dy = v[0] - p[0], v[1] - p[1]
+    ax, ay = abs(dx), abs(dy)
+    if ax < 1e-6 or ay < 1e-6 or abs(ax - ay) < 1e-6:
+        yield [p, v]
+        return
+    sx, sy = math.copysign(1, dx), math.copysign(1, dy)
+    m = min(ax, ay)
+    if ax > ay:
+        yield [p, (p[0] + sx * (ax - m), p[1]), v]
+    else:
+        yield [p, (p[0], p[1] + sy * (ay - m)), v]
+    yield [p, (p[0] + sx * m, p[1] + sy * m), v]
+    yield [p, v]
+
+
+def _stub(pl, nid, pad, v, w, layer, clr, limit):
+    for pts in _paths((pad.global_x, pad.global_y), v):
+        if _length(pts) <= limit + 1e-9 and pl.path_ok(nid, pts, w, layer, clr, pad):
+            return pts
+    return None
+
+
+def _plan_pairs(pl, pcb_data, config, net_ids, by_fp):
+    stats = pl.stats
+    pairs = find_pad_pairs(pcb_data, config, net_ids, by_fp, pl.taken)
+    stats['pairs'] = len(pairs)
+    if not pairs:
+        return
+    stats['reach'] = (min(t[3] for t in pairs), max(t[3] for t in pairs))
+    front, back, _ = _layers(config)
+    g = config.grid_step
+    sizes = _via_sizes(config, pcb_data)
+    for _d, pf, pb, x in pairs:
+        nid = pf.net_id
+        clr = config.get_net_clearance(nid)
+        wf = config.get_net_track_width(nid, front)
+        wb = config.get_net_track_width(nid, back)
+        hit = None
+        for size in sizes:
+            for vx, vy in _sites(pf, pb, size[0] / 2, g, x, by_fp):
+                if not pl.via_ok(nid, vx, vy, clr, size):
+                    continue
+                sf = _stub(pl, nid, pf, (vx, vy), wf, front, clr, x)
+                if sf is None:
+                    continue
+                sb = _stub(pl, nid, pb, (vx, vy), wb, back, clr, x)
+                if sb is None:
+                    continue
+                hit = (vx, vy, size, sf, sb)
+                break
+            if hit:
+                break
+        if hit is None:
+            stats['no_site'] += 1
+            if DEBUG:
+                print('  no site', pf.component_ref, pf.pad_number, pb.component_ref,
+                      pb.pad_number, pf.net_name)
+            continue
+        vx, vy, size, sf, sb = hit
+        bone = pl.bone(nid, 'pair')
+        pl.lay_via(bone, vx, vy, size)
+        pl.lay_path(bone, sf, wf, front, pf)
+        pl.lay_path(bone, sb, wb, back, pb)
+        stats['vias'] += 1
+        stats['stubs'] += 2
+
+
+def plan(pcb_data, config, net_ids, by_fp=None):
+    """Returns (bones, stats). A bone: {'net', 'kind' ('group', 'pair' or
+    'trunk'), 'via': (x, y, size, drill) or None, 'segs': [(a, b, width,
+    layer)], 'pads': [pad]}."""
+    by_fp = by_fp if by_fp is not None else _footprints(pcb_data)
+    pl = _Plan(pcb_data, config)
+    _plan_groups(pl, pcb_data, config, net_ids, by_fp)
+    _plan_pairs(pl, pcb_data, config, net_ids, by_fp)
+    pl.stats['nets'] = len({b['net'] for b in pl.bones})
+    return pl.bones, pl.stats
+
+
+def mirror_pads_prepass(pcb_data, config, net_ids, all_vias=None, all_segments=None,
+                        verbose=False):
+    """Plan the shared vias and lay them as copper of their nets, before the
+    obstacle maps are built. `all_vias` / `all_segments` are the run's lists
+    of copper to write out. Returns the stats."""
+    from kicad_parser import Segment, Via
+    bones, stats = plan(pcb_data, config, net_ids)
+    front, back, trunk = _layers(config)
+    laid = False
+    for bone in bones:
+        nid = bone['net']
+        if bone['via']:
+            x, y, size, drill = bone['via']
+            v = Via(x=x, y=y, size=size, drill=drill, layers=[front, back], net_id=nid)
+            pcb_data.vias.append(v)
+            if all_vias is not None:
+                all_vias.append(v)
+            laid = True
+        for a, b, w, layer in bone['segs']:
+            s = Segment(start_x=a[0], start_y=a[1], end_x=b[0], end_y=b[1],
+                        width=w, layer=layer, net_id=nid)
+            pcb_data.segments.append(s)
+            if all_segments is not None:
+                all_segments.append(s)
+            laid = True
+    if laid:
+        from pcb_modification import bump_copper_epoch
+        bump_copper_epoch(pcb_data)
+    setattr(pcb_data, _STATE, getattr(pcb_data, _STATE, []) + bones)
+    for k in _COUNT:
+        _COUNT[k] += stats[k]
+    lo, hi = stats['reach']
+    span = f"{lo:.2f}" if abs(hi - lo) < 5e-3 else f"{lo:.2f} to {hi:.2f}"
+    print(f"Mirror pads: {stats['groups']} mirrored part pair(s) with {stats['trunks']} "
+          f"trunk span(s) on {trunk or '-'}, {stats['pairs']} more front/back pad pair(s) "
+          f"within reach{' (' + span + ' mm)' if stats['pairs'] else ''}: "
+          f"{stats['vias']} shared via(s), {stats['stubs']} stub(s) on {stats['nets']} "
+          f"net(s); without a legal site: {stats['no_site']}")
+    return stats
+
+
+# --------------------------------------------------------------- back down
+
+def _vkey(nid, x, y):
+    return (nid, round(x, 3), round(y, 3))
+
+
+def _skey(nid, a, b, layer):
+    e = sorted(((round(a[0], 3), round(a[1], 3)), (round(b[0], 3), round(b[1], 3))))
+    return (nid, layer, e[0], e[1])
+
+
+def open_nets(pcb_data, net_ids):
+    """The nets of `net_ids` whose pads are not all joined."""
+    from check_connected import check_net_connectivity
+    segs, vias, zones = {}, {}, {}
+    for s in pcb_data.segments:
+        segs.setdefault(s.net_id, []).append(s)
+    for v in pcb_data.vias:
+        vias.setdefault(v.net_id, []).append(v)
+    for z in getattr(pcb_data, 'zones', []) or []:
+        zones.setdefault(z.net_id, []).append(z)
+    out = []
+    for nid in sorted(set(net_ids)):
+        pads = pcb_data.pads_by_net.get(nid, [])
+        if len(pads) < 2:
+            continue
+        r = check_net_connectivity(nid, segs.get(nid, []), vias.get(nid, []), pads,
+                                   zones.get(nid, []))
+        if not r.get('connected'):
+            out.append(nid)
+    return out
+
+
+def _beside(bone, pads, margin):
+    """Is the bone's via or a stub within `margin` of one of `pads`?"""
+    for p in pads:
+        if bone['via']:
+            x, y, size, _ = bone['via']
+            if _pad_dist_pt(p, x, y) - size / 2 < margin:
+                return True
+        for a, b, w, layer in bone['segs']:
+            if (layer in p.layers or '*.Cu' in p.layers) \
+                    and _pad_dist_seg(p, a, b) - w / 2 < margin:
+                return True
+    return False
+
+
+def blockers(pcb_data, config, still_open, bones=None):
+    """The bones to take off the board for the open nets: those of other
+    nets beside an open net's pads (within one via and one track at
+    clearance: the room a dog-bone of the open net needs), the open net's
+    own unless it is a rail, and the trunk spans ending at a removed via."""
+    bones = getattr(pcb_data, _STATE, []) if bones is None else bones
+    out = []
+    for nid in still_open:
+        pads = pcb_data.pads_by_net.get(nid, [])
+        clr = config.get_net_clearance(nid)
+        margin = config.via_size + 2 * clr + config.track_width
+        for bone in bones:
+            if bone in out or bone['kind'] == 'trunk':
+                continue
+            if bone['net'] == nid:
+                if len(pads) <= RAIL_PADS:
+                    out.append(bone)
+            elif bone['net'] not in still_open and _beside(bone, pads, margin):
+                out.append(bone)
+    gone = {(b['net'], _key(b['via'][0], b['via'][1])) for b in out if b['via']}
+    for bone in bones:
+        if bone['kind'] == 'trunk' and any((bone['net'], _key(*e)) in gone
+                                           for e in bone['ends']):
+            out.append(bone)
+    return out
+
+
+def remove_bones(pcb_data, bones, all_vias=None, all_segments=None):
+    """Take the bones' copper off the board and off the lists to write."""
+    vk = {_vkey(b['net'], b['via'][0], b['via'][1]) for b in bones if b['via']}
+    sk = {_skey(b['net'], a, c, layer) for b in bones for a, c, _w, layer in b['segs']}
+    for lst in (pcb_data.vias, all_vias):
+        if lst is not None:
+            lst[:] = [v for v in lst if _vkey(v.net_id, v.x, v.y) not in vk]
+    for lst in (pcb_data.segments, all_segments):
+        if lst is not None:
+            lst[:] = [s for s in lst if _skey(s.net_id, (s.start_x, s.start_y),
+                                               (s.end_x, s.end_y), s.layer) not in sk]
+    left = getattr(pcb_data, _STATE, None)
+    if left is not None:
+        setattr(pcb_data, _STATE, [b for b in left if not any(b is x for x in bones)])
+    from pcb_modification import bump_copper_epoch
+    bump_copper_epoch(pcb_data)
+
+
+def back_down(pcb_data, config, state, net_ids, all_vias=None, all_segments=None,
+              route_index=0, cancel_check=None, progress_callback=None):
+    """After the route: shared vias and stubs that stand in the way of a net
+    that is still open leave the board, and the nets they served and the
+    open nets are routed again. One round. Returns the bones removed."""
+    if not getattr(pcb_data, _STATE, None):
+        return 0
+    net_ids = [n for n in net_ids if n not in state.diff_pair_by_net_id]
+    still_open = open_nets(pcb_data, net_ids)
+    if not still_open:
+        return 0
+    out = blockers(pcb_data, config, still_open)
+    if not out:
+        print(f"Mirror pads: {len(still_open)} net(s) open, no shared via beside them")
+        return 0
+    from rip_up_reroute import rip_up_net
+    from obstacle_cache import refresh_net_obstacles
+    from reroute_loop import run_reroute_loop
+    allowed = set(net_ids)
+    owners = sorted({b['net'] for b in out})
+    # A route that came to rest on a shared via goes with it.
+    for nid in owners:
+        if nid in state.routed_results:
+            saved, _ids, was_in = rip_up_net(
+                nid, pcb_data, state.routed_net_ids, state.routed_net_paths,
+                state.routed_results, state.diff_pair_by_net_id,
+                state.remaining_net_ids, state.results, config,
+                state.track_proximity_cache, state.working_obstacles,
+                state.net_obstacles_cache, state.ripped_route_layer_costs,
+                state.ripped_route_via_positions, state.layer_map)
+            if saved is not None and was_in:
+                state.successful -= 1
+    remove_bones(pcb_data, out, all_vias, all_segments)
+    refresh_net_obstacles(state.working_obstacles, state.net_obstacles_cache,
+                          pcb_data, config, owners)
+    queue = [n for n in still_open if n not in owners] + owners
+    names = []
+    for nid in queue:
+        if nid not in allowed or nid in state.queued_net_ids or nid not in pcb_data.nets:
+            continue
+        state.reroute_queue.append(('single', pcb_data.nets[nid].name, nid))
+        state.queued_net_ids.add(nid)
+        names.append(pcb_data.nets[nid].name)
+    print(f"Mirror pads: back down for {len(still_open)} open net(s): {len(out)} shared "
+          f"via(s)/trunk span(s) of {len(owners)} net(s) removed, re-routing "
+          f"{len(names)} net(s): {', '.join(names)}")
+    if names:
+        run_reroute_loop(state, route_index_start=route_index,
+                         cancel_check=cancel_check, progress_callback=progress_callback)
+    left = open_nets(pcb_data, net_ids)
+    print(f"Mirror pads: open nets {len(still_open)} -> {len(left)} after backing down")
+    return len(out)
