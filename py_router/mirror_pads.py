@@ -232,6 +232,7 @@ def mirror_pads_prepass(pcb_data, config, net_ids, all_vias=None, all_segments=N
     """Plan the shared vias and lay them as copper of their nets, before the
     obstacle maps are built. Returns the stats."""
     from kicad_parser import Segment, Via
+    import env_knobs
     if env_knobs.MIRROR_PADS == 'signal':
         # Rails are left to the main route: a net on more than RAIL_PADS pads.
         net_ids = [n for n in net_ids if len(pcb_data.pads_by_net.get(n, [])) <= RAIL_PADS]
