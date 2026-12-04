@@ -62,6 +62,9 @@ def reach(config, pf, pb, by_fp, clr=None):
     return 2 * (config.via_size + clr) + (min(pitches) if pitches else 0.0)
 
 
+RAIL_PADS = 16
+
+
 def find_pad_pairs(pcb_data, config, net_ids, by_fp=None):
     """[(distance, front pad, back pad, X)]: per net of the run, front-only
     and back-only SMD pads without copper of their own, matched one to one,
@@ -120,9 +123,11 @@ def _length(pts):
     return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
 
 
-def _stub(board, nid, pad, v, w, layer, clr, limit):
+def _stub(board, nid, pad, v, w, layer, clr, limit, gate=None):
     for pts in _paths((pad.global_x, pad.global_y), v):
         if _length(pts) > limit + 1e-9:
+            continue
+        if gate and any(gate.segment_refused(*a, *b, w) for a, b in zip(pts, pts[1:])):
             continue
         if all(board.stub_ok(nid, a, b, w, layer, clr, pad) for a, b in zip(pts, pts[1:])):
             return pts
@@ -168,6 +173,10 @@ def plan(pcb_data, config, net_ids, by_fp=None):
     stats['reach'] = (min(t[3] for t in pairs), max(t[3] for t in pairs))
     front, back, _ = _layers(config)
     board = er._Board(pcb_data, config)
+    # The real outline (arcs, notches, cut-outs) at the board's own edge rule.
+    from check_drc import BoardEdgeGate, laid_copper_edge_clearance
+    gate = BoardEdgeGate(pcb_data, max(board.edge, laid_copper_edge_clearance(
+        pcb_data, config.clearance)))
     g = config.grid_step
     sizes = [(config.via_size, config.via_drill)]
     if env_knobs.RELAX_VIA:
@@ -186,10 +195,12 @@ def plan(pcb_data, config, net_ids, by_fp=None):
             for vx, vy in _sites(pf, pb, size[0] / 2, g, x):
                 if not board.via_ok(nid, vx, vy, clr, size=size):
                     continue
-                sf = _stub(board, nid, pf, (vx, vy), wf, front, clr, x)
+                if gate and gate.via_refused(vx, vy, size[0]):
+                    continue
+                sf = _stub(board, nid, pf, (vx, vy), wf, front, clr, x, gate)
                 if sf is None:
                     continue
-                sb = _stub(board, nid, pb, (vx, vy), wb, back, clr, x)
+                sb = _stub(board, nid, pb, (vx, vy), wb, back, clr, x, gate)
                 if sb is None:
                     continue
                 hit = (vx, vy, size, sf, sb)
@@ -221,6 +232,9 @@ def mirror_pads_prepass(pcb_data, config, net_ids, all_vias=None, all_segments=N
     """Plan the shared vias and lay them as copper of their nets, before the
     obstacle maps are built. Returns the stats."""
     from kicad_parser import Segment, Via
+    if env_knobs.MIRROR_PADS == 'signal':
+        # Rails are left to the main route: a net on more than RAIL_PADS pads.
+        net_ids = [n for n in net_ids if len(pcb_data.pads_by_net.get(n, [])) <= RAIL_PADS]
     vias, segs, stats = plan(pcb_data, config, net_ids)
     front, back, _ = _layers(config)
     for x, y, size, drill, nid in vias:
