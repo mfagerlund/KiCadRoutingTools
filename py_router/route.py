@@ -4348,6 +4348,19 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
 
     # All nets are single-ended in this tool
     single_ended_nets = net_ids
+    # Mirror pads: a front pad and a back pad of one net close to each other
+    # get one shared via and a stub each; mirrored part pairs are the group
+    # case, with a straight inner trunk per net (mirror_pads.py). Laid as the
+    # nets' own copper before the base map.
+    _mirror_pad_nets = []
+    if env_knobs.MIRROR_PADS and single_ended_nets:
+        from mirror_pads import mirror_pads_prepass
+        _mirror_pad_nets = [nid for _, nid in single_ended_nets]
+        mirror_pads_prepass(pcb_data, config, _mirror_pad_nets,
+                            all_swap_vias, all_swap_segments, verbose=verbose)
+        if env_knobs.MIRROR_PADS == 'plan':
+            print("  KICAD_MIRROR_PADS=plan: the shared vias are laid and nothing is routed")
+            del net_ids[:]
     total_routes = len(single_ended_nets)
 
     # Generate stub position labels for single-ended nets (when debug_lines enabled)
@@ -5147,6 +5160,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     failed += rq_failed
     total_time += rq_time
     total_iterations += rq_iterations
+
+    # Mirror pads: shared vias in the way of a net that is still open leave
+    # the board; their nets and the open nets are routed once more.
+    if env_knobs.MIRROR_PADS and not _ckpt_stop and getattr(pcb_data, '_mirror_pads', None):
+        import mirror_pads as _mp_back
+        _mp_back.back_down(pcb_data, config, state, _mirror_pad_nets,
+                           all_swap_vias, all_swap_segments, route_index=route_index,
+                           cancel_check=cancel_check, progress_callback=progress_callback)
 
     # Apply length matching if configured
     _length_match_report = {}
