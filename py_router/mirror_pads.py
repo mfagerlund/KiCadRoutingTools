@@ -453,12 +453,21 @@ def find_pad_pairs(pcb_data, config, net_ids, by_fp=None, taken=()):
     part with more pads, then along it."""
     by_fp = by_fp if by_fp is not None else _footprints(pcb_data)
     front, back, _ = _layers(config)
-    # A net with a zone joins its pads through the fill.
+    # A net with a zone joins its pads through the fill: its pads are paired
+    # only beside a pair of another net, where the neighbours' shared vias
+    # would close the pad's way to the fill.
     zoned = {z.net_id for z in getattr(pcb_data, 'zones', []) or []}
+    paired = set(taken)
+
+    def hemmed(pad):
+        near = 1.5 * _pitch(pad, by_fp)
+        return any(id(q) in paired and q is not pad
+                   and math.hypot(q.global_x - pad.global_x,
+                                  q.global_y - pad.global_y) <= near + 1e-9
+                   for q in by_fp.get(pad.component_ref, []))
     out = []
-    for nid in sorted(set(net_ids)):
-        if nid in zoned:
-            continue
+    order = sorted(set(net_ids), key=lambda n: (n in zoned, n))
+    for nid in order:
         pads = pcb_data.pads_by_net.get(nid, [])
         fs = [p for p in pads if _smd_on(p, front, back) and id(p) not in taken]
         bs = [p for p in pads if _smd_on(p, back, front) and id(p) not in taken]
@@ -480,7 +489,11 @@ def find_pad_pairs(pcb_data, config, net_ids, by_fp=None, taken=()):
                 continue
             if _has_own_copper(pcb_data, pf) or _has_own_copper(pcb_data, pb):
                 continue
+            if nid in zoned and not (hemmed(pf) or hemmed(pb)):
+                continue
             used.update((id(pf), id(pb)))
+            if nid not in zoned:
+                paired.update((id(pf), id(pb)))
             out.append((d, pf, pb, x))
 
     def row(t):
