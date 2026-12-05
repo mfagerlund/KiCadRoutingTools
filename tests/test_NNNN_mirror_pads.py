@@ -94,11 +94,14 @@ def _row(k):
     return (k - (ROWS - 1) / 2) * PITCH
 
 
-def pairs_board():
+def pairs_board(beside=False):
     names = ([f'N{k}' for k in range(2 * ROWS)]
              + ['PA', 'PB', 'PC', 'PE', 'XA', 'XB', 'XC', 'XE', 'XF'])
     ids = {n: 1 + i for i, n in enumerate(names)}
     special = {(0, 2): 'PA', (1, 5): 'PB', (0, 6): 'PC'}     # (column, row) of U1
+    if beside:
+        # The pin after PA carries J1's other net: a second pair beside PA's.
+        special[(0, 3)] = 'XA'
     u1 = []
     for k in range(ROWS):
         for c in (0, 1):
@@ -436,6 +439,83 @@ def check_hostile(d, errs):
         errs.append("hostile rules: no shared via was laid, the check is vacuous")
 
 
+def check_rules(d, r, errs):
+    """Which pads are paired: the reach, and nets that have a zone."""
+    import env_knobs
+    import mirror_pads as mp
+    from kicad_parser import parse_kicad_pcb, Zone
+    p = os.path.join(d, 'beside.kicad_pcb')
+    with open(p, 'w', encoding='utf-8') as f:
+        f.write(pairs_board(beside=True))
+    pcb = parse_kicad_pcb(p)
+    ids = {n.name: nid for nid, n in pcb.nets.items()}
+    nets = [n for n in pcb.nets if n]
+
+    def paired(*zoned):
+        pcb.zones = [Zone(ids[n], n, 'In2.Cu', []) for n in zoned]
+        return sorted(pcb.nets[pf.net_id].name
+                      for _, pf, _, _ in mp.find_pad_pairs(pcb, r['cfg'], nets))
+    for zoned, want, why in (
+            ((), ['PA', 'PB', 'PE', 'XA'], "no zones"),
+            (('PB',), ['PA', 'PE', 'XA'], "a zone net away from any pair joins through its fill"),
+            (('XA',), ['PA', 'PB', 'PE', 'XA'], "a zone net beside another net's pair is paired"),
+            (('XA', 'PA'), ['PB', 'PE'], "two zone nets side by side hem nobody in")):
+        got = paired(*zoned)
+        if got != want:
+            errs.append(f"zones on {list(zoned)}: pairs on {got}, want {want} ({why})")
+    pcb.zones = []
+    top = 2 * (VIA + CLR) + PITCH
+    far = [round(x, 3) for _, _, _, x in mp.find_pad_pairs(pcb, r['cfg'], nets) if x > top + 1e-9]
+    if far:
+        errs.append(f"reach {far} is over two vias at clearance plus the pin pitch ({top:.3f})")
+    env_knobs.MIRROR_PADS_REACH = 7.0
+    try:
+        got = paired()
+    finally:
+        env_knobs.refresh()
+    if 'PC' not in got:
+        errs.append(f"a given reach of 7 mm pairs {got}, without PC (6 mm apart)")
+
+
+def check_restore(r, errs):
+    """A back-down round that gains nothing leaves no trace."""
+    import types
+    import mirror_pads as mp
+    pcb, vias, segs = r['pcb'], r['vias'], r['segs']
+    result = {'new_segments': [1], 'path': 'p'}
+    state = types.SimpleNamespace(
+        pcb_data=pcb, config=r['cfg'], working_obstacles=None, net_obstacles_cache=None,
+        routed_results={7: result}, results=[result], routed_net_ids=[7],
+        queued_net_ids={3}, reroute_queue=[], successful=4, failed=1)
+    held = (pcb.segments, pcb.vias, vias, segs, state.routed_results, state.routed_net_ids)
+    was = [list(pcb.segments), list(pcb.vias), list(vias), list(segs)]
+    bones = list(getattr(pcb, mp._STATE))
+    snap = mp.snapshot(pcb, state, (vias, segs))
+    mp.remove_bones(pcb, bones, vias, segs)
+    if len(pcb.vias) == len(was[1]):
+        errs.append("restore: removing the shared vias changed nothing, the check is vacuous")
+    pcb.segments.append(was[0][0])
+    state.routed_results.pop(7)
+    state.results.append({'x': 1})
+    state.routed_net_ids.clear()
+    state.queued_net_ids.add(9)
+    state.reroute_queue.append(('single', 'n', 9))
+    state.successful, state.failed = 1, 5
+    result['path'] = 'q'
+    mp.restore(pcb, state, snap)
+    now = [pcb.segments, pcb.vias, vias, segs]
+    if any(a is not b for a, b in zip(held, now + [state.routed_results, state.routed_net_ids])):
+        errs.append("restore: a container was replaced, its holders keep the old one")
+    if any(len(a) != len(b) or any(x is not y for x, y in zip(a, b)) for a, b in zip(now, was)):
+        errs.append("restore: the board's copper or the lists to write differ from the snapshot")
+    if getattr(pcb, mp._STATE) != bones:
+        errs.append("restore: the shared vias are not on the stage's books again")
+    if (state.routed_results != {7: result} or state.results != [result] or result['path'] != 'p'
+            or state.routed_net_ids != [7] or state.queued_net_ids != {3} or state.reroute_queue
+            or (state.successful, state.failed) != (4, 1)):
+        errs.append("restore: the routing state differs from the snapshot")
+
+
 def main():
     d = tempfile.mkdtemp(prefix='t_mirror_pads_')
     errs = []
@@ -450,6 +530,8 @@ def main():
         check_pairs(r1, errs)
         check_groups(r2, errs)
         check_hostile(d, errs)
+        check_rules(d, r1, errs)
+        check_restore(r1, errs)
     finally:
         shutil.rmtree(d, ignore_errors=True)
     for e in errs:
