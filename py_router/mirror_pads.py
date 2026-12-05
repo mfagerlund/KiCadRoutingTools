@@ -557,9 +557,11 @@ def _sites(pf, pb, vr, g, limit, by_fp):
     return [(x, y) for _, _, _, x, y in out]
 
 
-def _paths(p, v):
+def _paths(p, v, keep=0.0):
     """Pad centre to via: straight then 45 degrees, 45 degrees then straight,
-    then the direct line."""
+    then the direct line. A bend that leaves a leg shorter than `keep` is not
+    offered: a leg that lies inside the via or the pad is dropped as covered
+    copper further on, and the stub then ends beside the via's centre."""
     dx, dy = v[0] - p[0], v[1] - p[1]
     ax, ay = abs(dx), abs(dy)
     if ax < 1e-6 or ay < 1e-6 or abs(ax - ay) < 1e-6:
@@ -567,16 +569,17 @@ def _paths(p, v):
         return
     sx, sy = math.copysign(1, dx), math.copysign(1, dy)
     m = min(ax, ay)
-    if ax > ay:
-        yield [p, (p[0] + sx * (ax - m), p[1]), v]
-    else:
-        yield [p, (p[0], p[1] + sy * (ay - m)), v]
-    yield [p, (p[0] + sx * m, p[1] + sy * m), v]
+    if m * math.sqrt(2) >= keep - 1e-9 and abs(ax - ay) >= keep - 1e-9:
+        if ax > ay:
+            yield [p, (p[0] + sx * (ax - m), p[1]), v]
+        else:
+            yield [p, (p[0], p[1] + sy * (ay - m)), v]
+        yield [p, (p[0] + sx * m, p[1] + sy * m), v]
     yield [p, v]
 
 
-def _stub(pl, nid, pad, v, w, layer, clr, limit):
-    for pts in _paths((pad.global_x, pad.global_y), v):
+def _stub(pl, nid, pad, v, w, layer, clr, limit, keep=0.0):
+    for pts in _paths((pad.global_x, pad.global_y), v, keep):
         if _length(pts) <= limit + 1e-9 and pl.path_ok(nid, pts, w, layer, clr, pad):
             return pts
     return None
@@ -602,10 +605,10 @@ def _plan_pairs(pl, pcb_data, config, net_ids, by_fp):
             for vx, vy in _sites(pf, pb, size[0] / 2, g, x, by_fp):
                 if not pl.via_ok(nid, vx, vy, clr, size):
                     continue
-                sf = _stub(pl, nid, pf, (vx, vy), wf, front, clr, x)
+                sf = _stub(pl, nid, pf, (vx, vy), wf, front, clr, x, size[0] / 2)
                 if sf is None:
                     continue
-                sb = _stub(pl, nid, pb, (vx, vy), wb, back, clr, x)
+                sb = _stub(pl, nid, pb, (vx, vy), wb, back, clr, x, size[0] / 2)
                 if sb is None:
                     continue
                 hit = (vx, vy, size, sf, sb)
