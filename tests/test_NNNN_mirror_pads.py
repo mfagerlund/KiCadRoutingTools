@@ -516,6 +516,25 @@ def check_restore(r, errs):
         errs.append("restore: the routing state differs from the snapshot")
 
 
+def check_stub_legs(errs):
+    """A stub never ends in a leg shorter than the via's radius: such a leg
+    lies inside the via, is dropped as covered copper and leaves the stub's
+    end beside the via's centre (a thin web to KiCad)."""
+    import math
+    import mirror_pads
+    keep = 0.225
+    for v in ((0.02, 0.805), (0.07, 0.755), (0.8, 0.79), (0.6, 0.0), (0.5, 0.5), (0.9, 0.4)):
+        paths = list(mirror_pads._paths((0.0, 0.0), v, keep))
+        if not paths or paths[-1] != [(0.0, 0.0), v]:
+            errs.append(f"stub legs: no direct line to {v}")
+        for pts in paths:
+            legs = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:])]
+            if len(pts) > 2 and min(legs) < keep - 1e-9:
+                errs.append(f"stub legs: a {min(legs):.3f} mm leg to {v}")
+    if len(list(mirror_pads._paths((0.0, 0.0), (0.9, 0.4), keep))) != 3:
+        errs.append("stub legs: the 45 degree bends are gone where both legs are long")
+
+
 def main():
     d = tempfile.mkdtemp(prefix='t_mirror_pads_')
     errs = []
@@ -532,6 +551,7 @@ def main():
         check_hostile(d, errs)
         check_rules(d, r1, errs)
         check_restore(r1, errs)
+        check_stub_legs(errs)
     finally:
         shutil.rmtree(d, ignore_errors=True)
     for e in errs:
