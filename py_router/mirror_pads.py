@@ -431,13 +431,19 @@ def _pitch(pad, by_fp):
 
 
 def reach(config, pf, pb, by_fp, clr=None):
-    """X for one pair: 2 * (via size + clearance) + the smaller pad pitch."""
+    """X for one pair: the room of two vias at clearance, 2 * (via size +
+    clearance), plus the step the via takes to stand clear of the pads: the
+    smaller pad pitch, at most the two pads' long half sides. Further apart
+    a track on one layer is the shorter join and the pads are left alone."""
     import env_knobs
     if getattr(env_knobs, 'MIRROR_PADS_REACH', 0) > 0:
         return env_knobs.MIRROR_PADS_REACH
     clr = config.clearance if clr is None else clr
+    step = max(_half_extents(pf)) + max(_half_extents(pb))
     pitches = [t for t in (_pitch(pf, by_fp), _pitch(pb, by_fp)) if t > 0]
-    return 2 * (config.via_size + clr) + (min(pitches) if pitches else 0.0)
+    if pitches:
+        step = min(step, min(pitches))
+    return 2 * (config.via_size + clr) + step
 
 
 def find_pad_pairs(pcb_data, config, net_ids, by_fp=None, taken=()):
@@ -447,8 +453,12 @@ def find_pad_pairs(pcb_data, config, net_ids, by_fp=None, taken=()):
     part with more pads, then along it."""
     by_fp = by_fp if by_fp is not None else _footprints(pcb_data)
     front, back, _ = _layers(config)
+    # A net with a zone joins its pads through the fill.
+    zoned = {z.net_id for z in getattr(pcb_data, 'zones', []) or []}
     out = []
     for nid in sorted(set(net_ids)):
+        if nid in zoned:
+            continue
         pads = pcb_data.pads_by_net.get(nid, [])
         fs = [p for p in pads if _smd_on(p, front, back) and id(p) not in taken]
         bs = [p for p in pads if _smd_on(p, back, front) and id(p) not in taken]
@@ -705,23 +715,28 @@ def _beside(bone, pads, margin):
 
 
 def blockers(pcb_data, config, still_open, bones=None):
-    """The bones to take off the board for the open nets: those of other
-    nets beside an open net's pads (within one via and one track at
-    clearance: the room a dog-bone of the open net needs), the open net's
-    own unless it is a rail, and the trunk spans ending at a removed via."""
+    """The bones to take off the board for the open nets: the open net's
+    own, the single pairs of other nets beside an open net's pads (within
+    one via and one track at clearance: the room a dog-bone of the open net
+    needs), and the trunk spans ending at a removed via. A rail (more than
+    RAIL_PADS pads) keeps its bones: taking one out means routing the whole
+    rail again. The bones of a mirrored part pair stay for other nets."""
     bones = getattr(pcb_data, _STATE, []) if bones is None else bones
     out = []
+
+    def rail(nid):
+        return len(pcb_data.pads_by_net.get(nid, [])) > RAIL_PADS
     for nid in still_open:
         pads = pcb_data.pads_by_net.get(nid, [])
         clr = config.get_net_clearance(nid)
         margin = config.via_size + 2 * clr + config.track_width
         for bone in bones:
-            if bone in out or bone['kind'] == 'trunk':
+            if bone['kind'] == 'trunk' or rail(bone['net']) or any(bone is b for b in out):
                 continue
             if bone['net'] == nid:
-                if len(pads) <= RAIL_PADS:
-                    out.append(bone)
-            elif bone['net'] not in still_open and _beside(bone, pads, margin):
+                out.append(bone)
+            elif (bone['kind'] == 'pair' and bone['net'] not in still_open
+                  and _beside(bone, pads, margin)):
                 out.append(bone)
     gone = {(b['net'], _key(b['via'][0], b['via'][1])) for b in out if b['via']}
     for bone in bones:
@@ -749,11 +764,87 @@ def remove_bones(pcb_data, bones, all_vias=None, all_segments=None):
     bump_copper_epoch(pcb_data)
 
 
+_KEEP = ('pcb_data', 'config', 'working_obstacles', 'net_obstacles_cache',
+         'base_obstacles', 'diff_pair_base_obstacles')
+
+
+def _ledgers():
+    from rip_up_reroute import RUN_LEDGERS
+    return RUN_LEDGERS
+
+
+def _copper_ids(pcb_data):
+    out = {}
+    for item in list(pcb_data.segments) + list(pcb_data.vias):
+        out.setdefault(item.net_id, set()).add(id(item))
+    return out
+
+
+def snapshot(pcb_data, state, lists=()):
+    """The board's copper, the run's lists to write and the routing state's
+    containers, to put back with `restore`."""
+    snap = {'lists': [(lst, list(lst)) for lst in lists if lst is not None],
+            'segments': list(pcb_data.segments), 'vias': list(pcb_data.vias),
+            'bones': list(getattr(pcb_data, _STATE, [])),
+            'ledgers': {k: (getattr(pcb_data, k), getattr(pcb_data, k).copy())
+                        for k in _ledgers() if isinstance(getattr(pcb_data, k, None),
+                                                          (list, dict, set))},
+            'copper': _copper_ids(pcb_data), 'fields': {}, 'values': {}, 'results': {}}
+    for name, val in vars(state).items():
+        if name in _KEEP or callable(val):
+            continue
+        if isinstance(val, (list, dict, set)):
+            snap['fields'][name] = (val, val.copy())
+        elif val is None or isinstance(val, (bool, int, float, str)):
+            snap['values'][name] = val
+    for r in list(state.routed_results.values()) + list(state.results):
+        if isinstance(r, dict):
+            snap['results'][id(r)] = (r, dict(r))
+    return snap
+
+
+def restore(pcb_data, state, snap):
+    """Back to the snapshot, in place: the containers keep their identity
+    for everyone who holds them. The obstacle map follows for every net
+    whose copper differed."""
+    now = _copper_ids(pcb_data)
+    touched = sorted(n for n in set(now) | set(snap['copper'])
+                     if now.get(n) != snap['copper'].get(n))
+    pcb_data.segments[:] = snap['segments']
+    pcb_data.vias[:] = snap['vias']
+    for lst, was in snap['lists']:
+        lst[:] = was
+    setattr(pcb_data, _STATE, list(snap['bones']))
+    for k in _ledgers():
+        if k not in snap['ledgers'] and hasattr(pcb_data, k):
+            delattr(pcb_data, k)
+    for holder, held in ((pcb_data, snap['ledgers']), (state, snap['fields'])):
+        for name, (obj, was) in held.items():
+            if isinstance(obj, list):
+                obj[:] = was
+            else:
+                obj.clear()
+                obj.update(was)
+            setattr(holder, name, obj)
+    for name, val in snap['values'].items():
+        setattr(state, name, val)
+    for r, was in snap['results'].values():
+        r.clear()
+        r.update(was)
+    from pcb_modification import bump_copper_epoch
+    bump_copper_epoch(pcb_data)
+    from obstacle_cache import refresh_net_obstacles
+    refresh_net_obstacles(state.working_obstacles, state.net_obstacles_cache,
+                          pcb_data, state.config, [n for n in touched if n])
+
+
 def back_down(pcb_data, config, state, net_ids, all_vias=None, all_segments=None,
               route_index=0, cancel_check=None, progress_callback=None):
     """After the route: shared vias and stubs that stand in the way of a net
     that is still open leave the board, and the nets they served and the
-    open nets are routed again. One round. Returns the bones removed."""
+    open nets are routed again. One round, kept only when fewer nets are
+    open after it: otherwise the board, the lists to write and the routing
+    state go back to what they were. Returns the bones removed."""
     if not getattr(pcb_data, _STATE, None):
         return 0
     net_ids = [n for n in net_ids if n not in state.diff_pair_by_net_id]
@@ -767,6 +858,7 @@ def back_down(pcb_data, config, state, net_ids, all_vias=None, all_segments=None
     from rip_up_reroute import rip_up_net
     from obstacle_cache import refresh_net_obstacles
     from reroute_loop import run_reroute_loop
+    snap = snapshot(pcb_data, state, (all_vias, all_segments))
     allowed = set(net_ids)
     owners = sorted({b['net'] for b in out})
     # A route that came to rest on a shared via goes with it.
@@ -799,5 +891,10 @@ def back_down(pcb_data, config, state, net_ids, all_vias=None, all_segments=None
         run_reroute_loop(state, route_index_start=route_index,
                          cancel_check=cancel_check, progress_callback=progress_callback)
     left = open_nets(pcb_data, net_ids)
+    if len(left) >= len(still_open):
+        restore(pcb_data, state, snap)
+        print(f"Mirror pads: open nets {len(still_open)} -> {len(left)} after backing "
+              f"down: no gain, the shared vias are back")
+        return 0
     print(f"Mirror pads: open nets {len(still_open)} -> {len(left)} after backing down")
     return len(out)
