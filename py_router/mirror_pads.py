@@ -893,6 +893,66 @@ def mirror_pads_prepass(pcb_data, config, net_ids, all_vias=None, all_segments=N
     return stats
 
 
+# --------------------------------------------------------- join the centre
+
+def join_centres(pcb_data, all_segments=None):
+    """After the route: a track of the via's net that ends inside a shared via
+    but off its centre is moved to end on the centre.
+
+    The main route stops at the first grid point on the net's own copper, so a
+    track can end a grid step short of a shared via's centre. Its end then
+    sits at the edge of the drill (and often grazes the pad beside it), and the
+    copper joining it is a sliver KiCad grades as connection_width. A short leg
+    to the centre does not survive the cleanup (cycle prune drops it: the via
+    already joins the track), so the end itself moves. Only ends whose copper
+    lies inside the via pad (offset + half width <= via radius) move, and a
+    move is kept only when the track stays at least as far from every other
+    net's pads, tracks, vias and holes as it was; no rule value is read.
+    Returns the number of ends moved."""
+    from single_ended_routing import (_seg_foreign_pad_dist, _seg_foreign_seg_dist,
+                                      _seg_foreign_via_dist, _seg_foreign_hole_dist)
+    eps = 1e-6
+
+    def gap(nid, x1, y1, x2, y2, layer):
+        return min(_seg_foreign_pad_dist(pcb_data, nid, x1, y1, x2, y2, layer),
+                   _seg_foreign_seg_dist(pcb_data, nid, x1, y1, x2, y2, layer),
+                   _seg_foreign_via_dist(pcb_data, nid, x1, y1, x2, y2, layer),
+                   _seg_foreign_hole_dist(pcb_data, nid, x1, y1, x2, y2))
+
+    by_net = {}
+    for seg in pcb_data.segments:
+        by_net.setdefault(seg.net_id, []).append(seg)
+    moved = 0
+    for bone in getattr(pcb_data, _STATE, None) or []:
+        if not bone['via']:
+            continue
+        x, y, size, _drill = bone['via']
+        r = size / 2
+        for seg in by_net.get(bone['net'], []):
+            for end in (0, 1):
+                px, py = (seg.start_x, seg.start_y) if end == 0 else (seg.end_x, seg.end_y)
+                d = math.hypot(px - x, py - y)
+                if d <= eps or d + seg.width / 2 > r + eps:
+                    continue
+                qx, qy = (seg.end_x, seg.end_y) if end == 0 else (seg.start_x, seg.start_y)
+                if math.hypot(qx - x, qy - y) <= eps:
+                    continue            # would collapse to a point
+                before = gap(seg.net_id, px, py, qx, qy, seg.layer)
+                after = gap(seg.net_id, x, y, qx, qy, seg.layer)
+                if after < before - eps:
+                    continue
+                if end == 0:
+                    seg.start_x, seg.start_y = x, y
+                else:
+                    seg.end_x, seg.end_y = x, y
+                moved += 1
+    if moved:
+        from pcb_modification import bump_copper_epoch
+        bump_copper_epoch(pcb_data)
+        print(f"Mirror pads: {moved} track end(s) inside a shared via moved to its centre")
+    return moved
+
+
 # --------------------------------------------------------------- back down
 
 def _vkey(nid, x, y):
