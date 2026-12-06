@@ -5168,6 +5168,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         _mp_back.back_down(pcb_data, config, state, _mirror_pad_nets,
                            all_swap_vias, all_swap_segments, route_index=route_index,
                            cancel_check=cancel_check, progress_callback=progress_callback)
+        _mp_back.join_centres(pcb_data, all_swap_segments)
 
     # Apply length matching if configured
     _length_match_report = {}
