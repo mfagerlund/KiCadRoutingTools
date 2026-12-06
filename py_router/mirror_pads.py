@@ -168,6 +168,14 @@ class _Board:
             self.hole = float(resolve_hole_clearance(pcb_data, config) or 0.0)
         except Exception:
             self.hole = float(getattr(config, 'hole_clearance', 0.0) or 0.0)
+        # The board's copper-web floor (#406/#1187, the declared min_connection
+        # or min_track_width): a via that touches a same-net pad overlaps it by
+        # at least this much or stays off it, never a sliver between.
+        try:
+            from fix_kicad_drc_settings import connection_width_floor
+            self.web = float(connection_width_floor(pcb_data) or 0.0)
+        except Exception:
+            self.web = 0.0
 
     def _hole_need(self, ring_need, extra=0.0, drill=None):
         """Centre distance a new via keeps from other-net copper: the ring
@@ -199,6 +207,12 @@ class _Board:
             if qd > 0 and math.hypot(q.global_x - x, q.global_y - y) < dr + qd / 2 + h2h - 1e-9:
                 return False
             if q.net_id == net_id:
+                # Same net: no clearance, but a ring that only grazes the pad
+                # joins it through a web narrower than the board's floor.
+                if any(l in cfg.layers or l == '*.Cu' for l in q.layers):
+                    d = _pad_dist_pt(q, x, y)
+                    if vr - self.web + 1e-9 < d < vr + WEB_GAP:
+                        return False
                 continue
             if not any(l in cfg.layers or l == '*.Cu' for l in q.layers):
                 continue
@@ -270,6 +284,7 @@ class _Board:
         return True
 
 
+WEB_GAP = 0.005       # mm of air that keeps a via ring off a same-net pad (no contact, no web)
 MIN_PADS = 8          # pads of a part that can be half of a group
 RAIL_PADS = 16        # an open net on more pads keeps its own shared vias
 DEBUG = False
