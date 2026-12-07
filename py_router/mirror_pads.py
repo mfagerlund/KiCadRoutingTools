@@ -168,12 +168,17 @@ class _Board:
             self.hole = float(resolve_hole_clearance(pcb_data, config) or 0.0)
         except Exception:
             self.hole = float(getattr(config, 'hole_clearance', 0.0) or 0.0)
-        # The board's copper-web floor (#406/#1187, the declared min_connection
-        # or min_track_width): a via that touches a same-net pad overlaps it by
-        # at least this much or stays off it, never a sliver between.
+        # The board's copper-web floor (#406/#1187): a via that touches a
+        # same-net pad overlaps it by at least this much or stays off it,
+        # never a sliver between. The floor the board is GRADED at: the
+        # declared min_connection / min_track_width, which the writeback
+        # lowers to the run's track width and thinnest track (shipped=True).
+        # A board that declares neither still gets the writeback's floor, so
+        # a ring that only touches the pad (overlap 0) is refused there too.
         try:
             from fix_kicad_drc_settings import connection_width_floor
-            self.web = float(connection_width_floor(pcb_data) or 0.0)
+            self.web = float(connection_width_floor(
+                pcb_data, getattr(config, 'track_width', None), shipped=True) or 0.0)
         except Exception:
             self.web = 0.0
 
