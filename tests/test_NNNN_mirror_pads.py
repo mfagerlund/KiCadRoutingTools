@@ -535,6 +535,84 @@ def check_stub_legs(errs):
         errs.append("stub legs: the 45 degree bends are gone where both legs are long")
 
 
+def _small_board(d, name, declared):
+    """One front pad of net A at the centre, one of net B 2 mm to its right;
+    the project declares the track floor only when `declared`."""
+    from kicad_parser import parse_kicad_pcb
+    from routing_config import GridRouteConfig
+    body = _fp('U1', CX, CY, [_smd('1', 0.0, 0.0, 1, 'A', 'F.Cu', SMALL),
+                              _smd('2', 2.0, 0.0, 2, 'B', 'F.Cu', SMALL)], 'F.Cu')
+    p = os.path.join(d, name + '.kicad_pcb')
+    with open(p, 'w', encoding='utf-8') as f:
+        f.write(_board(['A', 'B'], body, (CX - 6, CY - 6, CX + 6, CY + 6)))
+    pro = _project(RULES)
+    if not declared:
+        pro['board']['design_settings']['rules'].pop('min_track_width')
+    with open(os.path.join(d, name + '.kicad_pro'), 'w', encoding='utf-8') as f:
+        json.dump(pro, f)
+    pcb = parse_kicad_pcb(evidence(p))
+    cfg = GridRouteConfig(track_width=RULES['track'], clearance=CLR, via_size=VIA,
+                          via_drill=RULES['drill'], grid_step=0.1, layers=['F.Cu', 'B.Cu'])
+    return pcb, cfg
+
+
+def check_graze(d, errs):
+    """A shared via never grazes a same-net pad: its ring stays off the pad
+    or overlaps it by at least the board's graded web floor. A board that
+    declares no track floor is graded at the run's track width, so a ring
+    that only touches the pad edge is refused there too."""
+    import mirror_pads
+    vr, half, w = VIA / 2, SMALL[1] / 2, RULES['track']
+    for declared in (True, False):
+        pcb, cfg = _small_board(d, f'graze{int(declared)}', declared)
+        b = mirror_pads._Board(pcb, cfg)
+        if abs(b.web - w) > 1e-9:
+            errs.append(f"graze (declared={declared}): web floor {b.web}, want {w}")
+        nid = next(n for n, net in pcb.nets.items() if getattr(net, 'name', None) == 'A')
+        # Ring to pad edge overlap -> via allowed?
+        for overlap, want in ((0.0, False), (w / 2, False), (-0.1, True), (w + 0.02, True)):
+            y = CY - half - vr + overlap
+            if b.via_ok(nid, CX, y, CLR) != want:
+                errs.append(f"graze (declared={declared}): overlap {overlap:+.3f} mm "
+                            f"{'refused' if want else 'allowed'}")
+
+
+def check_join_centres(d, errs):
+    """A track of a shared via's net that ends inside the via but off its
+    centre is moved onto the centre; an end whose copper reaches past the
+    ring, or a move that brings the track nearer another net, stays."""
+    import mirror_pads
+    from kicad_parser import Segment
+    pcb, cfg = _small_board(d, 'join', True)
+    nid = next(n for n, net in pcb.nets.items() if getattr(net, 'name', None) == 'A')
+    vx, vy, r = CX, CY - 2.0, VIA / 2
+    setattr(pcb, mirror_pads._STATE, [{'net': nid, 'kind': 'pair', 'via': (vx, vy, VIA, 0.3),
+                                       'segs': [], 'pads': []}])
+    w = RULES['track']
+    inside = Segment(start_x=vx - 3.0, start_y=vy, end_x=vx - 0.1, end_y=vy,
+                     width=w, layer='B.Cu', net_id=nid)
+    past = Segment(start_x=vx, start_y=vy - 3.0, end_x=vx, end_y=vy - r + 0.05,
+                   width=w, layer='B.Cu', net_id=nid)
+    # Net B's track 0.6 mm left of the via on the front; this front track
+    # ends 0.1 mm right of the centre, so the move would bring it nearer.
+    bid = next(n for n, net in pcb.nets.items() if getattr(net, 'name', None) == 'B')
+    foreign = Segment(start_x=vx - 0.6, start_y=vy - 1.0, end_x=vx - 0.6, end_y=vy + 1.0,
+                      width=w, layer='F.Cu', net_id=bid)
+    nearer = Segment(start_x=vx + 0.1, start_y=vy + 1.5, end_x=vx + 0.1, end_y=vy,
+                     width=w, layer='F.Cu', net_id=nid)
+    pcb.segments.append(foreign)
+    pcb.segments.extend([inside, past, nearer])
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        mirror_pads.join_centres(pcb)
+    if (inside.end_x, inside.end_y) != (vx, vy):
+        errs.append("join centres: an end inside the via was not moved onto its centre")
+    if (past.end_x, past.end_y) != (vx, vy - r + 0.05):
+        errs.append("join centres: an end reaching past the ring was moved")
+    if (nearer.end_x, nearer.end_y) != (vx + 0.1, vy):
+        errs.append("join centres: a move toward another net's pad was kept")
+
+
 def main():
     d = tempfile.mkdtemp(prefix='t_mirror_pads_')
     errs = []
@@ -552,6 +630,8 @@ def main():
         check_rules(d, r1, errs)
         check_restore(r1, errs)
         check_stub_legs(errs)
+        check_graze(d, errs)
+        check_join_centres(d, errs)
     finally:
         shutil.rmtree(d, ignore_errors=True)
     for e in errs:
