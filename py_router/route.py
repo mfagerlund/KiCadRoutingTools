@@ -5471,6 +5471,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             state, _esc_scope, net_clearances=net_clearances,
             progress_callback=progress_callback, cancel_check=cancel_check)
     _lm_mark1801('the terminal escalation')
+    # Mirror pads: the rescue and the escalation also land on shared vias a
+    # grid step off their centre; their ends join the centre too, before the
+    # cleanup sweeps the final copper.
+    if env_knobs.MIRROR_PADS and not _ckpt_stop and getattr(pcb_data, '_mirror_pads', None) \
+            and (rescue_summary or terminal_escalation_summary):
+        import mirror_pads as _mp_late
+        _mp_late.join_centres(pcb_data)
     if length_match_groups and not _ckpt_stop and _lm_phase1801:
         from routing_common import regrade_late_group_members
         _lm_late = regrade_late_group_members(
