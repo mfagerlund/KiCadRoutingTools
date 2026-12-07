@@ -926,8 +926,9 @@ def join_centres(pcb_data, all_segments=None):
     to the centre does not survive the cleanup (cycle prune drops it: the via
     already joins the track), so the end itself moves. Only ends whose copper
     lies inside the via pad (offset + half width <= via radius) move, and a
-    move is kept only when the track stays at least as far from every other
-    net's pads, tracks, vias and holes as it was; no rule value is read.
+    move is kept only when the track's edge stays at least as far from every
+    other net's pads, tracks, vias and holes as the old track's edge or the
+    via pad's edge already was; no rule value is read.
     Returns the number of ends moved."""
     from single_ended_routing import (_seg_foreign_pad_dist, _seg_foreign_seg_dist,
                                       _seg_foreign_via_dist, _seg_foreign_hole_dist)
@@ -959,7 +960,11 @@ def join_centres(pcb_data, all_segments=None):
                     continue            # would collapse to a point
                 before = gap(seg.net_id, px, py, qx, qy, seg.layer)
                 after = gap(seg.net_id, x, y, qx, qy, seg.layer)
-                if after < before - eps:
+                # The via's own copper already stands at its centre: the
+                # moved track may come as close to other nets as the old
+                # track or the via pad already does, never closer.
+                via_edge = gap(seg.net_id, x, y, x, y, seg.layer) - r + seg.width / 2
+                if after < min(before, via_edge) - eps:
                     continue
                 if end == 0:
                     seg.start_x, seg.start_y = x, y

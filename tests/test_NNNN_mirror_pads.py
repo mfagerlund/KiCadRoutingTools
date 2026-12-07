@@ -593,14 +593,21 @@ def check_join_centres(d, errs):
                      width=w, layer='B.Cu', net_id=nid)
     past = Segment(start_x=vx, start_y=vy - 3.0, end_x=vx, end_y=vy - r + 0.05,
                    width=w, layer='B.Cu', net_id=nid)
-    # Net B's track 0.6 mm left of the via on the front; this front track
-    # ends 0.1 mm right of the centre, so the move would bring it nearer.
+    # Net B's back track 1.5 mm right of the via and 1 mm down: the move
+    # brings `inside` 0.08 mm nearer to it, but no nearer than the via pad
+    # already stands, so it moves (the sofle_pico case: far copper used to
+    # refuse every move).
     bid = next(n for n, net in pcb.nets.items() if getattr(net, 'name', None) == 'B')
-    foreign = Segment(start_x=vx - 0.6, start_y=vy - 1.0, end_x=vx - 0.6, end_y=vy + 1.0,
+    far = Segment(start_x=vx + 1.5, start_y=vy + 1.0, end_x=vx + 2.5, end_y=vy + 1.0,
+                  width=w, layer='B.Cu', net_id=bid)
+    # Net B's front track 0.55 mm left of the via, starting 0.6 mm below its
+    # centre; this front track ends 0.1 mm right of the centre and runs down
+    # past it, so the move brings its edge nearer than the via's or its own.
+    foreign = Segment(start_x=vx - 0.55, start_y=vy + 0.6, end_x=vx - 0.55, end_y=vy + 2.0,
                       width=w, layer='F.Cu', net_id=bid)
     nearer = Segment(start_x=vx + 0.1, start_y=vy + 1.5, end_x=vx + 0.1, end_y=vy,
                      width=w, layer='F.Cu', net_id=nid)
-    pcb.segments.append(foreign)
+    pcb.segments.extend([far, foreign])
     pcb.segments.extend([inside, past, nearer])
     log = io.StringIO()
     with contextlib.redirect_stdout(log):
@@ -610,7 +617,7 @@ def check_join_centres(d, errs):
     if (past.end_x, past.end_y) != (vx, vy - r + 0.05):
         errs.append("join centres: an end reaching past the ring was moved")
     if (nearer.end_x, nearer.end_y) != (vx + 0.1, vy):
-        errs.append("join centres: a move toward another net's pad was kept")
+        errs.append("join centres: a move nearer another net than the via or the track was kept")
 
 
 def main():
