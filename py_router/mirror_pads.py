@@ -901,12 +901,19 @@ def restore(pcb_data, state, snap):
                           pcb_data, state.config, [n for n in touched if n])
 
 
+def keep_back_down(still_open, left):
+    """A back down stays only when fewer nets are open after it and none of
+    them was connected before it: trading a routed net for an open one is a
+    loss even when the count drops."""
+    return len(left) < len(still_open) and not set(left) - set(still_open)
+
+
 def back_down(pcb_data, config, state, net_ids, all_vias=None, all_segments=None,
               route_index=0, cancel_check=None, progress_callback=None):
     """After the route: shared vias and stubs that stand in the way of a net
     that is still open leave the board, and the nets they served and the
     open nets are routed again. One round, kept only when fewer nets are
-    open after it: otherwise the board, the lists to write and the routing
+    open after it and no net that was connected opens: otherwise the board, the lists to write and the routing
     state go back to what they were. Returns the bones removed."""
     if not getattr(pcb_data, _STATE, None):
         return 0
@@ -954,10 +961,13 @@ def back_down(pcb_data, config, state, net_ids, all_vias=None, all_segments=None
         run_reroute_loop(state, route_index_start=route_index,
                          cancel_check=cancel_check, progress_callback=progress_callback)
     left = open_nets(pcb_data, net_ids)
-    if len(left) >= len(still_open):
+    if not keep_back_down(still_open, left):
         restore(pcb_data, state, snap)
+        newly = sorted(pcb_data.nets[n].name for n in set(left) - set(still_open)
+                       if n in pcb_data.nets)
+        why = f"{', '.join(newly)} would open" if newly else "no gain"
         print(f"Mirror pads: open nets {len(still_open)} -> {len(left)} after backing "
-              f"down: no gain, the shared vias are back")
+              f"down: {why}, the shared vias are back")
         return 0
     print(f"Mirror pads: open nets {len(still_open)} -> {len(left)} after backing down")
     return len(out)

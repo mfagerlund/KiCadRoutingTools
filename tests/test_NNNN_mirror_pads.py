@@ -347,6 +347,11 @@ def check_back_down(r, errs):
             errs.append(f"backing down A0 took {before - len(vias)} via(s), want its 2")
         if [name[n] for n in mp.open_nets(pcb, bus)] != ['A0']:
             errs.append("A0 is not the only open bus net after its vias left")
+    # Kept only when fewer nets are open and none that was connected opens.
+    for before, after, want in (([1, 2, 3], [1], True), ([1, 2, 3], [4], False),
+                                ([1, 2, 3], [1, 2, 3], False), ([1, 2], [1, 4], False)):
+        if mp.keep_back_down(before, after) != want:
+            errs.append(f"keep_back_down({before}, {after}) is not {want}")
 
 
 def _kicad_drc(r):
