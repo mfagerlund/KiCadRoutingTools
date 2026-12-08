@@ -585,6 +585,42 @@ def check_plane_layer(d, errs):
         errs.append("plane layer: a trunk is on the forbidden layer In1.Cu")
 
 
+def check_trunk_modes(d, errs):
+    """KICAD_MIRROR_TRUNK: a named layer, none, room; never a forbidden layer."""
+    old = os.environ.get('KICAD_MIRROR_TRUNK')
+
+    def run(mode, costs, tag):
+        os.environ['KICAD_MIRROR_TRUNK'] = mode
+        try:
+            r = _run(d, 'trunk_' + tag, groups_board(), layer_costs=costs)
+        finally:
+            if old is None:
+                os.environ.pop('KICAD_MIRROR_TRUNK', None)
+            else:
+                os.environ['KICAD_MIRROR_TRUNK'] = old
+        inner = [s for s in r['segs'] if s.layer not in ('F.Cu', 'B.Cu')]
+        print(f"  trunk {mode}: {len(r['vias'])} via(s), inner {sorted({s.layer for s in inner})}"
+              f" x{len(inner)}")
+        return r, inner
+    r, inner = run('In2.Cu', [1.0, 1.0, 1.0, 1.0], 'named')
+    if not inner or {s.layer for s in inner} != {'In2.Cu'}:
+        errs.append(f"trunk In2.Cu: inner copper on {sorted({s.layer for s in inner})}")
+    r, inner = run('In1.Cu', [1.0, -1.0, 1.0, 1.0], 'forbidden')
+    if r['vias'] or r['segs']:
+        errs.append("trunk In1.Cu forbidden: the pre-pass laid copper")
+    r, inner = run('none', [1.0, -1.0, 1.0, 1.0], 'none')
+    if inner or not r['vias'] or not r['segs']:
+        errs.append(f"trunk none: {len(r['vias'])} via(s), {len(inner)} inner segment(s); "
+                    "want vias and stubs only")
+    r, inner = run('room', [1.0, 1.0, 1.0, 1.0], 'room')
+    if r['first']['trunks'] != 10 or not {s.layer for s in inner} <= {'In1.Cu', 'In2.Cu'}:
+        errs.append(f"trunk room: {r['first']['trunks']} span(s) on "
+                    f"{sorted({s.layer for s in inner})}, want 10 on In1/In2")
+    r, inner = run('room', [1.0, -1.0, 1.0, -1.0], 'room_planes')
+    if r['vias'] or r['segs']:
+        errs.append("trunk room, every inner layer a plane: the pre-pass laid copper")
+
+
 KEEPOUT = (CX - 3.0, CY - 3.0, CX + 3.0, CY + 3.0)
 
 
@@ -643,6 +679,7 @@ def main():
         check_hostile(d, errs)
         check_pair_rules(d, errs)
         check_plane_layer(d, errs)
+        check_trunk_modes(d, errs)
         check_keepout(d, errs)
         check_filled(d, errs)
         check_restore(r2, errs)

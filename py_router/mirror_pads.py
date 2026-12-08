@@ -28,8 +28,15 @@ the board edge included, and dropped when it does not hold; what is dropped
 is left to the router.
 
 `KICAD_MIRROR_PADS=plan` lays the shared vias and routes nothing.
+
+`KICAD_MIRROR_TRUNK` (experiment knob) picks the trunk layer among the
+routable inner layers only (never a forbidden or plane layer): unset = the
+first one; a layer name = that layer when routable, else no pre-pass;
+`none` = shared vias and stubs, no trunks; `room` = per trunk span, the
+routable inner layer with the least copper along the span that holds it.
 """
 import math
+import os
 
 
 # ---- geometry -------------------------------------------------------------
@@ -315,9 +322,47 @@ def _layers(config):
     names = list(config.layers)
     front = 'F.Cu' if 'F.Cu' in names else names[0]
     back = 'B.Cu' if 'B.Cu' in names else names[-1]
-    # The trunk takes a track: a forbidden (plane) layer is out.
+    trunks = _trunk_layers(config, front, back)
+    return front, back, (trunks[0] if trunks else None)
+
+
+def _trunk_mode():
+    return os.environ.get('KICAD_MIRROR_TRUNK', '').strip()
+
+
+def _trunk_layers(config, front, back):
+    """Candidate trunk layers. The trunk takes a track: a forbidden (plane)
+    layer is out, whatever the knob names."""
     inner = [l for l in config.routable_layers() if l not in (front, back)]
-    return front, back, (inner[0] if inner else None)
+    mode = _trunk_mode()
+    if mode.lower() == 'none':
+        return []
+    if mode.lower() == 'room':
+        return inner
+    if mode:
+        return [l for l in inner if l == mode]
+    return inner[:1]
+
+
+def _fires(config):
+    """The pre-pass runs when a trunk layer exists, or trunks are off."""
+    front, back, _ = _layers(config)
+    return bool(_trunk_layers(config, front, back)) or _trunk_mode().lower() == 'none'
+
+
+def _copper_along(pl, pcb_data, layer, nid, a, b, margin):
+    """Other nets' track pieces on `layer` inside the span's box."""
+    x0, x1 = min(a[0], b[0]) - margin, max(a[0], b[0]) + margin
+    y0, y1 = min(a[1], b[1]) - margin, max(a[1], b[1]) + margin
+
+    def hit(p, q):
+        return not (max(p[0], q[0]) < x0 or min(p[0], q[0]) > x1
+                    or max(p[1], q[1]) < y0 or min(p[1], q[1]) > y1)
+    n = sum(1 for sg in pcb_data.segments if sg.layer == layer and sg.net_id != nid
+            and hit((sg.start_x, sg.start_y), (sg.end_x, sg.end_y)))
+    n += sum(1 for e in pl.board.planned if e[0] == 'seg' and e[4] == layer and e[5] != nid
+             and hit(e[1], e[2]))
+    return n
 
 
 def _uv(p, axis):
@@ -578,8 +623,9 @@ def _joined(pcb_data, nid, a, b, layer):
 
 def _plan_groups(pl, pcb_data, config, net_ids, by_fp):
     groups = find_groups(pcb_data, config, by_fp)
-    front, back, trunk_layer = _layers(config)
-    if not groups or trunk_layer is None:
+    front, back, _ = _layers(config)
+    trunk_layers = _trunk_layers(config, front, back)
+    if not groups or not _fires(config):
         return
     board, stats = pl.board, pl.stats
     zones = _zone_nets(pcb_data)
@@ -594,7 +640,7 @@ def _plan_groups(pl, pcb_data, config, net_ids, by_fp):
         order = _slots(line, bus)
         clr = max(config.get_net_clearance(n) for n in order)
         wmax = max(config.get_net_track_width(n, l) for n in order
-                   for l in (front, back, trunk_layer))
+                   for l in [front, back] + trunk_layers)
         # One track passes between two vias of a column: ring at clearance
         # or drill at the hole floor, whichever is more, plus half a track.
         pitch = _snap_up(max(size[0] / 2 + clr, size[1] / 2 + board.hole) + wmax / 2, g)
@@ -661,21 +707,31 @@ def _plan_groups(pl, pcb_data, config, net_ids, by_fp):
         # Trunks: one straight inner track per net between consecutive groups.
         trunked = set()
         for nid in order:
+            if not trunk_layers:
+                break
             at = [placed[(i, nid)] for i in range(len(line)) if (i, nid) in placed]
-            w = config.get_net_track_width(nid, trunk_layer)
             nclr = config.get_net_clearance(nid)
             for a, b in zip(at, at[1:]):
-                if _joined(pcb_data, nid, a, b, trunk_layer):
+                if any(_joined(pcb_data, nid, a, b, l) for l in trunk_layers):
                     continue
-                path = next((pts for pts in _trunk_paths(a, b, axis, du + pitch, pitch, g)
-                             if pl.path_ok(nid, pts, w, trunk_layer, nclr, None)), None)
+                cands = trunk_layers
+                if len(cands) > 1:
+                    cands = sorted(cands, key=lambda l: (
+                        _copper_along(pl, pcb_data, l, nid, a, b, du + pitch), cands.index(l)))
+                path = layer = None
+                for layer in cands:
+                    w = config.get_net_track_width(nid, layer)
+                    path = next((pts for pts in _trunk_paths(a, b, axis, du + pitch, pitch, g)
+                                 if pl.path_ok(nid, pts, w, layer, nclr, None)), None)
+                    if path is not None:
+                        break
                 if path is None:
                     if DEBUG:
                         print('  no trunk', nid, a, b)
                     continue
                 t = pl.bone(nid, 'trunk')
                 t['ends'] = (a, b)
-                pl.lay_path(t, path, w, trunk_layer)
+                pl.lay_path(t, path, w, layer)
                 trunked.update(((nid, _key(*a)), (nid, _key(*b))))
                 stats['trunks'] += 1
         # A via without a stub or a trunk span serves nobody.
@@ -705,7 +761,7 @@ def detect(pcb_data, config, net_ids, by_fp=None):
     board). Lays nothing."""
     by_fp = by_fp if by_fp is not None else _footprints(pcb_data)
     groups = find_groups(pcb_data, config, by_fp)
-    if not groups or _layers(config)[2] is None:
+    if not groups or not _fires(config):
         return 0
     zones = _zone_nets(pcb_data)
     return sum(len(_bus_nets(line, by_fp, net_ids, zones)) for line in _lined_up(groups, by_fp))
@@ -718,7 +774,9 @@ def mirror_pads_prepass(pcb_data, config, net_ids, all_vias=None, all_segments=N
     of copper to write out. Returns the stats."""
     from kicad_parser import Segment, Via
     bones, stats = plan(pcb_data, config, net_ids)
-    front, back, trunk = _layers(config)
+    front, back, _ = _layers(config)
+    used = sorted({sg[3] for bone in bones if bone['kind'] == 'trunk' for sg in bone['segs']})
+    trunk = '+'.join(used)
     laid = False
     for bone in bones:
         nid = bone['net']
