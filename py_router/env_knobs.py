@@ -370,15 +370,11 @@ def refresh() -> None:
     except ValueError:
         g['POUR_LAUNCH_FRAG'] = 1.0
     g['GATE_DEBUG'] = _truthy('KICAD_GATE_DEBUG')
-    # Mirror pads (opt-in, mirror_pads.py): a front pad and a back pad of
-    # one net within reach of each other get one shared via and a stub each
+    # Mirror pads (opt-in, mirror_pads.py): the bus nets of a part mirrored
+    # by a part on the other face get shared vias, stubs and an inner trunk
     # before the main route; `plan` lays them and routes nothing.
     _mp = _s('KICAD_MIRROR_PADS').strip().lower()
     g['MIRROR_PADS'] = '' if _mp in ('', '0', 'false', 'off', 'no') else _mp
-    # Centre distance in mm up to which a front and a back pad share a via;
-    # 0 = 2 * (via size + clearance) + the pad step (pad pitch, at most the
-    # pads' long half sides), per pair.
-    g['MIRROR_PADS_REACH'] = _f('KICAD_MIRROR_PADS_REACH', 0.0)
     g['NO_SWEEP_PLATED'] = _truthy('KICAD_NO_SWEEP_PLATED')
     g['NO_SOFT_JOINT_BRIDGE'] = _truthy('KICAD_NO_SOFT_JOINT_BRIDGE')
     # #811 collinear merge (default ON, KICAD_MERGE_COLLINEAR=0 ablates).

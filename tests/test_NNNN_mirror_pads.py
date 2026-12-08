@@ -1,30 +1,26 @@
 #!/usr/bin/env python3
-"""Mirror pads: one shared via for a front pad and a back pad of one net.
+"""Mirror pads: a bus through mirrored part pairs.
 
-A pad on the front and a pad on the back that carry the same net and sit
-close to each other need one via between them, whatever their parts are.
-Routed pin by pin, each pad takes its own via.
+Two parts mirrored at the same place, one on the front and one on the back
+(a memory chip pair, say), carry the same bus nets on pins that face each
+other through the board. Routed pin by pin, every pin takes its own via and
+the bus is dense with them.
 
-KICAD_MIRROR_PADS gives every such pair one through via and a stub from each
-pad on its own layer, before the main route. The reach is
-2 * (via size + clearance) + the pads' pitch, centre to centre. Two parts
-mirrored at the same place are a group of pairs: their vias stand in row
-order in two staggered columns on the package centre line, and one straight
-inner track per net joins the groups. After the route, a shared via beside
-a net that is still open leaves the board again.
+KICAD_MIRROR_PADS gives each bus net one through via per mirrored part pair:
+the vias stand in row order in two staggered columns on the package centre
+line, a stub joins each pad to its via on its own layer, and one straight
+inner track per net joins the groups. After the route, a shared via whose
+own net is still open leaves the board again. Loose front and back pads of
+one net are not this stage's: it lays nothing for them.
 
-Fixture 1, single pairs: one two-column part on the front.
-  * PA: a pin of the part and a pad of a two-pad part on the back, one pin
-    pitch to the side;
-  * PB: a pin of the part and a capacitor pad on the back right under it;
-  * PC: a pin of the part and a back pad 6 mm away, which must NOT share;
-  * PE: two small parts back to back beside the board edge; the nearest via
-    site is towards the edge and inside the board's edge clearance.
+Fixture 1, loose pads: one two-column part on the front, with back pads of
+its nets one pin pitch away, right under a pin, 6 mm away and back to back
+beside the board edge. No mirrored part pair: nothing is laid.
 Fixture 2, groups: two mirrored part pairs side by side. Five rows carry
 ten bus nets that run through all four parts; two more rows carry nets whose
-front and back pins face each other at the same place (single pairs).
+front and back pins face each other at the same place (not a bus: no via).
 
-Hostile rules: both fixtures again under board rules far from the router's
+Hostile rules: fixture 2 again under board rules far from the router's
 defaults (clearance 0.25, tracks 0.3, vias 0.9/0.45, copper to edge 1.0 mm),
 declared in the board's project file. Every limit the stage holds must be the
 board's: KiCad's own DRC, under those rules, finds nothing on the laid copper
@@ -94,14 +90,11 @@ def _row(k):
     return (k - (ROWS - 1) / 2) * PITCH
 
 
-def pairs_board(beside=False):
+def pairs_board():
     names = ([f'N{k}' for k in range(2 * ROWS)]
              + ['PA', 'PB', 'PC', 'PE', 'XA', 'XB', 'XC', 'XE', 'XF'])
     ids = {n: 1 + i for i, n in enumerate(names)}
     special = {(0, 2): 'PA', (1, 5): 'PB', (0, 6): 'PC'}     # (column, row) of U1
-    if beside:
-        # The pin after PA carries J1's other net: a second pair beside PA's.
-        special[(0, 3)] = 'XA'
     u1 = []
     for k in range(ROWS):
         for c in (0, 1):
@@ -285,58 +278,15 @@ def _common(r, box, what, errs):
         errs.append(f"{what}: a second pass over the laid copper adds copper ({a})")
 
 
-def check_pairs(r, errs):
-    import mirror_pads as er
-    import mirror_pads as mp
-    pcb, vias, segs = r['pcb'], r['vias'], r['segs']
-    _common(r, BOX1, 'pairs', errs)
-    name = {nid: n.name for nid, n in pcb.nets.items()}
-    ids = {n: nid for nid, n in name.items()}
-    got = sorted(name[v.net_id] for v in vias)
-    if got != ['PA', 'PB', 'PE']:
-        errs.append(f"shared vias on {got}, want one each on PA, PB and PE")
-    if any(name[c.net_id] not in ('PA', 'PB', 'PE') for c in vias + segs):
-        errs.append("copper on a net without a pair in reach (PC is 6 mm apart)")
-    for n in ('PA', 'PB', 'PE'):
-        if _groups(pcb, ids[n]) != 1:
-            errs.append(f"{n}: the front and the back pad are not joined by the shared via alone")
-    if _groups(pcb, ids['PC']) != 2:
-        errs.append("PC: the far pair is joined")
-    reach = 2 * (VIA + CLR) + PITCH
-    for v in vias:
-        own = pcb.pads_by_net[v.net_id]
-        if any(er._pad_dist_pt(p, v.x, v.y) < v.size / 2 - 1e-6 for p in own):
-            errs.append(f"{name[v.net_id]}: the via overlaps a pad of its pair")
-        far = max(math.hypot(p.global_x - v.x, p.global_y - v.y) for p in own)
-        if far > reach + 1e-6:
-            errs.append(f"{name[v.net_id]}: the via is {far:.2f} mm from a pad, reach is {reach:.2f}")
-        # Inward: not beyond the outer end of its part's pad row.
-        if name[v.net_id] in ('PA', 'PB') and abs(v.x - CX) > COL + PAD[0] / 2 - 1e-6:
-            errs.append(f"{name[v.net_id]}: the via is outside its part's pad row (x={v.x})")
-    if any(s.layer not in ('F.Cu', 'B.Cu') for s in segs):
-        errs.append("a stub is on an inner layer")
-    f = r['first']
-    if (f['groups'], f['pairs'], f['vias'], f['stubs'], f['nets']) != (0, 3, 3, 6, 3):
-        errs.append(f"counts: {f}")
-    # Back down: XA stays open beside PA's shared via; that via leaves the
-    # board and the lists to write, the others stay.
-    with contextlib.redirect_stdout(io.StringIO()):
-        nets = [ids[n] for n in ('PA', 'PB', 'PE')]
-        if mp.open_nets(pcb, nets):
-            errs.append(f"open before backing down: {mp.open_nets(pcb, nets)}")
-        out = mp.blockers(pcb, r['cfg'], [ids['XA']])
-        if sorted(name[b['net']] for b in out) != ['PA']:
-            errs.append(f"blockers of XA: {sorted(name[b['net']] for b in out)}, want PA's")
-        mp.remove_bones(pcb, out, vias, segs)
-        left = sorted({name[c.net_id] for c in vias + segs})
-        on_board = sorted({name[c.net_id] for c in pcb.vias + pcb.segments})
-        if left != ['PB', 'PE'] or on_board != ['PB', 'PE']:
-            errs.append(f"after backing down, copper to write on {left}, on the board {on_board}")
-        if [name[n] for n in mp.open_nets(pcb, nets)] != ['PA']:
-            errs.append("PA is not open again after its shared via left")
-        own = mp.blockers(pcb, r['cfg'], [ids['PB']])
-        if sorted(name[b['net']] for b in own) != ['PB']:
-            errs.append("an open net's own shared via is not backed down")
+def check_loose(r, errs):
+    """Loose front and back pads of one net, no mirrored part pair: nothing."""
+    print(f"  {r['log'].splitlines()[0] if r['log'] else '(no log line)'}")
+    if r['vias'] or r['segs']:
+        name = {nid: n.name for nid, n in r['pcb'].nets.items()}
+        errs.append(f"loose pads: copper laid on "
+                    f"{sorted({name[c.net_id] for c in r['vias'] + r['segs']})}")
+    if r['first']['groups'] or r['first']['vias']:
+        errs.append(f"loose pads: counts {r['first']}")
 
 
 def check_groups(r, errs):
@@ -366,16 +316,37 @@ def check_groups(r, errs):
     not_joined = [name[nid] for nid in bus if _groups(pcb, nid) != 1]
     if not_joined:
         errs.append(f"bus nets not joined by the shared vias and trunks alone: {not_joined}")
-    # The facing pins are single pairs: one via each, never two.
+    # The facing pins are not a bus: the stage leaves them to the route.
     data = sorted(nid for nid in name if name[nid][:1] == 'D')
-    if any(sum(1 for v in vias if v.net_id == nid) > 1 for nid in data):
-        errs.append("a pair of facing pins has more than one via")
-    if any(_groups(pcb, nid) != 1 for nid in data
-           if any(v.net_id == nid for v in vias)):
-        errs.append("a pair of facing pins has a via that does not join it")
+    if any(c.net_id in data for c in vias + segs):
+        errs.append("copper laid on a pair of facing pins (not a bus net)")
     f = r['first']
-    if (f['groups'], f['trunks']) != (2, 10) or f['pairs'] != len(data):
+    if (f['groups'], f['trunks']) != (2, 10):
         errs.append(f"counts: {f}")
+
+
+def check_back_down(r, errs):
+    """An open bus net's shared vias, stubs and trunk spans leave the board;
+    the other nets' stay."""
+    import mirror_pads as mp
+    pcb, vias, segs = r['pcb'], r['vias'], r['segs']
+    name = {nid: n.name for nid, n in pcb.nets.items()}
+    ids = {n: nid for nid, n in name.items()}
+    bus = sorted(nid for nid in name if name[nid][:1] in ('A', 'B'))
+    with contextlib.redirect_stdout(io.StringIO()):
+        if mp.open_nets(pcb, bus):
+            errs.append(f"open before backing down: {mp.open_nets(pcb, bus)}")
+        out = mp.blockers(pcb, r['cfg'], [ids['A0']])
+        if {name[b['net']] for b in out} != {'A0'}:
+            errs.append(f"blockers of A0: {sorted(name[b['net']] for b in out)}, want A0's")
+        before = len(vias)
+        mp.remove_bones(pcb, out, vias, segs)
+        if any(c.net_id == ids['A0'] for c in vias + segs + pcb.vias + pcb.segments):
+            errs.append("A0's copper is still on the board or the lists after backing down")
+        if len(vias) != before - 2:
+            errs.append(f"backing down A0 took {before - len(vias)} via(s), want its 2")
+        if [name[n] for n in mp.open_nets(pcb, bus)] != ['A0']:
+            errs.append("A0 is not the only open bus net after its vias left")
 
 
 def _kicad_drc(r):
@@ -414,10 +385,9 @@ def _kicad_drc(r):
 
 
 def check_hostile(d, errs):
-    """Both fixtures under board rules far from the router's defaults."""
+    """The groups fixture under board rules far from the router's defaults."""
     laid = 0
-    for what, text, box in (('hostile pairs', pairs_board(), BOX1),
-                            ('hostile groups', groups_board(), BOX2)):
+    for what, text, box in (('hostile groups', groups_board(), BOX2),):
         r = _run(d, what.replace(' ', '_'), text, q=HOSTILE)
         _common(r, box, what, errs)
         laid += len(r['vias'])
@@ -437,44 +407,6 @@ def check_hostile(d, errs):
             errs.extend(f"{what}: KiCad DRC: {b}" for b in bad[:6])
     if not laid:
         errs.append("hostile rules: no shared via was laid, the check is vacuous")
-
-
-def check_rules(d, r, errs):
-    """Which pads are paired: the reach, and nets that have a zone."""
-    import env_knobs
-    import mirror_pads as mp
-    from kicad_parser import parse_kicad_pcb, Zone
-    p = os.path.join(d, 'beside.kicad_pcb')
-    with open(p, 'w', encoding='utf-8') as f:
-        f.write(pairs_board(beside=True))
-    pcb = parse_kicad_pcb(p)
-    ids = {n.name: nid for nid, n in pcb.nets.items()}
-    nets = [n for n in pcb.nets if n]
-
-    def paired(*zoned):
-        pcb.zones = [Zone(ids[n], n, 'In2.Cu', []) for n in zoned]
-        return sorted(pcb.nets[pf.net_id].name
-                      for _, pf, _, _ in mp.find_pad_pairs(pcb, r['cfg'], nets))
-    for zoned, want, why in (
-            ((), ['PA', 'PB', 'PE', 'XA'], "no zones"),
-            (('PB',), ['PA', 'PE', 'XA'], "a zone net away from any pair joins through its fill"),
-            (('XA',), ['PA', 'PB', 'PE', 'XA'], "a zone net beside another net's pair is paired"),
-            (('XA', 'PA'), ['PB', 'PE'], "two zone nets side by side hem nobody in")):
-        got = paired(*zoned)
-        if got != want:
-            errs.append(f"zones on {list(zoned)}: pairs on {got}, want {want} ({why})")
-    pcb.zones = []
-    top = 2 * (VIA + CLR) + PITCH
-    far = [round(x, 3) for _, _, _, x in mp.find_pad_pairs(pcb, r['cfg'], nets) if x > top + 1e-9]
-    if far:
-        errs.append(f"reach {far} is over two vias at clearance plus the pin pitch ({top:.3f})")
-    env_knobs.MIRROR_PADS_REACH = 7.0
-    try:
-        got = paired()
-    finally:
-        env_knobs.refresh()
-    if 'PC' not in got:
-        errs.append(f"a given reach of 7 mm pairs {got}, without PC (6 mm apart)")
 
 
 def check_restore(r, errs):
@@ -514,25 +446,6 @@ def check_restore(r, errs):
             or state.routed_net_ids != [7] or state.queued_net_ids != {3} or state.reroute_queue
             or (state.successful, state.failed) != (4, 1)):
         errs.append("restore: the routing state differs from the snapshot")
-
-
-def check_stub_legs(errs):
-    """A stub never ends in a leg shorter than the via's radius: such a leg
-    lies inside the via, is dropped as covered copper and leaves the stub's
-    end beside the via's centre (a thin web to KiCad)."""
-    import math
-    import mirror_pads
-    keep = 0.225
-    for v in ((0.02, 0.805), (0.07, 0.755), (0.8, 0.79), (0.6, 0.0), (0.5, 0.5), (0.9, 0.4)):
-        paths = list(mirror_pads._paths((0.0, 0.0), v, keep))
-        if not paths or paths[-1] != [(0.0, 0.0), v]:
-            errs.append(f"stub legs: no direct line to {v}")
-        for pts in paths:
-            legs = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:])]
-            if len(pts) > 2 and min(legs) < keep - 1e-9:
-                errs.append(f"stub legs: a {min(legs):.3f} mm leg to {v}")
-    if len(list(mirror_pads._paths((0.0, 0.0), (0.9, 0.4), keep))) != 3:
-        errs.append("stub legs: the 45 degree bends are gone where both legs are long")
 
 
 def _small_board(d, name, declared):
@@ -586,7 +499,7 @@ def check_join_centres(d, errs):
     pcb, cfg = _small_board(d, 'join', True)
     nid = next(n for n, net in pcb.nets.items() if getattr(net, 'name', None) == 'A')
     vx, vy, r = CX, CY - 2.0, VIA / 2
-    setattr(pcb, mirror_pads._STATE, [{'net': nid, 'kind': 'pair', 'via': (vx, vy, VIA, 0.3),
+    setattr(pcb, mirror_pads._STATE, [{'net': nid, 'kind': 'group', 'via': (vx, vy, VIA, 0.3),
                                        'segs': [], 'pads': []}])
     w = RULES['track']
     inside = Segment(start_x=vx - 3.0, start_y=vy, end_x=vx - 0.1, end_y=vy,
@@ -631,12 +544,11 @@ def main():
         env_knobs.refresh()
         if r1['mode'] != 'plan' or env_knobs.MIRROR_PADS:
             errs.append(f"knob: 'plan' reads as {r1['mode']!r}, unset as {env_knobs.MIRROR_PADS!r}")
-        check_pairs(r1, errs)
+        check_loose(r1, errs)
         check_groups(r2, errs)
         check_hostile(d, errs)
-        check_rules(d, r1, errs)
-        check_restore(r1, errs)
-        check_stub_legs(errs)
+        check_restore(r2, errs)
+        check_back_down(r2, errs)
         check_graze(d, errs)
         check_join_centres(d, errs)
     finally:
