@@ -164,9 +164,10 @@ def _project(q):
             'via_diameter': q['via'], 'via_drill': q['drill']}]}}
 
 
-def _run(d, name, text, value='plan', q=RULES):
+def _run(d, name, text, value='plan', q=RULES, proj=None, **cfg_kw):
     """The prepass as route.py calls it, twice, with the knob at `value` and
-    the route given the board's rules `q`."""
+    the route given the board's rules `q` (project file `proj`, default the
+    plain one), its net classes resolved as route.py resolves them."""
     import env_knobs
     from kicad_parser import parse_kicad_pcb
     from routing_config import GridRouteConfig
@@ -180,12 +181,15 @@ def _run(d, name, text, value='plan', q=RULES):
             f.write(text)
         # The board's own copper-to-edge rule, in its project file.
         with open(os.path.join(d, name + '.kicad_pro'), 'w', encoding='utf-8') as f:
-            json.dump(_project(q), f)
+            json.dump(proj or _project(q), f)
         pcb = parse_kicad_pcb(evidence(p))
+        from list_nets import net_clearance_map_by_id
+        classes = net_clearance_map_by_id(p, {nid: n.name for nid, n in pcb.nets.items()})
         cfg = GridRouteConfig(track_width=q['track'], clearance=q['clearance'],
                               via_size=q['via'], via_drill=q['drill'], grid_step=0.1,
                               # A plane layer follows the back layer in a real run's list.
-                              layers=list(LAYERS) + ['In2.Cu'])
+                              layers=list(LAYERS) + ['In2.Cu'],
+                              net_clearances=classes, **cfg_kw)
         vias, segs, log = [], [], io.StringIO()
         from mirror_pads import mirror_pads_prepass
         nets = [n for n in pcb.nets if n]
@@ -380,13 +384,15 @@ def _kicad_drc(r):
         data = json.load(f)
     # The fixture's own pads (a pad beside the edge) are not this test's subject,
     # and the stage leaves the rest of each net to the route: a via that waits
-    # for its pad is unfinished, not against a rule.
+    # for its pad is unfinished, not against a rule. The laid items are told
+    # apart by uuid: KiCad words its item labels in the user's language.
+    import re
+    ours = set(re.findall(r'[(]uuid "([^"]+)"[)]', ''.join(laid)))
     return [f"{v.get('type')}: {v.get('description')} "
             f"{[i.get('description') for i in v.get('items', [])]}"
             for v in data.get('violations', [])
             if v.get('type') not in ('via_dangling', 'track_dangling')
-            and any(i.get('description', '').startswith(('Track', 'Via'))
-                   for i in v.get('items', []))]
+            and any(i.get('uuid') in ours for i in v.get('items', []))]
 
 
 def check_hostile(d, errs):
@@ -538,6 +544,89 @@ def check_join_centres(d, errs):
         errs.append("join centres: a move nearer another net than the via or the track was kept")
 
 
+def _drc_clean(r, what, errs):
+    bad = _kicad_drc(r)
+    if bad is None:
+        print(f"  [skip] kicad-cli not installed: KiCad's DRC on {what}")
+    else:
+        print(f"  {what}: KiCad DRC, {len(bad)} violation(s) on the laid copper")
+        errs.extend(f"{what}: KiCad DRC: {b}" for b in bad[:6])
+
+
+def check_pair_rules(d, errs):
+    """A net class with a wider clearance on the data nets and a pad with its
+    own clearance: the stage keeps every pair's own clearance, not its net's."""
+    proj = _project(RULES)
+    ns = proj['net_settings']
+    ns['classes'].append(dict(ns['classes'][0], name='Wide', clearance=0.55))
+    ns['netclass_patterns'] = [{'netclass': 'Wide', 'pattern': 'D*'}]
+    # A1's front pad on U1 asks 0.6 mm of everything: A0's and A2's stubs pass it.
+    text = groups_board().replace('\t\t\t(net 2 "A1")', '\t\t\t(net 2 "A1")\n\t\t\t(clearance 0.6)', 1)
+    if '(clearance 0.6)' not in text:
+        errs.append("pair rules: the pad override was not written")
+    r = _run(d, 'pair_rules', text, proj=proj)
+    print(f"  {r['log'].splitlines()[0]}")
+    print(f"  pair rules: {len(r['vias'])} via(s), {len(r['segs'])} segment(s)")
+    if not r['vias']:
+        errs.append("pair rules: no shared via was laid, the check is vacuous")
+    if not any(r['cfg'].get_net_clearance(n) > 0.5 for n in r['pcb'].nets if n):
+        errs.append("pair rules: the Wide class did not reach the config")
+    _drc_clean(r, 'pair rules', errs)
+
+
+def check_plane_layer(d, errs):
+    """An inner layer the run forbids (a plane): no trunk lands on it."""
+    r = _run(d, 'plane', groups_board(), layer_costs=[1.0, -1.0, 1.0, 1.0])
+    on = sorted({s.layer for s in r['segs']} - {'F.Cu', 'B.Cu'})
+    print(f"  plane layer: {len(r['segs'])} segment(s), trunks on {on}")
+    if not r['vias'] or not on:
+        errs.append("plane layer: no trunk was laid, the check is vacuous")
+    if 'In1.Cu' in on:
+        errs.append("plane layer: a trunk is on the forbidden layer In1.Cu")
+
+
+KEEPOUT = (CX - 3.0, CY - 3.0, CX + 3.0, CY + 3.0)
+
+
+def check_keepout(d, errs):
+    """A rule area that forbids vias over one part pair: no via in it, the
+    other pair still gets its vias."""
+    x0, y0, x1, y1 = KEEPOUT
+    zone = ('\t(zone (net 0) (net_name "") (layers "F.Cu" "B.Cu") (uuid "00000000-0000-0000-0000-00000000ab01")'
+            ' (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.25)'
+            ' (keepout (tracks allowed) (vias not_allowed) (pads allowed) (copperpour allowed) (footprints allowed))'
+            ' (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))'
+            f' (polygon (pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))))\n')
+    text = groups_board()
+    i = text.index('\t(gr_rect')
+    r = _run(d, 'keepout', text[:i] + zone + text[i:])
+    inside = [(v.x, v.y) for v in r['vias'] if x0 <= v.x <= x1 and y0 <= v.y <= y1]
+    print(f"  keepout: {len(r['vias'])} via(s), {len(inside)} inside the rule area")
+    if inside:
+        errs.append(f"keepout: via(s) inside the no-via rule area: {inside}")
+    if not any(v.x > x1 for v in r['vias']):
+        errs.append("keepout: the other part pair got no via, the check is vacuous")
+    _drc_clean(r, 'keepout', errs)
+
+
+def check_filled(d, errs):
+    """A filled copper rectangle (no net) on the front layer over one part
+    pair's via sites: no via or front stub of the stage touches it."""
+    x0, y0, x1, y1 = KEEPOUT
+    rect = (f'\t(gr_rect (start {x0 + 2.0} {y0}) (end {x1 - 2.0} {y1})'
+            ' (stroke (width 0.1) (type solid)) (fill yes) (layer "F.Cu"))\n')
+    text = groups_board()
+    i = text.index('\t(gr_rect')
+    r = _run(d, 'filled', text[:i] + rect + text[i:])
+    inside = [(v.x, v.y) for v in r['vias'] if x0 <= v.x <= x1 and y0 <= v.y <= y1]
+    print(f"  filled: {len(r['vias'])} via(s), {len(inside)} at the filled rectangle")
+    if inside:
+        errs.append(f"filled: via(s) in or at the filled copper: {inside}")
+    if not any(v.x > x1 for v in r['vias']):
+        errs.append("filled: the other part pair got no via, the check is vacuous")
+    _drc_clean(r, 'filled', errs)
+
+
 def main():
     d = tempfile.mkdtemp(prefix='t_mirror_pads_')
     errs = []
@@ -552,6 +641,10 @@ def main():
         check_loose(r1, errs)
         check_groups(r2, errs)
         check_hostile(d, errs)
+        check_pair_rules(d, errs)
+        check_plane_layer(d, errs)
+        check_keepout(d, errs)
+        check_filled(d, errs)
         check_restore(r2, errs)
         check_back_down(r2, errs)
         check_graze(d, errs)

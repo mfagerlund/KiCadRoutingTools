@@ -168,6 +168,13 @@ class _Board:
                 pcb_data, getattr(config, 'track_width', None), shipped=True) or 0.0)
         except Exception:
             self.web = 0.0
+        # Every pair is priced by the board's rules through the resolver
+        # (classes of BOTH nets, .kicad_dru layer/scoped/track rules, pad
+        # overrides); the prefilter reaches the widest pair value.
+        self.span = 3.0 + max(0.0, config.max_pair_clearance() - config.clearance)
+
+    def _pad_clr(self, q, net_id, layer, clr, kind):
+        return self.cfg.pad_pair_clearance(q, net_id, layer, base=clr, other_type=kind)
 
     def _hole_need(self, ring_need, extra=0.0, drill=None):
         """Centre distance a new via keeps from other-net copper: the ring
@@ -189,7 +196,7 @@ class _Board:
             m = vr + self.edge
             if x < x0 + m or x > x1 - m or y < y0 + m or y > y1 - m:
                 return False
-        span = 3.0
+        span = self.span
         h2h = cfg.hole_to_hole_clearance
         for q in self.pads:
             hx, hy = _half_extents(q)
@@ -208,7 +215,8 @@ class _Board:
                 continue
             if not any(l in cfg.layers or l == '*.Cu' for l in q.layers):
                 continue
-            need = self._hole_need(vr + clr, self.cfg.via_hole_extra(clr, pad=q), 2 * dr)
+            c = self._pad_clr(q, net_id, None, clr, 'via')
+            need = self._hole_need(vr + c, self.cfg.via_hole_extra(c, pad=q), 2 * dr)
             if _pad_dist_pt(q, x, y) < need - 1e-9:
                 return False
         for v in self.vias + [o for o in self.planned if o[0] == 'via']:
@@ -221,7 +229,8 @@ class _Board:
                 return False
             # Another net's via: ring to ring at clearance, and each drill
             # off the other's ring at the hole floor.
-            if vnet != net_id and d < max(vr + vsize / 2 + clr,
+            if vnet != net_id and d < max(vr + vsize / 2 + self.cfg.pair_clearance(
+                                              net_id, vnet, kind='stack', base=clr),
                                           dr + vsize / 2 + self.hole,
                                           vr + vdrill / 2 + self.hole) - 1e-9:
                 return False
@@ -236,21 +245,28 @@ class _Board:
             if (min(a[0], b[0]) > x + span or max(a[0], b[0]) < x - span
                     or min(a[1], b[1]) > y + span or max(a[1], b[1]) < y - span):
                 continue
-            need = self._hole_need(vr + clr, self.cfg.via_hole_extra(clr), 2 * dr)
+            c = self.cfg.pair_clearance(net_id, snet, layer, base=clr)
+            need = self._hole_need(vr + c, self.cfg.via_hole_extra(c), 2 * dr)
             if _pt_seg(x, y, *a, *b) < need + w / 2 - 1e-9:
                 return False
         return True
 
     def stub_ok(self, net_id, a, b, w, layer, clr, own_pad):
         hw = w / 2
-        span = 3.0 + math.hypot(b[0] - a[0], b[1] - a[1])
+        span = self.span + math.hypot(b[0] - a[0], b[1] - a[1])
         for q in self.pads:
-            if q is own_pad or q.net_id == net_id or not _on_layer(q, layer):
+            if q is own_pad:
                 continue
             hx, hy = _half_extents(q)
             if abs(q.global_x - a[0]) > span + hx or abs(q.global_y - a[1]) > span + hy:
                 continue
-            if _pad_dist_seg(q, a, b) < hw + clr - 1e-9:
+            qd = getattr(q, 'drill', 0) or 0
+            if qd > 0 and q.net_id != net_id and \
+                    _pt_seg(q.global_x, q.global_y, *a, *b) < qd / 2 + self.hole + hw - 1e-9:
+                return False     # a drill (NPTH too) at the board's hole floor
+            if q.net_id == net_id or not _on_layer(q, layer):
+                continue
+            if _pad_dist_seg(q, a, b) < hw + self._pad_clr(q, net_id, layer, clr, 'track') - 1e-9:
                 return False
         for v in self.vias + [o for o in self.planned if o[0] == 'via']:
             vx, vy, vsize, vdrill, vnet = (v.x, v.y, v.size, v.drill, v.net_id) \
@@ -258,7 +274,8 @@ class _Board:
             if vnet == net_id or abs(vx - a[0]) > span or abs(vy - a[1]) > span:
                 continue
             # Ring at clearance, and the drill at the board's hole floor.
-            if _pt_seg(vx, vy, *a, *b) < max(vsize / 2 + clr, vdrill / 2 + self.hole) + hw - 1e-9:
+            cv = self.cfg.pair_clearance(net_id, vnet, layer, base=clr)
+            if _pt_seg(vx, vy, *a, *b) < max(vsize / 2 + cv, vdrill / 2 + self.hole) + hw - 1e-9:
                 return False
         for s in self.segs + [o for o in self.planned if o[0] == 'seg']:
             if isinstance(s, tuple):
@@ -271,7 +288,8 @@ class _Board:
             if (min(c[0], d[0]) > a[0] + span or max(c[0], d[0]) < a[0] - span
                     or min(c[1], d[1]) > a[1] + span or max(c[1], d[1]) < a[1] - span):
                 continue
-            if _seg_seg(a, b, c, d) < hw + sw / 2 + clr - 1e-9:
+            if _seg_seg(a, b, c, d) < hw + sw / 2 + self.cfg.pair_clearance(
+                    net_id, snet, layer, kind='track', base=clr) - 1e-9:
                 return False
         return True
 
@@ -297,7 +315,8 @@ def _layers(config):
     names = list(config.layers)
     front = 'F.Cu' if 'F.Cu' in names else names[0]
     back = 'B.Cu' if 'B.Cu' in names else names[-1]
-    inner = [l for l in names if l not in (front, back)]
+    # The trunk takes a track: a forbidden (plane) layer is out.
+    inner = [l for l in config.routable_layers() if l not in (front, back)]
     return front, back, (inner[0] if inner else None)
 
 
@@ -326,18 +345,55 @@ class _Plan:
         # The real outline (arcs, notches, cut-outs) at the board's own rule.
         self.gate = BoardEdgeGate(pcb_data, max(self.board.edge, laid_copper_edge_clearance(
             pcb_data, config.clearance)))
+        # The copper the board forbids outside the obstacle map: rule-area /
+        # net keep-outs, filled copper graphics and .kicad_dru hole rules,
+        # read by the same gates the other pre-route passes use.
+        from check_drc import FilledCopperGate, HoleRuleGate, copper_keepout_gate
+        self.cfg = config
+        self.ko = copper_keepout_gate(pcb_data)
+        self.filled = FilledCopperGate(pcb_data)
+        self.holes = HoleRuleGate(pcb_data, getattr(config, 'rules', None))
+        self._hv, self._hs = [], []       # planned copper the hole gate reads
+        if self.holes:
+            self.holes.watch(vias=self._hv, segments=self._hs)
         self.bones = []
         self.taken = set()                # id(pad) with a stub
         self.stats = dict.fromkeys(_COUNT, 0)
 
+    def _clr(self, nid, clr):
+        return lambda sh: self.cfg.pair_clearance(nid, sh.net_id, sh.layer, base=clr)
+
     def via_ok(self, nid, x, y, clr, size):
-        return (self.board.via_ok(nid, x, y, clr, size=size)
-                and not self.gate.via_refused(x, y, size[0]))
+        if not (self.board.via_ok(nid, x, y, clr, size=size)
+                and not self.gate.via_refused(x, y, size[0])):
+            return False
+        if self.filled and self.filled.via_hit(x, y, size[0], nid, self._clr(nid, clr)):
+            return False
+        if self.ko or self.holes:
+            from kicad_parser import Via
+            v = Via(x=x, y=y, size=size[0], drill=size[1], layers=['F.Cu', 'B.Cu'], net_id=nid)
+            if self.ko and self.ko(vias=[v]):
+                return False
+            if self.holes:
+                if self.holes.via_why(x, y, size[0], size[1], nid):
+                    return False
+        return True
 
     def path_ok(self, nid, pts, w, layer, clr, pad):
-        return all(not self.gate.segment_refused(*a, *b, w)
-                   and self.board.stub_ok(nid, a, b, w, layer, clr, pad)
-                   for a, b in zip(pts, pts[1:]))
+        for a, b in zip(pts, pts[1:]):
+            if self.gate.segment_refused(*a, *b, w)                     or not self.board.stub_ok(nid, a, b, w, layer, clr, pad):
+                return False
+            if self.filled and self.filled.segment_hit(*a, *b, w, layer, nid,
+                                                       self._clr(nid, clr)):
+                return False
+            if self.ko:
+                from kicad_parser import Segment
+                if self.ko(segments=[Segment(start_x=a[0], start_y=a[1], end_x=b[0],
+                                             end_y=b[1], width=w, layer=layer, net_id=nid)]):
+                    return False
+            if self.holes and self.holes.segment_why(*a, *b, w, layer, nid):
+                return False
+        return True
 
     def bone(self, nid, kind):
         b = {'net': nid, 'kind': kind, 'via': None, 'segs': [], 'pads': []}
@@ -347,10 +403,14 @@ class _Plan:
     def lay_via(self, bone, x, y, size):
         self.board.planned.append(('via', x, y, size[0], size[1], bone['net']))
         bone['via'] = (x, y, size[0], size[1])
+        self._hv.append({'x': x, 'y': y, 'size': size[0], 'drill': size[1],
+                         'net_id': bone['net']})
 
     def lay_path(self, bone, pts, w, layer, pad=None):
         for a, b in zip(pts, pts[1:]):
             self.board.planned.append(('seg', a, b, w, layer, bone['net']))
+            self._hs.append({'start': a, 'end': b, 'width': w, 'layer': layer,
+                             'net_id': bone['net']})
             bone['segs'].append((a, b, w, layer))
         if pad is not None:
             bone['pads'].append(pad)
@@ -360,6 +420,8 @@ class _Plan:
         """A via nothing came to use."""
         x, y, s, d = bone['via']
         self.board.planned.remove(('via', x, y, s, d, bone['net']))
+        self._hv[:] = [v for v in self._hv if (v['x'], v['y'], v['net_id'])
+                       != (x, y, bone['net'])]
         self.bones.remove(bone)
 
 
