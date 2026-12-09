@@ -104,7 +104,9 @@ def _run_oracle(exact_links, cli_links=None):
              kicad_oracle.kicad_unconnected,
              kicad_exact_fill.refill_islands,
              plane_region_connector.route_plane_connection_wide,
-             net_rescue._attempt_edge, kicad_oracle._direct_sliver_weld)
+             net_rescue._attempt_edge, kicad_oracle._direct_sliver_weld,
+             kicad_oracle.kicad_net_clusters)
+    kicad_oracle.kicad_net_clusters = lambda *a, **k: None
     kicad_exact_fill.exact_unconnected = lambda *a, **k: list(exact_links)
     kicad_oracle.kicad_unconnected = \
         lambda *a, **k: None if cli_links is None else list(cli_links)
@@ -131,7 +133,8 @@ def _run_oracle(exact_links, cli_links=None):
         (kicad_exact_fill.exact_unconnected, kicad_oracle.kicad_unconnected,
          kicad_exact_fill.refill_islands,
          plane_region_connector.route_plane_connection_wide,
-         net_rescue._attempt_edge, kicad_oracle._direct_sliver_weld) = saved
+         net_rescue._attempt_edge, kicad_oracle._direct_sliver_weld,
+         kicad_oracle.kicad_net_clusters) = saved
     return out.getvalue()
 
 

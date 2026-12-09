@@ -30,6 +30,7 @@ import tempfile
 import time
 from typing import Dict, List, Optional, Tuple
 
+from kicad_child import is_launch_failure, run_kicad_child
 from kicad_parser import Segment as _Seg, Via as _Via, is_immutable_copper
 
 KICAD_CLI_CANDIDATES = [
@@ -130,9 +131,11 @@ def kicad_cli_version(cli: Optional[str] = None) -> Optional[str]:
         return None
     if cli not in _CLI_VERSION_CACHE:
         try:
-            r = subprocess.run([cli, 'version'], capture_output=True, text=True,
-                               timeout=30)
+            r = run_kicad_child([cli, 'version'], capture_output=True, text=True,
+                                timeout=30)
             m = re.search(r'\d+\.\d+\.\d+', r.stdout or '')
+            if is_launch_failure(r.returncode):
+                return None              # not cached: the next call asks again
             _CLI_VERSION_CACHE[cli] = m.group(0) if m else None
         except Exception:                                    # noqa: BLE001
             _CLI_VERSION_CACHE[cli] = None
@@ -351,11 +354,14 @@ def kicad_unconnected(board_file: str, kicad_cli: str,
     staged, tmpdir = _fast_connectivity_project(board_file)
     t0 = time.monotonic()
     try:
-        r = subprocess.run(
+        r = run_kicad_child(
             [kicad_cli, 'pcb', 'drc', staged, '--format', 'json',
              '-o', out, '--severity-all', '--refill-zones'],
             capture_output=True, text=True, timeout=timeout)
         if r.returncode not in (0, 5):  # 5 = violations exist, still wrote json
+            print(f"  KiCad-oracle recheck: WARNING kicad-cli DRC failed "
+                  f"(rc={r.returncode}) on {os.path.basename(board_file)}; "
+                  f"no oracle answer for this board")
             return None
         with open(out) as f:
             data = json.load(f)
@@ -465,6 +471,245 @@ def _component_points(segs, vias, comp_of_seg, comp_of_via, root,
         stride = len(pts) // max_pts + 1
         pts = pts[::stride]
     return pts
+
+
+# Child script for kicad_net_clusters: KiCad's own connectivity clusters of
+# the named nets, after the same refill kicad-cli DRC does.
+_CLUSTER_SCRIPT = """\
+import json, sys
+import pcbnew
+board = pcbnew.LoadBoard(sys.argv[1])
+if board is None:
+    print("CLUSTERS_FAIL LoadBoard returned None")
+    sys.exit(3)
+names = set(json.load(open(sys.argv[2], encoding='utf-8')))
+pcbnew.ZONE_FILLER(board).Fill(board.Zones())
+board.BuildConnectivity()
+conn = board.GetConnectivity()
+MM = 1e-6
+def pts(it):
+    if it.Type() == pcbnew.PCB_TRACE_T or it.Type() == pcbnew.PCB_ARC_T:
+        ly = board.GetLayerName(it.GetLayer())
+        return [[it.GetStart().x * MM, it.GetStart().y * MM, ly, 'track'],
+                [it.GetEnd().x * MM, it.GetEnd().y * MM, ly, 'track']]
+    if it.Type() == pcbnew.PCB_VIA_T:
+        return [[it.GetPosition().x * MM, it.GetPosition().y * MM, None, 'via']]
+    cu = [l for l in it.GetLayerSet().Seq() if pcbnew.IsCopperLayer(l)]
+    ly = board.GetLayerName(cu[0]) if len(cu) == 1 else None
+    return [[it.GetPosition().x * MM, it.GetPosition().y * MM, ly, 'pad']]
+items = {}
+for it in list(board.GetTracks()) + list(board.GetPads()):
+    nm = it.GetNetname()
+    if nm in names:
+        items[str(it.m_Uuid.AsString())] = (nm, it)
+parent = {k: k for k in items}
+def find(k):
+    while parent[k] != k:
+        parent[k] = parent[parent[k]]
+        k = parent[k]
+    return k
+for k, (nm, it) in items.items():
+    for g in conn.GetConnectedItems(it):
+        g = str(g.m_Uuid.AsString())
+        if g in items:
+            ra, rb = find(k), find(g)
+            if ra != rb:
+                parent[max(ra, rb)] = min(ra, rb)
+out = {}
+groups = {}
+for k, (nm, it) in items.items():
+    groups.setdefault((nm, find(k)), []).extend(pts(it))
+# Zone fill islands: each island joins the cluster of the first (by uuid)
+# item of its net whose copper it touches on that layer; its outline
+# vertices (strided to <= 200) become 'zone' points of that cluster.
+# Islands touching nothing are isolated copper, not part of any open.
+def reach(it, lid):
+    if it.Type() == pcbnew.PCB_PAD_T:
+        return it.GetBoundingRadius()
+    if it.Type() == pcbnew.PCB_VIA_T:
+        return it.GetWidth(lid) // 2
+    return it.GetWidth() // 2
+def on(it, lid):
+    return it.IsOnLayer(lid)
+def anchors(it):
+    if it.Type() == pcbnew.PCB_TRACE_T or it.Type() == pcbnew.PCB_ARC_T:
+        return [it.GetStart(), it.GetEnd()]
+    return [it.GetPosition()]
+by_net = {}
+for k in sorted(items):
+    by_net.setdefault(items[k][0], []).append(k)
+for z in board.Zones():
+    nm = z.GetNetname()
+    if nm not in names or z.GetIsRuleArea():
+        continue
+    for lid in z.GetLayerSet().Seq():
+        if not pcbnew.IsCopperLayer(lid):
+            continue
+        fill = z.GetFilledPolysList(lid)
+        ly = board.GetLayerName(lid)
+        for i in range(fill.OutlineCount()):
+            isl = pcbnew.SHAPE_POLY_SET()
+            isl.AddOutline(fill.COutline(i))
+            owner = None
+            for k in by_net.get(nm, []):
+                it = items[k][1]
+                if not on(it, lid):
+                    continue
+                r = reach(it, lid)
+                if any(isl.Collide(pcbnew.VECTOR2I(a), r) for a in anchors(it)):
+                    owner = k
+                    break
+            if owner is None:
+                continue
+            ol = fill.COutline(i)
+            n = ol.PointCount()
+            step = n // 200 + 1
+            pl = groups.setdefault((nm, find(owner)), [])
+            for j in range(0, n, step):
+                v = ol.CPoint(j)
+                pl.append([v.x * MM, v.y * MM, ly, 'zone'])
+for (nm, _r), ps in groups.items():
+    out.setdefault(nm, []).append(sorted(ps, key=lambda p: (p[0], p[1], p[2] or '', p[3])))
+print("CLUSTERS_JSON " + json.dumps(out))
+"""
+
+_CLUSTERS_MEMO: Dict[Tuple, Optional[Dict]] = {}
+
+
+def kicad_net_clusters(board_file: str, net_names,
+                       timeout: int = 300) -> Optional[Dict]:
+    """{net: [[(x, y, layer|None, kind), ...] per KiCad cluster]} for `net_names`.
+
+    KiCad's own connectivity clusters (pcbnew CONNECTIVITY_DATA, after the
+    same `--refill-zones` fill and staged rules kicad-cli DRC uses), as
+    the track, via and pad points of each. Cluster MEMBERSHIP is a set and
+    does not depend on thread scheduling; only kicad-cli's choice of which
+    member item to name as a link's anchor does (see cli_links_from_clusters).
+    Points are (x, y, layer|None, kind), kind 'track'/'via'/'pad'/'zone';
+    a zone fill island adds its outline vertices to the cluster whose copper
+    it touches, like the exact source's fill-edge anchors.
+    None on any failure (caller keeps the cli links).
+    Memoised on the file's content, like kicad_unconnected."""
+    try:
+        with open(board_file, 'rb') as _bf:
+            key = (hashlib.sha1(_bf.read()).hexdigest(),
+                   tuple(sorted(net_names)))
+    except OSError:
+        return None
+    if key in _CLUSTERS_MEMO:
+        return _CLUSTERS_MEMO[key]
+    try:
+        from kicad_exact_fill import find_kicad_python
+        from kicad_quiet import QUIET_WX_SOURCE
+        from swig_compat import pcbnew_env
+    except Exception:                                        # noqa: BLE001
+        return None
+    kpy = find_kicad_python()
+    if not kpy:
+        return None
+    staged, tmpdir = _fast_connectivity_project(board_file)
+    work = tempfile.mkdtemp(prefix='oracle_clusters_')
+    res = None
+    try:
+        script = os.path.join(work, 'clusters.py')
+        with open(script, 'w', encoding='utf-8') as f:
+            f.write("import sys\n" + QUIET_WX_SOURCE + _CLUSTER_SCRIPT)
+        names_json = os.path.join(work, 'names.json')
+        with open(names_json, 'w', encoding='utf-8') as f:
+            json.dump(sorted(net_names), f)
+        r = run_kicad_child([kpy, script, staged, names_json],
+                            capture_output=True, text=True, timeout=timeout,
+                            env=pcbnew_env())
+        for line in (r.stdout or '').splitlines():
+            if line.startswith('CLUSTERS_JSON '):
+                raw = json.loads(line[len('CLUSTERS_JSON '):])
+                res = {nm: [[tuple(p) for p in c] for c in cl]
+                       for nm, cl in raw.items()}
+    except Exception:                                        # noqa: BLE001
+        res = None
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    if res is not None:
+        if len(_CLUSTERS_MEMO) >= _UNCONNECTED_MEMO_CAP:
+            _CLUSTERS_MEMO.clear()
+        _CLUSTERS_MEMO[key] = res
+    return res
+
+
+def cli_links_from_clusters(cli_links, clusters):
+    """The kicad-cli links of each net, re-derived from KiCad's clusters.
+
+    kicad-cli's connectivity is threaded (#490). On ONE unchanged file it
+    names a different member item as a link's anchor from run to run:
+    measured, one open anchored on two track ends 0.79 mm apart, another
+    once on a track pair and once on a zone outline vertex 125 mm away, and
+    once a zone|zone coincident pair that the union then drops. The #648
+    source union handed those anchors to the repair passes verbatim, so two
+    runs of the same input routed different welds (orbiter: 3 vs 4
+    connections). The opens are a property of the clusters, not of the
+    item KiCad happens to name, so for every net kicad-cli reports, its
+    links are replaced by the minimum spanning tree over KiCad's clusters
+    of that net: edge weight = nearest approach between two clusters
+    (nearest_pair, the exact source's layer-aware anchoring), ties broken
+    by the clusters' sorted points. Same clusters in, same links out,
+    whatever order or anchors kicad-cli produced.
+
+    `clusters` = kicad_net_clusters() output. A net it does not cover, or
+    whose clusters give no spanning edge, keeps kicad-cli's links."""
+    from kicad_exact_fill import nearest_pair
+    out = []
+    by_net = {}
+    for link in cli_links:
+        by_net.setdefault(link[0], []).append(link)
+    for net in sorted(by_net):
+        cl = [c for c in (clusters or {}).get(net, []) if c]
+        if len(cl) < 2:
+            out.extend(by_net[net])
+            continue
+        cl = sorted(cl, key=lambda c: [(p[0], p[1], p[2] or '',
+                                     p[3] if len(p) > 3 else '') for p in c])
+        edges = []
+        for a in range(len(cl)):
+            for b in range(a + 1, len(cl)):
+                pa, pb = nearest_pair(cl[a], cl[b])
+                if pa is None:
+                    continue
+                d = math.hypot(pa[0] - pb[0], pa[1] - pb[1])
+                edges.append((round(d, 9), a, b, pa, pb))
+        edges.sort(key=lambda e: e[:3])
+        parent = list(range(len(cl)))
+
+        def _find(k):
+            while parent[k] != k:
+                parent[k] = parent[parent[k]]
+                k = parent[k]
+            return k
+        mst = []
+        for _d, a, b, pa, pb in edges:
+            ra, rb = _find(a), _find(b)
+            if ra == rb:
+                continue
+            parent[max(ra, rb)] = min(ra, rb)
+            mst.append((net, _cluster_anchor(pa), _cluster_anchor(pb)))
+        if len(mst) != len(cl) - 1:
+            out.extend(by_net[net])
+            continue
+        out.extend(mst)
+    return out
+
+
+def _cluster_anchor(p):
+    """(x, y, layer|None, kind) anchor from a cluster point; a layerless
+    point is a via or a multi-layer pad, which the router stamps on every
+    layer exactly as it does a kicad-cli via anchor. A fill-island vertex
+    keeps kind 'zone' so the zone-end repairs see it as fill."""
+    lay = p[2] if len(p) > 2 else None
+    if len(p) > 3 and p[3] == 'zone':
+        return (round(p[0], 6), round(p[1], 6), lay, 'zone')
+    return (round(p[0], 6), round(p[1], 6), lay,
+            'track' if lay else 'via')
 
 
 def _pad_cluster_rung(pcb_data, net_id, x, y, layer, comps, tol):
@@ -2588,6 +2833,11 @@ def oracle_reconnect(board_file: str, net_names, config,
                         _seen_out648.add(_k)
                         _out648.append(_c)
                 _dropped648 = _added648 = 0
+                _in648 = [l for l in _cli648 if l[0] in names]
+                if _in648:
+                    _cli648 = [l for l in _cli648 if l[0] not in names] + \
+                        cli_links_from_clusters(_in648, kicad_net_clusters(
+                            board_file, {l[0] for l in _in648}))
                 for _net648 in sorted(names):
                     _exn = [l for l in links if l[0] == _net648]
                     _cln = [l for l in _cli648 if l[0] == _net648]
