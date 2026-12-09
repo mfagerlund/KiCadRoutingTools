@@ -606,10 +606,13 @@ def kicad_net_clusters(board_file: str, net_names,
         return None
     kpy = find_kicad_python()
     if not kpy:
+        print("  KiCad-oracle recheck: WARNING no KiCad python for the cluster "
+              "child; kicad-cli anchors kept, run-dependent")
         return None
     staged, tmpdir = _fast_connectivity_project(board_file)
     work = tempfile.mkdtemp(prefix='oracle_clusters_')
     res = None
+    _why = ''
     try:
         script = os.path.join(work, 'clusters.py')
         with open(script, 'w', encoding='utf-8') as f:
@@ -625,12 +628,23 @@ def kicad_net_clusters(board_file: str, net_names,
                 raw = json.loads(line[len('CLUSTERS_JSON '):])
                 res = {nm: [[tuple(p) for p in c] for c in cl]
                        for nm, cl in raw.items()}
-    except Exception:                                        # noqa: BLE001
+        if res is None:
+            _tail = ((r.stdout or '') + (r.stderr or '')).strip()[-200:]
+            _why = f"rc={r.returncode} {_tail}"
+    except Exception as _e:                                  # noqa: BLE001
         res = None
+        _why = f"{type(_e).__name__}: {_e}"
     finally:
         shutil.rmtree(work, ignore_errors=True)
         if tmpdir:
             shutil.rmtree(tmpdir, ignore_errors=True)
+    if res is None:
+        # Loud, not silent: without clusters the caller falls back to
+        # kicad-cli's run-dependent anchors, i.e. the nondeterminism this
+        # source exists to remove.
+        print(f"  KiCad-oracle recheck: WARNING KiCad cluster child failed on "
+              f"{os.path.basename(board_file)} ({_why}); kicad-cli anchors "
+              f"kept for {len(key[1])} net(s), run-dependent")
     if res is not None:
         if len(_CLUSTERS_MEMO) >= _UNCONNECTED_MEMO_CAP:
             _CLUSTERS_MEMO.clear()
@@ -696,6 +710,11 @@ def cli_links_from_clusters(cli_links, clusters):
         if len(mst) != len(cl) - 1:
             out.extend(by_net[net])
             continue
+        if len(mst) != len(by_net[net]):
+            # KiCad's DRC and its clusters disagree on the open count:
+            # diagnostic only (the clusters are the deterministic answer).
+            print(f"  KiCad-oracle recheck: {net}: {len(by_net[net])} kicad-cli "
+                  f"link(s), {len(mst)} from clusters")
         out.extend(mst)
     return out
 
