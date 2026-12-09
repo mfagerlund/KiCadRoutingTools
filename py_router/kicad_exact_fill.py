@@ -41,6 +41,7 @@ import time
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import kicad_locate
+from kicad_child import is_launch_failure, run_kicad_child
 from kicad_quiet import QUIET_WX_SOURCE
 from swig_compat import patch_swig_iterators as _patch_swig_iterators, pcbnew_env
 
@@ -258,6 +259,7 @@ def find_kicad_python() -> Optional[str]:
     if _KICAD_PYTHON_MEMO:
         return _KICAD_PYTHON_MEMO[0]
     found = None
+    launch_failed = False
     for cand in kicad_python_candidates():
         # The free settle: this IS the running interpreter and pcbnew is
         # already imported, so no probe can tell us anything new. Requires
@@ -270,13 +272,18 @@ def find_kicad_python() -> Optional[str]:
         if not os.path.isfile(cand):
             continue
         try:
-            if subprocess.run([cand, '-c', 'import pcbnew'], capture_output=True, timeout=120,
-                              env=pcbnew_env()).returncode == 0:
+            _rc = run_kicad_child([cand, '-c', 'import pcbnew'], capture_output=True,
+                                  timeout=120, env=pcbnew_env()).returncode
+            if _rc == 0:
                 found = cand
                 break
+            launch_failed = launch_failed or is_launch_failure(_rc)
         except Exception:
             continue
-    _KICAD_PYTHON_MEMO.append(found)
+    # A candidate that could not even START says nothing about pcbnew: leave
+    # the answer unmemoised so the next call probes again.
+    if found is not None or not launch_failed:
+        _KICAD_PYTHON_MEMO.append(found)
     return found
 
 
@@ -632,14 +639,17 @@ def refill_islands_ex(board_file: str, timeout: int = EXACT_FILL_TIMEOUT,
         filled = os.path.join(tmpdir, stem + '_filled.kicad_pcb')
         # 3rd arg: py_router dir, so the script can import kicad_exact_fill
         # for the net re-pin (LoadBoard flips netcodes over stale fills).
-        r = subprocess.run([kpy, script, staged, filled,
-                            os.path.dirname(os.path.abspath(__file__))],
-                           capture_output=True, text=True, timeout=timeout, env=pcbnew_env())
+        r = run_kicad_child([kpy, script, staged, filled,
+                             os.path.dirname(os.path.abspath(__file__))],
+                            capture_output=True, text=True, timeout=timeout, env=pcbnew_env())
         if 'REFILL_OK' not in (r.stdout or '') or not os.path.isfile(filled):
             _why = (r.stderr or '').strip()[-200:]
             if verbose:
                 print(f"  (exact-fill refill failed: rc={r.returncode} {_why})")
-            if _mk is not None:
+            # A child that never launched is a fact about the machine at
+            # that instant, not about these board bytes: not memoised, so
+            # the next call tries again.
+            if _mk is not None and not is_launch_failure(r.returncode):
                 if len(_REFILL_FAILED) >= _REFILL_MEMO_CAP:
                     _REFILL_FAILED.clear()
                 _REFILL_FAILED.add(_mk)
@@ -733,9 +743,9 @@ def write_filled_board(board_file: str, dst_file: str,
         with open(script, 'w') as f:
             f.write(_REFILL_SCRIPT)
         filled = os.path.join(tmpdir, stem + '_filled.kicad_pcb')
-        r = subprocess.run([kpy, script, staged, filled,
-                            os.path.dirname(os.path.abspath(__file__))],
-                           capture_output=True, text=True, timeout=timeout, env=pcbnew_env())
+        r = run_kicad_child([kpy, script, staged, filled,
+                             os.path.dirname(os.path.abspath(__file__))],
+                            capture_output=True, text=True, timeout=timeout, env=pcbnew_env())
         if 'REFILL_OK' not in (r.stdout or '') or not os.path.isfile(filled):
             _why = (r.stderr or '').strip()[-200:]
             if verbose:

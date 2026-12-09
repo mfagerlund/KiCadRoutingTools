@@ -278,9 +278,10 @@ def kicad_loads_dru(text: str, board_path: Optional[str] = None,
             fh.write(text.rstrip('\n') + '\n' + rule + '\n')
         out = os.path.join(tmp, 'drc.json')
         try:
-            r = subprocess.run([cli, 'pcb', 'drc', '--format', 'json', '--units', 'mm',
-                                '--severity-all', '--output', out, board],
-                               capture_output=True, text=True, timeout=timeout)
+            from kicad_child import run_kicad_child
+            r = run_kicad_child([cli, 'pcb', 'drc', '--format', 'json', '--units', 'mm',
+                                 '--severity-all', '--output', out, board],
+                                capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return {'loaded': None, 'why': f'kicad-cli timed out after {timeout:g} s'}
         report = _read_json(out)
