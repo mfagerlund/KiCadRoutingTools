@@ -271,13 +271,58 @@ def part_c():
         pa.apertures_by_net(b7)
         check('a reshaped opening rebuilds', calls[0] == n + 4)
         check('-0.0 and 0.0 key apart', pa._freeze(-0.0) != pa._freeze(0.0))
+        # Mutation AFTER keying: the stored key is a frozen image, so moving a
+        # pad of an already-indexed board in place, then missing the identity
+        # memo (a replaced container), must rebuild, not reuse the old key.
+        # (b3's moved-pad content is cached, so the right answer may come
+        # from there; what matters is that it is the moved board's answer.)
+        b8 = build()
+        check('unmoved board: net 7 only', sorted(pa.apertures_by_net(b8)) == [7])
+        b8.footprints['H1'].pads[1].global_x = 1.5
+        b8.segments = list(b8.segments)
+        i8 = pa.apertures_by_net(b8)
+        check('an in-place pad move after keying is seen', sorted(i8) == [7, 8], str(sorted(i8)))
     finally:
         pa.aperture_nets = real
+
+
+def part_d():
+    """A footprint's net-tie groups are part of the content key:
+    `graphic_own_pad_nets` lifts the footprint's own copper for every net of a
+    tie group it touches, so two boards alike but for the tie must not share
+    an index (they did: the key held only the pads)."""
+    print('D. net-tie groups in the content key')
+    from kicad_parser import Segment
+
+    def build(ties):
+        p1 = make_pad(7, 0.0, 0.0, num='1', ref='F', size_x=0.6, size_y=0.6, layers=('F.Cu',))
+        p2 = make_pad(8, 10.0, 0.0, num='2', ref='F', size_x=0.6, size_y=0.6, layers=('F.Cu',))
+        fp = types.SimpleNamespace(pads=[p1, p2], net_tie_groups=ties)
+        seg = Segment(start_x=0.0, start_y=0.0, end_x=2.0, end_y=0.0, width=0.2,
+                      layer='F.Cu', net_id=0, graphic=True)
+        seg.owner_ref = 'F'
+        sq = [(0.8, -0.2), (1.2, -0.2), (1.2, 0.2), (0.8, 0.2)]
+        hole = make_pad(net_id=0, x=1.0, y=0.0, shape='custom', size_x=0.4, size_y=0.4,
+                        ref='F', layers=('F.Paste',), polygons=[sq])
+        ap = pa.PasteAperture(owner_ref='F', layer='F.Paste', source='paste_only_pad',
+                              shape_pad=hole, bounds=pa._pad_bounds(hole))
+        return board([ap], {'F': fp}, [seg])
+
+    pa._CONTENT_INDEX.clear()
+    plain = sorted(pa.apertures_by_net(build([])))
+    tied = sorted(pa.apertures_by_net(build([['1', '2']])))
+    pa._CONTENT_INDEX.clear()
+    cold = sorted(pa.apertures_by_net(build([['1', '2']])))
+    check('without the tie the opening concerns net 7 only', plain == [7], str(plain))
+    check('the tie adds its partner net, cold', cold == [7, 8], str(cold))
+    check('a tie-only difference does not reuse the untied index', tied == cold,
+          f'{tied} vs cold {cold}')
 
 
 if __name__ == '__main__':
     part_a()
     part_b()
     part_c()
+    part_d()
     print('\nFAILED: ' + ', '.join(failures) if failures else '\nall ok')
     sys.exit(1 if failures else 0)

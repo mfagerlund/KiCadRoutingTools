@@ -815,7 +815,9 @@ def _content_key(objs):
     cannot be imaged exactly (then there is no content memo, only a rebuild).
 
     - every aperture, whole (shape pad included);
-    - every footprint's pads, whole, by footprint key;
+    - every footprint's pads, whole, and its net-tie pad groups, by
+      footprint key (`check_drc.graphic_own_pad_nets` lifts a footprint's
+      own copper for every net of a tie group it touches);
     - the graphic segments, whole and in order, with a marker wherever a
       non-graphic segment interrupts them: `graphic_copper_shapes` ends a
       chain there, so the run structure is part of the geometry.
@@ -823,7 +825,8 @@ def _content_key(objs):
     aps, segs, fps = objs
     try:
         k_aps = tuple(_freeze(ap) for ap in aps)
-        k_fps = tuple((ref, _freeze(getattr(fp, 'pads', None) or []))
+        k_fps = tuple((ref, _freeze(getattr(fp, 'pads', None) or []),
+                       _freeze(getattr(fp, 'net_tie_groups', None) or []))
                       for ref, fp in fps.items())
         k_segs = []
         gap = False
