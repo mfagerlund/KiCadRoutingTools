@@ -224,6 +224,11 @@ LANE_COST = 5.0  # a step off the lane costs 1 + this many steps on it
 LANE_FREE = 0.2  # mm - within this of the lane, on its layer, a cell is free (a bus: half the bus's width, where wider)
 LANE_RAMP = 1.0  # mm - the price rises over this to the full one
 
+# Mirror pads (mirror_pads.py, route.py --mirror-pads): parts mirrored on the
+# other face share through vias and an inner trunk per bus net. '' = off;
+# KICAD_MIRROR_PADS overrides, --mirror-pads overrides both.
+MIRROR_PADS = ''
+
 # Guide corridor - route selected nets through a user-drawn polyline (issue #7)
 GUIDE_CORRIDOR_ENABLED = False
 GUIDE_CORRIDOR_LAYER = "User.1"  # User layer the guide polyline is drawn on

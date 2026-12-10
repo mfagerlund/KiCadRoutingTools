@@ -27,12 +27,29 @@ Every via, stub and trunk span is tested against the board's own rules,
 the board edge included, and dropped when it does not hold; what is dropped
 is left to the router.
 
-`KICAD_MIRROR_PADS=plan` lays the shared vias and routes nothing.
+Switch: route.py --mirror-pads [on|plan|off] (batch_route(mirror_pads=...)),
+else KICAD_MIRROR_PADS, else routing_defaults.MIRROR_PADS (off). `plan` lays
+the shared vias and routes nothing.
 
 Trunk layer: per trunk span, the routable inner layer (never a forbidden or
 plane layer) with the least copper along the span that holds it.
 """
 import math
+import os
+
+MODES = ('on', 'plan', 'off')
+
+
+def set_mode(mode):
+    """The run's mode from --mirror-pads: set process-wide through
+    KICAD_MIRROR_PADS, so nested routes and subprocesses read the same."""
+    mode = (mode or 'off').strip().lower()
+    if mode not in MODES:
+        raise ValueError(f'--mirror-pads {mode!r}: one of {", ".join(MODES)}')
+    os.environ['KICAD_MIRROR_PADS'] = mode
+    import env_knobs
+    env_knobs.refresh()
+    return env_knobs.MIRROR_PADS
 
 
 # ---- geometry -------------------------------------------------------------

@@ -2970,7 +2970,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # step of a chain leaves its disclosure-only end-of-run passes
                 # to the next route step that runs without it. Outermost run
                 # only; both fronts (the Route tab's "Defer audits" box).
-                defer_audits: bool = False) -> Tuple[int, int, float]:
+                defer_audits: bool = False,
+                # --mirror-pads (mirror_pads.py): shared vias, stubs and an
+                # inner trunk for the bus nets of parts mirrored front/back.
+                # 'on', 'plan' (lay them, route nothing) or 'off'; None ->
+                # KICAD_MIRROR_PADS, else routing_defaults.MIRROR_PADS.
+                mirror_pads: Optional[str] = None) -> Tuple[int, int, float]:
     """
     Route single-ended nets using the Rust router.
 
@@ -3038,6 +3043,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         If return_results=False: (successful_count, failed_count, total_time)
         If return_results=True: (successful_count, failed_count, total_time, results_data)
     """
+    if mirror_pads is not None:
+        # Process-wide, as KICAD_MIRROR_PADS is: the run's nested routes and
+        # its subprocesses see the same mode as the run itself.
+        from mirror_pads import set_mode as _mirror_set_mode
+        _mirror_set_mode(mirror_pads)
     # Snapshot of THIS call's parameters, taken before any body code runs:
     # the end-of-run reconciliation self-invocation forwards every parameter
     # verbatim (only overriding the self-referential ones) so a rescue pass
@@ -4518,7 +4528,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         mirror_pads_prepass(pcb_data, config, _mirror_pad_nets,
                             all_swap_vias, all_swap_segments, verbose=verbose)
         if env_knobs.MIRROR_PADS == 'plan':
-            print("  KICAD_MIRROR_PADS=plan: the shared vias are laid and nothing is routed")
+            print("  --mirror-pads plan: the shared vias are laid and nothing is routed")
             del net_ids[:]
     total_routes = len(single_ended_nets)
 
@@ -11648,6 +11658,12 @@ For differential pair routing, use route_diff.py:
                         help=f"Max endpoint distance to form bus in mm (default: {defaults.BUS_DETECTION_RADIUS})")
     parser.add_argument("--bus-min-nets", type=int, default=defaults.BUS_MIN_NETS,
                         help=f"Minimum nets to form a bus group (default: {defaults.BUS_MIN_NETS})")
+    parser.add_argument("--mirror-pads", nargs='?', const='on', default=None,
+                        choices=['on', 'plan', 'off'],
+                        help="Shared through vias, stubs and an inner trunk for the bus nets of parts "
+                             "mirrored front/back (mirror_pads.py); 'plan' lays them and routes nothing "
+                             "(default: KICAD_MIRROR_PADS, else "
+                             f"{defaults.MIRROR_PADS or 'off'})")
     parser.add_argument("--guide-corridor", action="store_true",
                         help="Steer routed nets along a guide polyline drawn on a User layer (issue #7)")
     parser.add_argument("--guide-corridor-layer", type=str, default=defaults.GUIDE_CORRIDOR_LAYER,
@@ -12449,6 +12465,7 @@ For differential pair routing, use route_diff.py:
                 bus_enabled=args.bus,
                 bus_detection_radius=args.bus_detection_radius,
                 bus_min_nets=args.bus_min_nets,
+                mirror_pads=args.mirror_pads,
                 guide_corridor_enabled=args.guide_corridor,
                 guide_corridor_layer=args.guide_corridor_layer,
                 guide_corridor_spacing=args.guide_corridor_spacing,

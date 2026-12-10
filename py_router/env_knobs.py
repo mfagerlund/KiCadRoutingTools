@@ -385,7 +385,11 @@ def refresh() -> None:
     # Mirror pads (opt-in, mirror_pads.py): the bus nets of a part mirrored
     # by a part on the other face get shared vias, stubs and an inner trunk
     # before the main route; `plan` lays them and routes nothing.
+    # Unset: routing_defaults.MIRROR_PADS; route.py --mirror-pads sets it.
     _mp = _s('KICAD_MIRROR_PADS').strip().lower()
+    if 'KICAD_MIRROR_PADS' not in os.environ:
+        import routing_defaults as _rd
+        _mp = (_rd.MIRROR_PADS or '').strip().lower()
     g['MIRROR_PADS'] = '' if _mp in ('', '0', 'false', 'off', 'no') else _mp
     g['NO_SWEEP_PLATED'] = _truthy('KICAD_NO_SWEEP_PLATED')
     g['NO_SOFT_JOINT_BRIDGE'] = _truthy('KICAD_NO_SOFT_JOINT_BRIDGE')

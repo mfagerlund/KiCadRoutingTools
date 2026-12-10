@@ -644,6 +644,45 @@ def check_filled(d, errs):
     _drc_clean(r, 'filled', errs)
 
 
+def check_switch(d, errs):
+    """route.py --mirror-pads beats KICAD_MIRROR_PADS, which beats
+    routing_defaults.MIRROR_PADS (off): `--mirror-pads plan` with the knob
+    off lays the shared vias from the command line; set_mode('off') turns a
+    knob of 'plan' off; nothing set reads as off."""
+    import env_knobs
+    import mirror_pads
+    import routing_defaults
+    old = os.environ.get(KNOB)
+    try:
+        if routing_defaults.MIRROR_PADS:
+            errs.append(f"switch: routing_defaults.MIRROR_PADS is {routing_defaults.MIRROR_PADS!r}, not off")
+        os.environ[KNOB] = 'plan'
+        if mirror_pads.set_mode('off') or env_knobs.MIRROR_PADS:
+            errs.append("switch: --mirror-pads off left a knob of 'plan' on")
+        p = os.path.join(d, 'cli.kicad_pcb')
+        with open(p, 'w', encoding='utf-8') as f:
+            f.write(groups_board())
+        with open(os.path.join(d, 'cli.kicad_pro'), 'w', encoding='utf-8') as f:
+            json.dump(_project(RULES), f)
+        out = os.path.join(d, 'cli_out.kicad_pcb')
+        env = dict(os.environ, **{KNOB: 'off'})
+        cp = subprocess.run([sys.executable, '-X', 'utf8', os.path.join(ROOT, 'py_router', 'route.py'),
+                             p, out, '--mirror-pads', 'plan', '--layers', *LAYERS],
+                            capture_output=True, text=True, encoding='utf-8', errors='replace',
+                            env=env, timeout=600, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        laid = open(out, encoding='utf-8').read().count('(via') if os.path.exists(out) else 0
+        print(f"  switch: --mirror-pads plan over the knob off: exit {cp.returncode}, {laid} via(s)")
+        if cp.returncode != 0 or laid == 0 or 'nothing is routed' not in cp.stdout:
+            errs.append(f"switch: --mirror-pads plan laid {laid} via(s), exit {cp.returncode}: "
+                        f"{(cp.stdout + cp.stderr)[-400:]}")
+    finally:
+        if old is None:
+            os.environ.pop(KNOB, None)
+        else:
+            os.environ[KNOB] = old
+        env_knobs.refresh()
+
+
 def main():
     d = tempfile.mkdtemp(prefix='t_mirror_pads_')
     errs = []
@@ -667,6 +706,7 @@ def main():
         check_back_down(r2, errs)
         check_graze(d, errs)
         check_join_centres(d, errs)
+        check_switch(d, errs)
     finally:
         shutil.rmtree(d, ignore_errors=True)
     for e in errs:
