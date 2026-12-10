@@ -7523,9 +7523,13 @@ def fanout_drc_grazes(out_path, clearance, input_copper, net_classes=False,
     with contextlib.redirect_stdout(io.StringIO()):   # keep JSON_SUMMARY clean
         # check_sizes=False: graded at --clearance (#130); the #176 fab-width
         # floor is a separate concern and would change `total`'s meaning.
+        # check_via_in_paste=False: its rows are all `via-in-paste`, dropped
+        # below, and resolving the paste openings per net was nearly all of
+        # this call's time on boards with large custom openings.
         rows = run_drc(out_path, clearance=clearance, quiet=True, max_print=0,
                        check_sizes=False, pcb_data=pcb,
-                       net_clearances=net_clearances)
+                       net_clearances=net_clearances,
+                       check_via_in_paste=False)
     # #962: via-in-paste rows (and their accepted protected/inherited twins)
     # are a fab-protection finding, not a clearance graze; a fanout's own
     # stamped via-in-pad would otherwise inflate `total`. #995: an accepted
@@ -7575,7 +7579,8 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
             severity_overrides: Optional[Dict[str, str]] = None,
             within_margin: Optional[dict] = None,
             not_graded: Optional[list] = None,
-            pattern_accounting: Optional[dict] = None):
+            pattern_accounting: Optional[dict] = None,
+            check_via_in_paste: bool = True):
     """Run DRC checks on the PCB file.
 
     Args:
@@ -7646,6 +7651,11 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
             and ``nets_selected`` (how many nets the patterns select). The
             CLI exits 2 on either a no-net pattern or 0 nets selected; the
             return value does not change. None (default) keeps nothing.
+        check_via_in_paste: False skips the #962 via-in-paste pass, for an
+            in-process caller that drops every row it makes (all of them are
+            `via-in-paste`, accepted or not). The pass resolves which paste
+            openings concern each net, which on a board with large custom
+            openings is most of the run. True (default) runs it.
     """
     if within_margin is not None:
         # Set for this call only, as clearance_margin_mm below is.
@@ -10055,8 +10065,9 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                            and getattr(via, 'via_type', 'through') == 'through' else {}),
                     })
 
-    _via_in_paste_pass(pcb_data, matching_via_nets, _baseline_pd, violations,
-                       _accepted_edge, quiet)
+    if check_via_in_paste:
+        _via_in_paste_pass(pcb_data, matching_via_nets, _baseline_pd, violations,
+                           _accepted_edge, quiet)
     _keepout_pass(pcb_data, routing_layers, matching_net_ids, _baseline_pd,
                   violations, _accepted_edge,
                   _grade_tol(clearance, clearance_margin), quiet)
