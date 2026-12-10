@@ -853,8 +853,13 @@ def escape_reserve_prepass(pcb_data, config, net_ids, net_clearances=None,
     # A power-like net with no pour has no plane to drop into: its pins route
     # like signals, and a reservation it fails to use only blocks neighbours.
     # Exception: a pin walled in by its row neighbours keeps its reservation.
+    # Power-like = named so, or declared a power net by the run (--power-nets
+    # sets config.power_net_widths before this prepass): names alone miss
+    # rails like P2.5V or RAIL_A that the board itself calls power.
+    declared = set(getattr(config, 'power_net_widths', None) or {})
     weak = {n for n in net_ids
-            if n not in zones and POWER_NAME.match(names.get(n) or '')}
+            if n not in zones and (n in declared
+                                   or POWER_NAME.match(names.get(n) or ''))}
     nozone = sorted({names.get(n) or '' for n in weak})
     fines = _fine_pins(pcb_data, config, [n for n in net_ids if n not in weak],
                        st.by_fp)
