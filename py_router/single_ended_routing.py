@@ -4351,13 +4351,69 @@ def _rung_search_pair(config, pcb_data):
     return pair
 
 
-def _edge_span_mm(sources, targets, grid_step):
-    """Min source->target span (mm): a cheap 'is this a short escape vs a trunk' proxy."""
+def _edge_span_loop(sources, targets):
     best = float('inf')
     for s in sources:
         for t in targets:
             best = min(best, math.hypot(s[0] - t[0], s[1] - t[1]))
-    return best * grid_step
+    return best
+
+
+#: Below this many source x target pairs the plain loop is faster than numpy.
+_EDGE_SPAN_VECTOR_MIN = 256
+#: Pairs per numpy block, so a pour-sized terminal set never builds an S x T
+#: array in one piece.
+_EDGE_SPAN_BLOCK = 1 << 20
+
+
+def _edge_span_min(sources, targets):
+    """min over pairs of math.hypot(s - t), bit-identical to the plain loop.
+
+    numpy NOMINATES the pairs: squared distance dx*dx + dy*dy over the same
+    float differences the loop takes, with no cancellation (two non-negative
+    terms), so it is within a few ulps of the true square. Every pair whose
+    square lies within a relative 1e-9 of the minimum is then re-measured with
+    math.hypot, and the smallest of those is the answer. hypot is accurate to
+    an ulp, so a pair outside that band cannot round below a pair inside it,
+    and ties between different pairs (3,4 vs 5,0) all reach the scalar. Pour
+    terminal sets made the loop quadratic: g474_power_charger spent 22% of its
+    route here."""
+    if not isinstance(sources, (list, tuple)):
+        sources = list(sources)
+    if not isinstance(targets, (list, tuple)):
+        targets = list(targets)
+    S, T = len(sources), len(targets)
+    if S * T < _EDGE_SPAN_VECTOR_MIN:
+        return _edge_span_loop(sources, targets)
+    sa = np.array([(s[0], s[1]) for s in sources], dtype=np.float64)
+    ta = np.array([(t[0], t[1]) for t in targets], dtype=np.float64)
+    if not (np.isfinite(sa).all() and np.isfinite(ta).all()):
+        return _edge_span_loop(sources, targets)   # inf/nan: the loop's own min() order
+    if np.abs(sa).max() > 2.0 ** 52 or np.abs(ta).max() > 2.0 ** 52:
+        return _edge_span_loop(sources, targets)   # ints past float precision
+    tx, ty = ta[:, 0], ta[:, 1]
+    rows = max(1, _EDGE_SPAN_BLOCK // T)
+    d2 = np.empty(S)
+    for a in range(0, S, rows):
+        dx = sa[a:a + rows, 0, None] - tx[None, :]
+        dy = sa[a:a + rows, 1, None] - ty[None, :]
+        d2[a:a + rows] = (dx * dx + dy * dy).min(axis=1)
+    m = float(d2.min())
+    band = m * (1 + 1e-9) + 1e-300
+    best = float('inf')
+    for i in np.nonzero(d2 <= band)[0]:
+        sx, sy = sources[i][0], sources[i][1]
+        dx = sa[i, 0] - tx
+        dy = sa[i, 1] - ty
+        for j in np.nonzero(dx * dx + dy * dy <= band)[0]:
+            t = targets[j]
+            best = min(best, math.hypot(sx - t[0], sy - t[1]))
+    return best
+
+
+def _edge_span_mm(sources, targets, grid_step):
+    """Min source->target span (mm): a cheap 'is this a short escape vs a trunk' proxy."""
+    return _edge_span_min(sources, targets) * grid_step
 
 
 def _place_shrunk_via_in_pad(pad_obj, obstacles, config, pcb_data, net_id,
