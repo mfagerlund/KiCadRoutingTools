@@ -8,6 +8,7 @@ from typing import List, Optional, Tuple, Dict, FrozenSet
 from dataclasses import dataclass, field
 
 from routing_constants import FORBIDDEN_LAYER_COST
+import fab_tiers as _ft
 
 # Cost knobs (proximity costs, via_cost, attraction bonuses) are calibrated at
 # this grid step: GridRouteConfig.cell_cost / via_cost_units scale them so the
@@ -764,7 +765,23 @@ class GridRouteConfig:
         (#2018 follow-up): the new via's hole is held that far off the copper,
         and the new via's copper that far off another via's hole, so a
         ring-short rung is placed only where it is clean."""
-        out = _board_hole_floor(self, clearance, other_via)
+        # Hot path (once per obstacle in every map build): inline, one module
+        # read; no call unless the board policy and a pair are installed.
+        pair = _ft._VIA_HOLE_CLEARANCE
+        if pair is None or _ft._ESCALATION != 'board':
+            out = 0.0
+        else:
+            hc = pair[0] - clearance
+            out = hc - (self.via_size - self.via_drill) * 0.5
+            if other_via is not None:
+                drill = getattr(other_via, 'drill', 0.0) or 0.0
+                if drill > 0:
+                    size = getattr(other_via, 'size', 0.0) or self.via_size
+                    o = hc - (size - drill) * 0.5
+                    if o > out:
+                        out = o
+            if out < 0.0:
+                out = 0.0
         if self.hole_rules is None:
             return out
         from hole_rule_routing import via_hole_extra
@@ -1506,31 +1523,3 @@ class GridCoord:
             hi = hi_n - k + math.ceil(hi_a - b)
         return lo, hi
 
-
-_FAB_TIERS = None
-
-
-def _board_hole_floor(config, clearance: float, other_via=None) -> float:
-    """The mm the board's own hole clearance adds to a NEW via's keep-out
-    under ``--escalation board`` (`fab_tiers.board_hole_floor`; see
-    `GridRouteConfig.via_hole_extra`): 0.0 under any other policy, with no
-    clearance pair installed, or where the ring round the drill holds it.
-
-    Called once per obstacle in every map build, so it reads the installed
-    pair straight off `fab_tiers` rather than importing per call."""
-    global _FAB_TIERS
-    ft = _FAB_TIERS
-    if ft is None:
-        import fab_tiers as ft
-        _FAB_TIERS = ft
-    pair = ft._VIA_HOLE_CLEARANCE
-    if not pair or ft._ESCALATION != 'board':
-        return 0.0
-    hc = pair[0]
-    out = config.via_drill / 2.0 + hc - config.via_size / 2.0 - clearance
-    if other_via is not None:
-        drill = getattr(other_via, 'drill', 0.0) or 0.0
-        if drill > 0:
-            size = getattr(other_via, 'size', 0.0) or config.via_size
-            out = max(out, drill / 2.0 + hc - size / 2.0 - clearance)
-    return out if out > 0.0 else 0.0
