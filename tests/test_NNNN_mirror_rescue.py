@@ -37,6 +37,12 @@ defaults (clearance 0.25, tracks 0.3, vias 0.9/0.45, copper to edge 1.0 mm),
 declared in the board's project file. Every limit the stage holds must be the
 board's: KiCad's own DRC, under those rules, finds nothing on the laid copper
 (skipped without kicad-cli).
+
+Via in pad: when the run allows a via in a pad (route.py
+--same-net-pad-clearance -1, or the knob at 'vip') and the front and back
+pads of a pair both hold the whole via ring, the shared via sits in the pads
+with no stub. Off by default, never under a same-net pad clearance, and the
+stub path when the pads overlap too little.
 """
 import contextlib
 import io
@@ -179,7 +185,7 @@ def _project(q):
             'via_diameter': q['via'], 'via_drill': q['drill']}]}}
 
 
-def _run(d, name, text, value='1', q=RULES):
+def _run(d, name, text, value='1', q=RULES, extra=None):
     """The shared vias laid as the rescue lays them, twice, with the knob
     at `value` and the route given the board's rules `q`."""
     import env_knobs
@@ -200,7 +206,7 @@ def _run(d, name, text, value='1', q=RULES):
         cfg = GridRouteConfig(track_width=q['track'], clearance=q['clearance'],
                               via_size=q['via'], via_drill=q['drill'], grid_step=0.1,
                               # A plane layer follows the back layer in a real run's list.
-                              layers=list(LAYERS) + ['In2.Cu'])
+                              layers=list(LAYERS) + ['In2.Cu'], **(extra or {}))
         vias, segs, log = [], [], io.StringIO()
         from mirror_pads import lay_mirror_vias
         nets = [n for n in pcb.nets if n]
@@ -786,6 +792,59 @@ def check_identity(d, errs):
         errs.append("identity: knob on and off give different files on a closed board")
 
 
+def vip_board(offset):
+    """A 1.2 mm square front pad of net V and a back pad of the same size
+    `offset` mm to its right, each beside a pad of another net."""
+    big = (1.2, 1.2)
+    body = _fp('U1', CX, CY, [_smd('1', 0.0, 0.0, 1, 'V', 'F.Cu', big),
+                              _smd('2', 0.0, 2.0, 2, 'W', 'F.Cu', big)], 'F.Cu')
+    body += _fp('U2', CX + offset, CY, [_smd('1', 0.0, 0.0, 1, 'V', 'B.Cu', big),
+                                        _smd('2', 0.0, -2.0, 3, 'X', 'B.Cu', big)], 'B.Cu')
+    return _board(['V', 'W', 'X'], body, (CX - 6, CY - 6, CX + 6, CY + 6))
+
+
+def check_via_in_pad(d, errs):
+    """Via in pad: with via-in-pad allowed and a pair whose pads both hold
+    the whole ring, the shared via sits in the pads and no stub is laid.
+    Off (the default), under a same-net pad clearance (#581), or with pads
+    that overlap too little, the stub path as before. Under the hostile
+    rules too, with KiCad's DRC clean on the laid copper."""
+    import mirror_pads
+    cases = (('vip on', 0.3, '1', {'mirror_via_in_pad': True}, RULES, True),
+             ('vip knob', 0.3, 'vip', None, RULES, True),
+             ('vip off', 0.3, '1', None, RULES, False),
+             ('vip snpc', 0.3, 'vip', {'mirror_via_in_pad': True,
+                                       'same_net_pad_clearance': 0.2}, RULES, False),
+             ('vip small overlap', 1.0, '1', {'mirror_via_in_pad': True}, RULES, False),
+             ('vip hostile', 0.2, '1', {'mirror_via_in_pad': True}, HOSTILE, True))
+    for what, off, value, extra, q, want in cases:
+        r = _run(d, what.replace(' ', '_'), vip_board(off), value=value, q=q, extra=extra)
+        st, vias, segs = r['first'], r['vias'], r['segs']
+        if len(vias) != 1:
+            errs.append(f"{what}: {len(vias)} via(s), want 1 ({r['log'].strip()[-200:]})")
+            continue
+        v = vias[0]
+        pads = r['pcb'].pads_by_net[v.net_id]
+        inside = all(mirror_pads._holds_ring(p, v.x, v.y, v.size / 2) for p in pads)
+        if want and (not inside or segs or st['in_pad'] != 1 or st['stubs']):
+            errs.append(f"{what}: via in pad {inside}, {len(segs)} stub seg(s), stats {st}")
+        if not want and (st['in_pad'] or len(segs) < 2 or inside):
+            errs.append(f"{what}: stub path expected, via in pad {inside}, "
+                        f"{len(segs)} stub seg(s), stats {st}")
+        if what == 'vip small overlap' and st['in_pad_fit']:
+            errs.append(f"{what}: pads 1.0 mm apart counted as holding a ring")
+        if want and 'via in pad: 1 of 1' not in r['log']:
+            errs.append(f"{what}: log has no via-in-pad count: {r['log'].strip()[-200:]}")
+        if what == 'vip hostile':
+            bad = _kicad_drc(r)
+            if bad is None:
+                print(f"  [skip] kicad-cli not installed: KiCad's DRC on {what}")
+            else:
+                print(f"  {what}: KiCad DRC under the board's rules, "
+                      f"{len(bad)} violation(s) on the laid copper")
+                errs.extend(f"{what}: KiCad DRC: {b}" for b in bad[:6])
+
+
 def main():
     d = tempfile.mkdtemp(prefix='t_mirror_rescue_')
     errs = []
@@ -807,6 +866,7 @@ def main():
         check_join_centres(d, errs)
         check_rescue(d, errs)
         check_identity(d, errs)
+        check_via_in_pad(d, errs)
     finally:
         shutil.rmtree(d, ignore_errors=True)
     for e in errs:

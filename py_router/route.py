@@ -3901,6 +3901,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         config_kwargs['same_net_pad_clearance'] = _snpc581
         print(f"Same-net pad via clearance {_snpc581:g}mm (from {_snpc_src}, "
               f"#581): vias stay off same-net pads")
+    elif _snpc_src == "flag" and _snpc581 < 0:
+        config_kwargs['mirror_via_in_pad'] = True
     if _span1842:
         config_kwargs['via_span'] = tuple(_span1842)
         config_kwargs['via_span_type'] = _span_type1842

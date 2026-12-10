@@ -294,7 +294,7 @@ MIN_PADS = 8          # pads of a part that can be half of a group
 DEBUG = False
 _STATE = '_mirror_pads'
 _COUNT = {'groups': 0, 'pairs': 0, 'vias': 0, 'stubs': 0, 'trunks': 0,
-          'no_site': 0, 'nets': 0}
+          'no_site': 0, 'nets': 0, 'in_pad': 0, 'in_pad_fit': 0}
 
 
 # ---------------------------------------------------------------- geometry
@@ -815,6 +815,52 @@ def _stub(pl, nid, pad, v, w, layer, clr, limit, keep=0.0):
     return None
 
 
+_CONVEX = ('rect', 'roundrect', 'circle', 'oval')
+_RING_N = 32
+
+
+def _holds_ring(pad, x, y, vr):
+    """Does the pad's copper hold a whole via ring of radius `vr` centred at
+    (x, y)? Exact-conservative for the convex pad shapes: the ring's
+    circumscribed polygon must lie in the copper, and a convex pad holding
+    the polygon holds the circle. Custom and polygon pads never hold one."""
+    if pad.shape not in _CONVEX or getattr(pad, 'polygons', None):
+        return False
+    from check_drc import point_to_pad_distance
+    rc = vr / math.cos(math.pi / _RING_N)
+    if point_to_pad_distance(x, y, pad) > 0.0:
+        return False
+    for k in range(_RING_N):
+        a = 2 * math.pi * k / _RING_N
+        if point_to_pad_distance(x + rc * math.cos(a), y + rc * math.sin(a), pad) > 0.0:
+            return False
+    return True
+
+
+def _in_pad_sites(pf, pb, vr):
+    """Via centres whose ring lies inside both pads: on the line between the
+    pad centres, nearest the midpoint first."""
+    ax, ay, bx, by = pf.global_x, pf.global_y, pb.global_x, pb.global_y
+    ts = sorted((i / 8 for i in range(9)), key=lambda t: (abs(t - 0.5), t))
+    out = []
+    for t in ts:
+        x, y = round(ax + t * (bx - ax), 6), round(ay + t * (by - ay), 6)
+        if _holds_ring(pf, x, y, vr) and _holds_ring(pb, x, y, vr):
+            out.append((x, y))
+    return out
+
+
+def via_in_pad_allowed(config):
+    """The run allows a via in a pad only by an explicit opt-in
+    (route.py --same-net-pad-clearance -1, or KICAD_MIRROR_PADS=vip), and
+    never while a same-net pad via clearance is active (#581)."""
+    import env_knobs
+    if (getattr(config, 'same_net_pad_clearance', -1.0) or 0.0) > 0:
+        return False
+    return bool(getattr(config, 'mirror_via_in_pad', False)
+                or getattr(env_knobs, 'MIRROR_PADS', '') == 'vip')
+
+
 def _plan_pairs(pl, pcb_data, config, net_ids, by_fp):
     stats = pl.stats
     pairs = find_pad_pairs(pcb_data, config, net_ids, by_fp, pl.taken)
@@ -825,13 +871,25 @@ def _plan_pairs(pl, pcb_data, config, net_ids, by_fp):
     front, back, _ = _layers(config)
     g = config.grid_step
     sizes = _via_sizes(config, pcb_data)
+    vip = via_in_pad_allowed(config)
     for _d, pf, pb, x in pairs:
         nid = pf.net_id
         clr = config.get_net_clearance(nid)
         wf = config.get_net_track_width(nid, front)
         wb = config.get_net_track_width(nid, back)
         hit = None
-        for size in sizes:
+        # Via in pad: the pads overlap enough to hold the whole ring, and
+        # the run allows it; the via joins both pads with no stub.
+        fits = [(size, site) for size in sizes
+                for site in _in_pad_sites(pf, pb, size[0] / 2)]
+        if fits:
+            stats['in_pad_fit'] += 1
+        if vip:
+            for size, (vx, vy) in fits:
+                if pl.via_ok(nid, vx, vy, clr, size):
+                    hit = (vx, vy, size, None, None)
+                    break
+        for size in ([] if hit else sizes):
             for vx, vy in _sites(pf, pb, size[0] / 2, g, x, by_fp):
                 if not pl.via_ok(nid, vx, vy, clr, size):
                     continue
@@ -854,9 +912,15 @@ def _plan_pairs(pl, pcb_data, config, net_ids, by_fp):
         vx, vy, size, sf, sb = hit
         bone = pl.bone(nid, 'pair')
         pl.lay_via(bone, vx, vy, size)
+        stats['vias'] += 1
+        if sf is None:
+            for q in (pf, pb):
+                bone['pads'].append(q)
+                pl.taken.add(id(q))
+            stats['in_pad'] += 1
+            continue
         pl.lay_path(bone, sf, wf, front, pf)
         pl.lay_path(bone, sb, wb, back, pb)
-        stats['vias'] += 1
         stats['stubs'] += 2
 
 
@@ -909,7 +973,9 @@ def lay_mirror_vias(pcb_data, config, net_ids, all_vias=None, all_segments=None,
           f"trunk span(s) on {trunk or '-'}, {stats['pairs']} more front/back pad pair(s) "
           f"within reach{' (' + span + ' mm)' if stats['pairs'] else ''}: "
           f"{stats['vias']} shared via(s), {stats['stubs']} stub(s) on {stats['nets']} "
-          f"net(s); without a legal site: {stats['no_site']}")
+          f"net(s); without a legal site: {stats['no_site']}"
+          + (f"; via in pad: {stats['in_pad']} of {stats['in_pad_fit']} pair(s) that hold one"
+             if stats['in_pad_fit'] else ""))
     return stats
 
 

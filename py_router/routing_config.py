@@ -294,6 +294,10 @@ class GridRouteConfig:
     # route_diff.py, route_planes.py, repair_planes.py, the fanouts) or the
     # persisted .kicad_pro record (kicad_routing_tools.same_net_pad_clearance).
     same_net_pad_clearance: float = -1.0
+    # mirror_pads: lay a pair's shared via inside both pads (no stubs) when
+    # they hold the whole ring. Set only by an explicit
+    # --same-net-pad-clearance -1 (route.py); off by default.
+    mirror_via_in_pad: bool = False
     # mm - copper-to-HOLE floor (KiCad's `min_hole_clearance`). 0 = not set by
     # the caller, so the obstacle builder reads the board's own constraint and
     # falls back to routing_defaults.NPTH_TO_TRACK_CLEARANCE. It is NOT the same
