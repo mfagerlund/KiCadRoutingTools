@@ -555,9 +555,10 @@ def prepare(R, pcb, layers, rules, bus_pads, plane_nets, sign):
                     continue
                 if not (x0 - 1 <= p.global_x <= x1 + 1 and y0 - 1 <= p.global_y <= y1 + 1):
                     continue
+                e_ = RE.pad_more(p, clr)            # (the pad's own clearance above the board's, as check_drc grades it)
                 for i in range(R.ni):
                     for j in range(R.nj):
-                        if RE.pad_gap(p, R.xy((i, j))) < via / 2 + clr - 1e-6:
+                        if RE.pad_gap(p, R.xy((i, j)), far=max(1.0, via / 2 + clr + e_)) < via / 2 + clr + e_ - 1e-6:
                             if (i, j) in R.site_ok and p.net_id:
                                 R.site_ok.discard((i, j))
                                 R.site_nets[(i, j)] = p.net_id
@@ -1545,7 +1546,7 @@ def couple_starts(R, bp, bn, pl, inner):
     if not out and 'ball' in holds.values() and not inner:
         return [], f'its legs leave single-ended, short: between two vias alone a gap holds it, and its balls stand within {UNCOUPLED_MM} mm of the array\'s edge'
     if not out:
-        return [], f'its balls stand either side of no gap that holds it ({", ".join(f"{"xy"[a_]}: {g_}" for a_, g_ in sorted(holds.items()))} gaps do)'
+        return [], f'its balls stand either side of no gap that holds it ({", ".join("xy"[a_] + ": " + str(g_) for a_, g_ in sorted(holds.items()))} gaps do)'
     return out, None
 
 

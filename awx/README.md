@@ -262,8 +262,9 @@ FANOUT_NETS="$NETS" FEEDBACK=FEEDBACK.json INCREMENTAL=tmp/e/fo.plan.json \
 ### The bus step on a real board
 
 `route_bus.py` is the bus step of the production chains: the
-`/plan-pcb-routing` skill's Step 1a, and the GUI's Bus tab, which runs it as
-the skill does. It takes a board
+`/plan-pcb-routing` skill's Step 1a, the GUI's Bus tab, and, with
+`--bus-step`, `py_router/autoroute.py`'s step 2a; each runs it as the skill
+does. It takes a board
 as the chain hands it on, finds its buses, and writes the board back with
 them laid, in the board's own frame:
 
@@ -387,7 +388,10 @@ is two groups': a bus that would share an array with an earlier group is
 left, named.
 
 `--find` prints the plan -- the buses in order and the parts not taken, each
-with why -- then the `--bus` line that names them, and stops.
+with why -- then whether the full-route ways run the step
+(`routing_defaults.BUS_STEP`, or `--bus-step` / `--no-bus-step`, ON or OFF:
+which buses the plan skill plans it for), then the `--bus` line that names
+them, and stops.
 `--bus SRC:DEST`, repeated, names the buses and their order instead (DEST a
 part, or several, `U4+U3`: a group bus); the buses it names off one source
 are one group too, and a bus that shares an array with another source's is
@@ -882,9 +886,17 @@ pad's own rail's ties stand); an escape the chain's fanout of a part lost,
 the ties on the ground that escape takes on the board untied
 (`_escape_ways`). A tie goes by the piece (`pieces_of`: a rail
 run pad to pad a piece a span), and no distance round a pad decides which.
+What that leaves of the copper the piece met, joined to nothing -- its
+removal changes no join among its net's pads, the board read as the pass
+that laid the ties read it -- goes with it (`left_joining_nothing`: of a
+stub to a test point a take-out took the run from the lane and left a via
+and two runs on the pad). The pads tied are counted on the board as it
+ends, those the ties join to a pad of their net that was not being tied
+(`tied_by_copper`, check_connected's test): copper merely touching a pad
+does not tie it, and a via whose barrel overlaps it does.
 The nets that plan has no way for on the group's board as its lanes left it
 are named in the log (`tests/test_622_supply_ties_packs.py`,
-`tests/test_622_tie_gate.py`).
+`tests/test_622_tie_gate.py`, `tests/test_622_tie_takeout_remnants.py`).
 
 #### Each source's buses, one group
 
@@ -1419,16 +1431,24 @@ the start. Its budgets are counts: `BATCHES` (160, the start's batches) and
 `START_WORK` (120, the deterministic seconds a first state is looked for
 in).
 
-#### The ends on the ball lattice (`GROUP_ENDS_LATTICE=1`, optional)
+#### The ends on the ball lattice (the default)
 
-An optional second way to find a group's ends, **off by default**: the
-group's step prepares the board as above and then `lattice_group.solve`
-answers in place of the menus and the model. It writes the same result
-(`shared_field.kicad_pcb`, `group.json`: each bus's plan, its frame, its
-cuts), so the lay after it is unchanged.
+How the bus step finds a group's ends, **by default**
+(`awx_settings.group_ends_lattice`): the group's step prepares the board as
+above and then `lattice_group.solve` answers in place of the menus and the
+model. It writes the same result (`shared_field.kicad_pcb`, `group.json`:
+each bus's plan, its frame, its cuts), so the lay after it is unchanged.
+It is the configuration every validation of the step on the test boards
+ran. The menus and the model, the older way, run with
+`GROUP_ENDS_LATTICE=0` (or `off`, `false`, `no`). On the lattice a group
+runs one round, whatever `--rounds` says: the lattice's ends take no round's
+findings yet; on the in-repo bus fixture they find no option for
+two of its bus balls and route nothing, where the lattice routes the bus
+whole.
 
 ```bash
-python3 tests/stress/bus_boards.py --cases kintex,h616 --set GROUP_ENDS_LATTICE=1
+python3 tests/stress/bus_boards.py --cases kintex,h616            # the lattice (default)
+python3 tests/stress/bus_boards.py --cases kintex,h616 --set GROUP_ENDS_LATTICE=0   # the menus
 ```
 
 - **The lattice** (`lattice_array.py`). Each ball array is a half-pitch
@@ -1442,7 +1462,12 @@ python3 tests/stress/bus_boards.py --cases kintex,h616 --set GROUP_ENDS_LATTICE=
   (`tests/test_622_lattice_step_cut.py`). A via may stand on a point that
   clears the pads of every layer, other vias by the via's size and the
   clearance, and no filled copper drawing of another net
-  (`check_drc.FilledCopperGate`).
+  (`check_drc.FilledCopperGate`). A pad that declares a clearance of its own
+  above the run's (`pad.local_clearance`: a test point's, a part whose every
+  pad asks more) keeps another net's tracks and vias that much farther off,
+  as check_drc grades it (`lattice_array.pad_more`) -- on the arrays, at a row
+  part's ends and on the layers off the lattice
+  (`tests/test_622_lattice_pad_clearance.py`).
 - **A gap that holds two tracks** (`lattice_array.Array.gaps`). Where the
   board's rules leave room for two or three tracks side by side between two
   balls on the pads' layer, or between two vias beside balls on another
@@ -1732,6 +1757,28 @@ its cap. A pin's fan site is kept for it while its lane is unlaid.
   stamps them (`QfnArray._keep_out`).
 - **Vias in solder.** A via the lattice lays in a pad or a paste opening of its
   net ships declared filled and capped (`fab_notes.via_protection_stamps`).
+- **Diff pairs** (`lattice_qfn.PAIRS`). A differential pair of the board's
+  (`list_nets.find_differential_pairs`) whose two pins stand side by side on one
+  face is one unit, at its net class's or a `.kicad_dru` rule's width and gap
+  (`pair_geometry`). The plan gives its two lanes one way, one exit layer and two
+  slots side by side. The first leg is laid as a lane is, its exit priced for room
+  beside it for its mate; the second within the pair's tube round the first (its
+  pitch off the first's way, the ring of via sites round the first's via), its via
+  beside the first's on its own side, crossing the first nowhere. At the boundary
+  the two stand side by side on one layer, no lane between them, with the hand they
+  arrive at their destination with: the side of its way the P leg stands on, which
+  two tracks laid side by side keep from end to end. A pair whose pins stand the
+  other way round crosses inside: each leg takes one via, the second passing the
+  first where it dives, both out on one layer beneath the pads'. Every lane's exit
+  is priced so, and the state's worth counts a pair not so as what must not be,
+  after a lane with no way. A pair not so is laid again together on each layer,
+  either leg first; a lane left with no way may move a pair laid together, as a
+  last repair. Between two lattices the first part keeps, round after round,
+  whether its legs cross there, as the round before made the two agree. Each pair
+  is reported (`QFN_LATTICE ... pairs`, and per pair in `--json-out`: its layer,
+  its vias side by side or crossed, how far its legs run apart inside), with why
+  where it is not a pair: its pins not side by side, a leg with no way out, legs
+  that must cross and found no way to.
 - **`--escalation board|fab`** (off by default). A lattice that leaves a lane
   with no way is laid again at each rung the policy allows, and the first rung
   that leaves none is kept. That rung's sizes are then declared as a net class
@@ -1743,13 +1790,39 @@ its cap. A pin's fan site is kept for it while its lane is unlaid.
 python3 awx/qfn_lattice.py board.kicad_pcb out.kicad_pcb --component U1 [--component J1] [--json-out out.json]
 ```
 
-No chain step runs it. Its benches are `tests/stress/qfn_synth/` (see
+No chain step runs it; the GUI's Fanout tab runs it as an experimental option, off by default (the QFN panel's *Lattice fanout*, a child process with this command line). Its benches are `tests/stress/qfn_synth/` (see
 `tests/stress/README.md`): 54 generated boards, a QFN of 15 families (0.4 to
 0.65 mm pitch, square and oblong, with and without an exposed pad, 2 to 8
 layers) whose nets go out round it in every order, or to one to three
 connectors. `qfn_bench.py lattice` lays each and routes it.
-`tests/test_qfn_lattice.py` covers two lattices, a keep-out and the vias in
-solder.
+`benches_pairs.txt` is 14 more, of 10 families that carry 2 to 5 diff pairs
+(47 pairs, 0.4 to 0.65 mm pitch, 2 to 6 layers), each going to a part of two
+pads or to two pads of one connector row, in an order of its own; there
+`qfn_bench.py` routes the pairs with `route_diff.py` before every net with
+`route.py`, and grades each pair at the lattice (`pair_exits`: out side by side
+on one layer, in its destination's order) and after the route.
+`tests/test_qfn_lattice.py` covers two lattices, a keep-out, the vias in
+solder and a pair leaving side by side on one layer in its order, crossed or
+not.
+
+Measured on those 54 benches, `qfn_bench.py` at `--escalation fab` over three
+draws of each board against the grid (`--shift` none, `0.3,0` and `0,0.7`):
+6.0 nets open a draw with the lattice, 9.7 with `qfn_fanout.py`'s stubs and
+17.3 with no fanout. The lattice's boards carry about a third fewer vias than
+`qfn_fanout.py`'s (3,260 a draw against 4,835) and about a third of its
+narrowings (1,010 against 2,850).
+
+With the pairs laid as pairs, the 54 benches carry the same copper as before
+and route the same. On the 14 pair benches, over the same three draws, a pair
+leaves a lattice side by side on one layer in its destination's order at 66 of
+its 75 ends (22 before), and 42 or 43 of the 47 pairs route coupled (38 or 39);
+2.7 nets are left open a draw (2.3, on other benches each draw), with 750
+vias a draw, the pairs' own counted (748). Of the 9 ends left, 7 are a pair
+whose leg finds no way out of a 0.4 mm QFN at standard sizes, as it found none
+before, and its other end; one pair on two layers with a pour beneath cannot
+cross (a leg has no via place); one leaves on two layers. The lattice takes
+1.1 times as long on the pair benches (408 s against 367 for the 14, six at a
+time on one machine), and as long on the slowest within 6%.
 
 ### Building the zynq article
 
@@ -3782,7 +3855,7 @@ With nothing supplied, as on the benches:
 | `route_bus.py` | the bus step: a board as the chain hands it on, its buses routed in the board's own frame, graded on the board (`BUS ..`), handed on whenever their own nets come out clean, another net's copper it laid put back first (`tests/test_622_bus_handed_on.py`); the buses it routes and the parts it leaves, each with why (`bus_plan`, `find_buses`, `--find`: `tests/test_622_find_buses.py`), each source's buses one group (`route_buses`), the lanes on every copper layer (`all_layers`); the lanes handed on locked (`lock_lanes`: `tests/test_622_bus_lock.py`); a pull pad a short tie reaches joined to its lane on the routed board (`attach_pulls`: `tests/test_622_attach_pulls.py`); a net a pull or a termination alone keeps out laid as a lane (`pulled_nets`: `tests/test_622_route_bus_pulled.py`); one source and several ends as one whole route, `--bus SRC:U4+U3` (the parts one destination, `whole_frame.Group`: `tests/test_622_two_end.py`); `--src`/`--dest`, one bus by itself with its own ends, a group's per-bus process |
 | `negotiated_buses.py`, `whole_joint.py`, `joint_lanes.py` | each source's buses one group (`route_grouped`): every bus's ends model captured, the group's ends, every bus on the shared field in its own frame and a process of its own (`route_on_field`), merged (`merge`, `conflicts`, `give_back`, `protect_laid`), the group's rounds; a round's first plans and every loop's re-solves one coupled solve, one CP-SAT model, the buses in step, coupled where two buses' lanes cross or come within a lane's pitch (`whole_joint.py`, `JOINT_DIR`, `whole_route.joint_loop_sync`); each bus's lanes published in the board's frame and laid as copper of their own nets on every other bus's stages (`joint_lanes.publish`, `foreign`) |
 | `group_ends.py` | the group's ends (`negotiated_buses.route_grouped`): every bus off one array given its ends by one CP-SAT model over its captured ends model and the arrays' shared menus; the model offered each bus ball's first tiers, its whole menu by need (a refusal's rules) and by use (the search's epochs, a stretch of lanes at a time; `tier_search`, `lane_stretches`); each bus's ends checked by its whole solve; the arrays fanned out as chosen and measured, a violation the fanout made answered by the model (`write_field`, `teach_laid`); a bus step's fanout stage on the group's ends (`bus_stage`, `GROUP_ENDS`); opt-in, the setting `GROUP_PREFER="OFF,LAYER,SHARED[,MM]"` (in vias): each bus a set of preferred signal layers chosen with its ends (`prefer_rows`) -- an end off them priced OFF, each preferred layer after the first LAYER, a layer two buses sharing an array both prefer SHARED an end of the smaller bus -- and each bus's own solve pricing a run off its group's choice the same, and by MM a millimetre (`whole_solve._bus_prefer`) |
-| `lattice_array.py`, `lattice_ends.py`, `lattice_group.py`, `lattice_capture.py` | the group's ends on the ball lattice, optional (`GROUP_ENDS_LATTICE=1`): the array as a half-pitch lattice measured as the board is graded; a lane a cheapest path with at most one via; every other ball served by one plan behind one gate; the group's arrays in turn, a pair one lane; the field's walled pads answered as the model answers them; a bus's capture built on its base board with no fanout ([above](#the-ends-on-the-ball-lattice-group_ends_lattice1-optional)). |
+| `lattice_array.py`, `lattice_ends.py`, `lattice_group.py`, `lattice_capture.py` | the group's ends on the ball lattice, the default (`GROUP_ENDS_LATTICE=0` runs the menus instead): the array as a half-pitch lattice measured as the board is graded; a lane a cheapest path with at most one via; every other ball served by one plan behind one gate; the group's arrays in turn, a pair one lane; the field's walled pads answered as the model answers them; a bus's capture built on its base board with no fanout ([above](#the-ends-on-the-ball-lattice-the-default)). |
 | `field_ties.py` | a ball joined to its pad beneath its array before the arrays are fanned out (`lay_beneath`); the field's ties: the pads on a poured net beneath a group's parts and beside them (`beside`: `tests/test_622_field_ties_beside.py`) tied on the fanned-out field, before the lanes (`group_ends`, after the field is measured), and after them the pads a pour alone joins and the packs' rail pads and stubs (`lay_after`, `clear_of`, `relay`: `tests/test_622_supply_ties_packs.py`) |
 | `escape_plan.py` | a dog-boned ball's escapes, the menus' moves from its via (`escape_menu`: along a ball line beside it, a sidestep to a line further over, or a street; `escape_out`: a surface escape from a ball with none) (`tests/test_622_escape_menu.py`). The lines they leave along are one lattice a face (`line_step`): the ball pitch cut in the most even parts each at least a lane's pitch at the fanout's sizes -- half a pitch at ordinary sizes, a quarter at the fab ladder's narrowest, where two lanes fit between two balls. No sidestep runs along the exit line: an outer ring's dog-bone stands half a pitch out, and the "row" beside it is the exit line itself -- read as that line within the relayer's tolerance, since an array's balls may stand a few nanometres off their grid (`tests/test_622_escape_lattice.py`). Every test of a ball's own coordinate against a line of its array is asked within that tolerance (`escape_moves.ON_LINE`) -- the box's edge, its middle, the ball lines beside a band with no balls: those lines are other balls' coordinates, and asked to the nanometre a ball 2 nm off its grid lost the line along the box's edge, its own line from a via a board had laid, and its side-steps into a band, while 2 nm inward a point on the box's edge read as inside it (`escape_menu`, `escape_out`, `joint_escape.escape_field_moves`, `escape_moves.enumerate_moves`; `tests/test_622_grid_tolerance.py`) |
 | `joint_escape.py`, `conflict_groups.py` | an array's menus for the group's ends (`build_menus`: every ball's escapes, drops and straps; a drop at a finer rung's via: `tests/test_622_drop_fine_via.py`; nothing in a laid pair's pocket: `test_622_pair_teeth.py`; no escape between two laid lanes that close round it: `test_622_lane_walls.py`; a rule area that forbids pours read as a pour of no net, so no plane drop is planned where no plane will pour: `zone_regions`); an array's whole plan in one CP-SAT solve, laid by the under-pad engine's joint escape (`plan_array`, `fan_array`: a bus's own run escapes the balls its comb refused by it; `tests/test_622_plan_array.py`); the escapes' conflicts as cliques and bicliques (`tests/test_622_conflict_groups.py`) |
