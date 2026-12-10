@@ -470,18 +470,109 @@ def _pad_overlaps(ap: PasteAperture, pad) -> bool:
     # cost 38 s per footprint (32.7 M point-segment distances), once per
     # route step's every board load.
     ab = ap.bounds
-    if _in_bounds(pad.global_x, pad.global_y, ab) and \
-            aperture_distance(pad.global_x, pad.global_y, ap) <= 1e-9:
-        return True
     n = max(8, int(max(pad.size_x, pad.size_y) / 0.05) + 1)
-    for (px, py) in _pad_perimeter_points(pad, n):
-        if _in_bounds(px, py, ab) and aperture_distance(px, py, ap) <= 1e-9:
+    ap_polys = getattr(ap.shape_pad, 'polygons', None) if ap.shape_pad is not None else None
+    if ap_polys:
+        # A custom-polygon opening: `aperture_distance` is max(0, the polygon
+        # distance), so `<= 1e-9` is the polygon distance `<= 1e-9`.
+        pts = [(pad.global_x, pad.global_y)] + _pad_perimeter_points(pad, n)
+        if _polys_any_within(pts, ap_polys, 1e-9, ab):
             return True
+    else:
+        if _in_bounds(pad.global_x, pad.global_y, ab) and \
+                aperture_distance(pad.global_x, pad.global_y, ap) <= 1e-9:
+            return True
+        for (px, py) in _pad_perimeter_points(pad, n):
+            if _in_bounds(px, py, ab) and aperture_distance(px, py, ap) <= 1e-9:
+                return True
     reach = ap.width / 2.0 if ap.shape_pad is None else 0.0
     pb = _pad_copper_bounds(pad)
+    pad_polys = getattr(pad, 'polygons', None)
+    if pad_polys:
+        return _polys_any_within(_boundary_samples(ap), pad_polys,
+                                 reach + 1e-9, pb, reach)
     for (vx, vy) in _boundary_samples(ap):
         if _in_bounds(vx, vy, pb, reach) and \
                 point_to_pad_distance(vx, vy, pad) <= reach + 1e-9:
+            return True
+    return False
+
+
+#: Below this many point x edge pairs the scalar loop is cheaper than numpy.
+_POLYS_VECTOR_MIN = 2048
+#: The vector distance may differ from the scalar one by rounding only (a few
+#: ULP of the coordinates). Points whose vector distance lies within this band
+#: of the threshold are re-decided by the scalar itself.
+_POLYS_BAND = 1e-10
+#: Coordinates beyond this (mm) leave the band's few-ULP argument; scalar.
+_POLYS_MAX_COORD = 1e4
+
+
+def _polys_any_within(points, polys, thr, b, grow=0.0) -> bool:
+    """Is `check_drc._point_to_polys_distance(x, y, polys) <= thr` for any point
+    with `_in_bounds(x, y, b, grow)`?
+
+    The same answer as testing each point with the scalar, decided in numpy:
+    - the inside test is `_point_in_poly`'s expression, op for op, so it is
+      bit-identical (a point inside any polygon has distance 0);
+    - the min edge distance uses `check_drc._pt_edges_d2`, the scalar's
+      per-edge formula. It squares with a multiply where the scalar uses
+      `**2`, so it can differ by rounding: a point whose vector distance is
+      within `_POLYS_BAND` of `thr` is decided by the scalar itself.
+    """
+    from check_drc import _point_to_polys_distance, _pt_edges_d2
+    import numpy as np
+    rings = [r for r in polys if len(r) >= 1]
+    n_edges = sum(len(r) for r in rings)
+    if len(points) * n_edges < _POLYS_VECTOR_MIN:
+        return any(_in_bounds(x, y, b, grow) and _point_to_polys_distance(x, y, polys) <= thr
+                   for (x, y) in points)
+    P = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    # `_in_bounds`, the same comparisons on the same values.
+    g = grow + 1e-6
+    keep = ((b[0] - g <= P[:, 0]) & (P[:, 0] <= b[2] + g)
+            & (b[1] - g <= P[:, 1]) & (P[:, 1] <= b[3] + g))
+    idx = np.nonzero(keep)[0]
+    if not len(idx):
+        return False
+    P = P[idx]
+    V = np.concatenate([np.asarray(r, dtype=np.float64).reshape(-1, 2) for r in rings])
+    if (not math.isfinite(thr) or not np.isfinite(P).all() or not np.isfinite(V).all()
+            or np.abs(P).max() > _POLYS_MAX_COORD or np.abs(V).max() > _POLYS_MAX_COORD):
+        return any(_point_to_polys_distance(points[int(i)][0], points[int(i)][1], polys) <= thr
+                   for i in idx)
+    X = P[:, 0][:, None]
+    Y = P[:, 1][:, None]
+    inside = np.zeros(len(P), dtype=bool)
+    for r in rings:
+        R = np.asarray(r, dtype=np.float64)
+        xi = R[:, 0][None, :]
+        yi = R[:, 1][None, :]
+        xj = np.roll(R[:, 0], 1)[None, :]
+        yj = np.roll(R[:, 1], 1)[None, :]
+        cond = (yi > Y) != (yj > Y)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            crossing = cond & (X < (xj - xi) * (Y - yi) / (yj - yi) + xi)
+        inside |= (np.count_nonzero(crossing, axis=1) & 1).astype(bool)
+    if inside.any():
+        return True
+    E = np.concatenate([np.asarray(r, dtype=np.float64) for r in rings])
+    F = np.concatenate([np.roll(np.asarray(r, dtype=np.float64), -1, axis=0) for r in rings])
+    x1 = E[:, 0][None, :]
+    y1 = E[:, 1][None, :]
+    dx = (F[:, 0] - E[:, 0])[None, :]
+    dy = (F[:, 1] - E[:, 1])[None, :]
+    len_sq = dx * dx + dy * dy
+    block = max(1, 2_000_000 // n_edges)
+    d = np.empty(len(P))
+    for s in range(0, len(P), block):
+        d[s:s + block] = np.sqrt(_pt_edges_d2(X[s:s + block], Y[s:s + block],
+                                              x1, y1, dx, dy, len_sq).min(axis=1))
+    if (d < thr - _POLYS_BAND).any():
+        return True
+    for i in np.nonzero(np.abs(d - thr) <= _POLYS_BAND)[0]:
+        x, y = points[int(idx[i])]
+        if _point_to_polys_distance(x, y, polys) <= thr:
             return True
     return False
 
@@ -666,12 +757,87 @@ def apertures_by_net(pcb_data) -> Dict[int, List[PasteAperture]]:
     ok, val = _memo_get(pcb_data, '_paste_net_index', objs)
     if ok:
         return val
-    index: Dict[int, List[PasteAperture]] = {}
-    for ap in objs[0]:
-        for nid in aperture_nets(pcb_data, ap):
-            index.setdefault(nid, []).append(ap)
+    key = _content_key(objs)
+    hit = _CONTENT_INDEX.get(key) if key is not None else None
+    aps = objs[0]
+    if hit is not None:
+        index = {nid: [aps[i] for i in pos] for nid, pos in hit}
+    else:
+        index = {}
+        pos_index: Dict[int, List[int]] = {}
+        for i, ap in enumerate(aps):
+            for nid in aperture_nets(pcb_data, ap):
+                index.setdefault(nid, []).append(ap)
+                pos_index.setdefault(nid, []).append(i)
+        if key is not None:
+            if len(_CONTENT_INDEX) >= 8:
+                _CONTENT_INDEX.pop(next(iter(_CONTENT_INDEX)))
+            _CONTENT_INDEX[key] = tuple((nid, tuple(pos)) for nid, pos in pos_index.items())
     _memo_put(pcb_data, '_paste_net_index', objs, index)
     return index
+
+
+#: {content key: ((net_id, (aperture positions...)), ...)}. The identity memo
+#: on `pcb_data` misses whenever a step replaces one of the containers
+#: (via snapshots, fanout clearance, plane creation) or loads a fresh board
+#: object, though the geometry is unchanged. This one is keyed on what the
+#: association reads, so such a miss costs one key build instead of a rebuild.
+_CONTENT_INDEX: Dict[tuple, tuple] = {}
+
+
+class _Unkeyable(Exception):
+    pass
+
+
+def _freeze(v, depth=0):
+    """A hashable, exact image of `v` (floats by bit pattern, so -0.0 != 0.0)."""
+    if v is None or isinstance(v, (bool, int, str)):
+        return v
+    if isinstance(v, float):
+        return ('f', v.hex())
+    if depth > 6:
+        raise _Unkeyable()
+    if isinstance(v, (list, tuple)):
+        return (type(v).__name__,) + tuple(_freeze(x, depth + 1) for x in v)
+    if isinstance(v, (set, frozenset)):
+        return ('set',) + tuple(sorted((_freeze(x, depth + 1) for x in v), key=repr))
+    if isinstance(v, dict):
+        return ('dict',) + tuple((_freeze(k, depth + 1), _freeze(x, depth + 1))
+                                 for k, x in v.items())
+    d = getattr(v, '__dict__', None)
+    if d is None:
+        raise _Unkeyable()
+    return (type(v).__name__,) + tuple((k, _freeze(x, depth + 1)) for k, x in d.items())
+
+
+def _content_key(objs):
+    """Everything `aperture_nets` reads, by value, or None when some field
+    cannot be imaged exactly (then there is no content memo, only a rebuild).
+
+    - every aperture, whole (shape pad included);
+    - every footprint's pads, whole, by footprint key;
+    - the graphic segments, whole and in order, with a marker wherever a
+      non-graphic segment interrupts them: `graphic_copper_shapes` ends a
+      chain there, so the run structure is part of the geometry.
+    """
+    aps, segs, fps = objs
+    try:
+        k_aps = tuple(_freeze(ap) for ap in aps)
+        k_fps = tuple((ref, _freeze(getattr(fp, 'pads', None) or []))
+                      for ref, fp in fps.items())
+        k_segs = []
+        gap = False
+        for sg in segs:
+            if getattr(sg, 'graphic', False):
+                if gap:
+                    k_segs.append(None)
+                k_segs.append(_freeze(sg))
+                gap = False
+            else:
+                gap = True
+        return (k_aps, k_fps, tuple(k_segs))
+    except _Unkeyable:
+        return None
 
 
 def apertures_for_net(pcb_data, net_id: int) -> List[PasteAperture]:
