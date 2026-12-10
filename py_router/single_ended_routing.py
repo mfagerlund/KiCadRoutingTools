@@ -5607,8 +5607,15 @@ def _bare_pour_regions(pcb_data, net_id, layer_names):
                   or layer_names)
     pads = [p for p in routable(pcb_data.pads_by_net.get(net_id, []))
             if getattr(p, 'pad_type', '') != 'np_thru_hole']
-    vias = [v for v in pcb_data.vias if v.net_id == net_id]
-    segs = [s for s in pcb_data.segments if s.net_id == net_id]
+    # Copper the escape reserve laid ahead of the route (its pending or
+    # in-bracket dog-bones) is not the net's copper yet: it must not make a
+    # pour look joined, or the pads the taps would weld route on the surface.
+    from fine_escape import reserved_copper
+    r_segs, r_vias = reserved_copper(pcb_data)
+    vias = [v for v in pcb_data.vias
+            if v.net_id == net_id and id(v) not in r_vias]
+    segs = [s for s in pcb_data.segments
+            if s.net_id == net_id and id(s) not in r_segs]
     out = []
     for z in zones:
         try:
