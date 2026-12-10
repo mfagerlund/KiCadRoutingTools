@@ -6,9 +6,14 @@ mirrored chips, a capacitor or resistor under a chip pin, a connector with
 pins on both sides. Routed pin by pin, each pad takes its own via and the
 two vias compete for the same room.
 
-The pre-pass gives every pair one through via and a stub from each pad to it
-on the pad's own layer, before the main route. The router then sees the pair
-as one joined piece of its net. Three steps, one set of rules:
+The rescue (`mirror_rescue`) runs after the whole route, the requeue and
+the terminal rescue included, and only when a net is still open. The open
+nets are ripped, every pair of theirs gets one through via and a stub from
+each pad to it on the pad's own layer, and the open nets are routed again;
+the router sees each pair as one joined piece of its net. The round is kept
+only when fewer nets are open after it; otherwise the board and the routing
+state go back exactly. A run with no open net is not touched. Two plans,
+one set of rules:
 
   1. Groups. Two two-column parts at the same place, one per side, are a
      whole group of pairs (mirroring swaps the columns, so the two pins of a
@@ -25,9 +30,6 @@ as one joined piece of its net. Three steps, one set of rules:
      run grid around the pair that is inward of both pads' rows where there
      is one, then the one with the shortest stubs, outside both pads (a
      dog-bone, no via in a pad).
-  3. Back down, after the route (`back_down`): a net that is still open has
-     the shared vias and stubs of other nets beside its pads removed, and its
-     own; those nets and the open net are routed again without them.
 
 Reach X (centre to centre): 2 * (via size + clearance) + the pads' pitch,
 per pair. Each pad's own dog-bone via lands within about one via size plus
@@ -39,8 +41,6 @@ Every via, stub and trunk span is tested against the board's own rules,
 the board edge included, and dropped when it does not hold; what is dropped
 is left to the router. A pad that already has copper of its net is not
 paired.
-
-`KICAD_MIRROR_PADS=plan` lays the shared vias and routes nothing.
 """
 import math
 
@@ -291,7 +291,6 @@ class _Board:
 
 WEB_GAP = 0.005       # mm of air that keeps a via ring off a same-net pad (no contact, no web)
 MIN_PADS = 8          # pads of a part that can be half of a group
-RAIL_PADS = 16        # an open net on more pads keeps its own shared vias
 DEBUG = False
 _STATE = '_mirror_pads'
 _COUNT = {'groups': 0, 'pairs': 0, 'vias': 0, 'stubs': 0, 'trunks': 0,
@@ -676,11 +675,12 @@ def reach(config, pf, pb, by_fp, clr=None):
     return 2 * (config.via_size + clr) + step
 
 
-def find_pad_pairs(pcb_data, config, net_ids, by_fp=None, taken=()):
+def find_pad_pairs(pcb_data, config, net_ids, by_fp=None, taken=(), own_copper=True):
     """[(distance, front pad, back pad, X)]: per net of the run, front-only
     and back-only SMD pads without copper of their own, matched one to one,
     closest first, when their centres are within X. In row order: by the
-    part with more pads, then along it."""
+    part with more pads, then along it. `own_copper=False` also takes pads
+    that have copper of their net (the rescue's test before it rips)."""
     by_fp = by_fp if by_fp is not None else _footprints(pcb_data)
     front, back, _ = _layers(config)
     # A net with a zone joins its pads through the fill: its pads are paired
@@ -717,7 +717,7 @@ def find_pad_pairs(pcb_data, config, net_ids, by_fp=None, taken=()):
         for d, _, _, _, _, pf, pb, x in cand:
             if id(pf) in used or id(pb) in used:
                 continue
-            if _has_own_copper(pcb_data, pf) or _has_own_copper(pcb_data, pb):
+            if own_copper and (_has_own_copper(pcb_data, pf) or _has_own_copper(pcb_data, pb)):
                 continue
             if nid in zoned and not (hemmed(pf) or hemmed(pb)):
                 continue
@@ -872,10 +872,10 @@ def plan(pcb_data, config, net_ids, by_fp=None):
     return pl.bones, pl.stats
 
 
-def mirror_pads_prepass(pcb_data, config, net_ids, all_vias=None, all_segments=None,
-                        verbose=False):
-    """Plan the shared vias and lay them as copper of their nets, before the
-    obstacle maps are built. `all_vias` / `all_segments` are the run's lists
+def lay_mirror_vias(pcb_data, config, net_ids, all_vias=None, all_segments=None,
+                    verbose=False):
+    """Plan the shared vias of `net_ids` and lay them as copper of their
+    nets. `all_vias` / `all_segments` are the run's lists
     of copper to write out. Returns the stats."""
     from kicad_parser import Segment, Via
     bones, stats = plan(pcb_data, config, net_ids)
@@ -1011,52 +1011,6 @@ def open_nets(pcb_data, net_ids):
     return out
 
 
-def _beside(bone, pads, margin):
-    """Is the bone's via or a stub within `margin` of one of `pads`?"""
-    for p in pads:
-        if bone['via']:
-            x, y, size, _ = bone['via']
-            if _pad_dist_pt(p, x, y) - size / 2 < margin:
-                return True
-        for a, b, w, layer in bone['segs']:
-            if (layer in p.layers or '*.Cu' in p.layers) \
-                    and _pad_dist_seg(p, a, b) - w / 2 < margin:
-                return True
-    return False
-
-
-def blockers(pcb_data, config, still_open, bones=None):
-    """The bones to take off the board for the open nets: the open net's
-    own, the single pairs of other nets beside an open net's pads (within
-    one via and one track at clearance: the room a dog-bone of the open net
-    needs), and the trunk spans ending at a removed via. A rail (more than
-    RAIL_PADS pads) keeps its bones: taking one out means routing the whole
-    rail again. The bones of a mirrored part pair stay for other nets."""
-    bones = getattr(pcb_data, _STATE, []) if bones is None else bones
-    out = []
-
-    def rail(nid):
-        return len(pcb_data.pads_by_net.get(nid, [])) > RAIL_PADS
-    for nid in still_open:
-        pads = pcb_data.pads_by_net.get(nid, [])
-        clr = config.get_net_clearance(nid)
-        margin = config.via_size + 2 * clr + config.track_width
-        for bone in bones:
-            if bone['kind'] == 'trunk' or rail(bone['net']) or any(bone is b for b in out):
-                continue
-            if bone['net'] == nid:
-                out.append(bone)
-            elif (bone['kind'] == 'pair' and bone['net'] not in still_open
-                  and _beside(bone, pads, margin)):
-                out.append(bone)
-    gone = {(b['net'], _key(b['via'][0], b['via'][1])) for b in out if b['via']}
-    for bone in bones:
-        if bone['kind'] == 'trunk' and any((bone['net'], _key(*e)) in gone
-                                           for e in bone['ends']):
-            out.append(bone)
-    return out
-
-
 def remove_bones(pcb_data, bones, all_vias=None, all_segments=None):
     """Take the bones' copper off the board and off the lists to write."""
     vk = {_vkey(b['net'], b['via'][0], b['via'][1]) for b in bones if b['via']}
@@ -1149,31 +1103,30 @@ def restore(pcb_data, state, snap):
                           pcb_data, state.config, [n for n in touched if n])
 
 
-def back_down(pcb_data, config, state, net_ids, all_vias=None, all_segments=None,
-              route_index=0, cancel_check=None, progress_callback=None):
-    """After the route: shared vias and stubs that stand in the way of a net
-    that is still open leave the board, and the nets they served and the
-    open nets are routed again. One round, kept only when fewer nets are
-    open after it: otherwise the board, the lists to write and the routing
-    state go back to what they were. Returns the bones removed."""
-    if not getattr(pcb_data, _STATE, None):
-        return 0
+# ------------------------------------------------------------------ rescue
+
+def mirror_rescue(pcb_data, config, state, net_ids, all_vias=None, all_segments=None,
+                  route_index=0, cancel_check=None, progress_callback=None):
+    """After the whole route: a net that is still open and has a front pad
+    and a back pad within reach gets a shared via for them. The open nets are
+    ripped, the shared vias of their copper-free pad pairs laid, and the open
+    nets routed again. One round, kept only when fewer nets are open after
+    it; otherwise the board, the lists to write and the routing state go
+    back to what they were. A run with no open net, or none with a pair in
+    reach, is not touched. Returns the number of shared vias kept."""
     net_ids = [n for n in net_ids if n not in state.diff_pair_by_net_id]
     still_open = open_nets(pcb_data, net_ids)
     if not still_open:
         return 0
-    out = blockers(pcb_data, config, still_open)
-    if not out:
-        print(f"Mirror pads: {len(still_open)} net(s) open, no shared via beside them")
+    if not find_pad_pairs(pcb_data, config, still_open, own_copper=False):
+        print(f"Mirror rescue: {len(still_open)} net(s) open, none with a front/back "
+              f"pad pair in reach")
         return 0
     from rip_up_reroute import rip_up_net
     from obstacle_cache import refresh_net_obstacles
     from reroute_loop import run_reroute_loop
     snap = snapshot(pcb_data, state, (all_vias, all_segments))
-    allowed = set(net_ids)
-    owners = sorted({b['net'] for b in out})
-    # A route that came to rest on a shared via goes with it.
-    for nid in owners:
+    for nid in still_open:
         if nid in state.routed_results:
             saved, _ids, was_in = rip_up_net(
                 nid, pcb_data, state.routed_net_ids, state.routed_net_paths,
@@ -1184,28 +1137,33 @@ def back_down(pcb_data, config, state, net_ids, all_vias=None, all_segments=None
                 state.ripped_route_via_positions, state.layer_map)
             if saved is not None and was_in:
                 state.successful -= 1
-    remove_bones(pcb_data, out, all_vias, all_segments)
+    before = len(pcb_data.vias) + len(pcb_data.segments)
+    stats = lay_mirror_vias(pcb_data, config, still_open, all_vias, all_segments)
+    if len(pcb_data.vias) + len(pcb_data.segments) == before:
+        restore(pcb_data, state, snap)
+        print(f"Mirror rescue: {len(still_open)} net(s) open, no legal shared via site")
+        return 0
     refresh_net_obstacles(state.working_obstacles, state.net_obstacles_cache,
-                          pcb_data, config, owners)
-    queue = [n for n in still_open if n not in owners] + owners
+                          pcb_data, config, still_open)
     names = []
-    for nid in queue:
-        if nid not in allowed or nid in state.queued_net_ids or nid not in pcb_data.nets:
+    for nid in still_open:
+        if nid in state.queued_net_ids or nid not in pcb_data.nets:
             continue
         state.reroute_queue.append(('single', pcb_data.nets[nid].name, nid))
         state.queued_net_ids.add(nid)
         names.append(pcb_data.nets[nid].name)
-    print(f"Mirror pads: back down for {len(still_open)} open net(s): {len(out)} shared "
-          f"via(s)/trunk span(s) of {len(owners)} net(s) removed, re-routing "
-          f"{len(names)} net(s): {', '.join(names)}")
+    print(f"Mirror rescue: {stats['vias']} vias for {len(still_open)} open net(s), "
+          f"re-routing {len(names)} net(s): {', '.join(names)}")
     if names:
         run_reroute_loop(state, route_index_start=route_index,
                          cancel_check=cancel_check, progress_callback=progress_callback)
     left = open_nets(pcb_data, net_ids)
     if len(left) >= len(still_open):
         restore(pcb_data, state, snap)
-        print(f"Mirror pads: open nets {len(still_open)} -> {len(left)} after backing "
-              f"down: no gain, the shared vias are back")
+        print(f"Mirror rescue: open nets {len(still_open)} -> {len(left)}: no gain, "
+              f"the board is as it was")
         return 0
-    print(f"Mirror pads: open nets {len(still_open)} -> {len(left)} after backing down")
-    return len(out)
+    join_centres(pcb_data, all_segments)
+    print(f"Mirror rescue: open nets {len(still_open)} -> {len(left)}, "
+          f"{stats['vias']} shared via(s) kept")
+    return stats['vias']

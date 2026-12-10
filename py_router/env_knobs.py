@@ -384,7 +384,7 @@ def refresh() -> None:
     g['GATE_DEBUG'] = _truthy('KICAD_GATE_DEBUG')
     # Mirror pads (opt-in, mirror_pads.py): a front pad and a back pad of
     # one net within reach of each other get one shared via and a stub each
-    # before the main route; `plan` lays them and routes nothing.
+    # when the net is still open after the whole route (the mirror rescue).
     _mp = _s('KICAD_MIRROR_PADS').strip().lower()
     g['MIRROR_PADS'] = '' if _mp in ('', '0', 'false', 'off', 'no') else _mp
     # Centre distance in mm up to which a front and a back pad share a via;

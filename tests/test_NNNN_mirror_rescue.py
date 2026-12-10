@@ -5,13 +5,21 @@ A pad on the front and a pad on the back that carry the same net and sit
 close to each other need one via between them, whatever their parts are.
 Routed pin by pin, each pad takes its own via.
 
-KICAD_MIRROR_PADS gives every such pair one through via and a stub from each
-pad on its own layer, before the main route. The reach is
+KICAD_MIRROR_PADS is a rescue after the whole route: a net that is still
+open gets one through via for each of its front/back pad pairs in reach and
+a stub from each pad on its own layer, and is routed again. The round is
+kept only when fewer nets are open; otherwise board and routing state go
+back exactly. A run with no open net is not touched: its output is byte
+for byte the output without the knob. The reach is
 2 * (via size + clearance) + the pads' pitch, centre to centre. Two parts
 mirrored at the same place are a group of pairs: their vias stand in row
 order in two staggered columns on the package centre line, and one straight
-inner track per net joins the groups. After the route, a shared via beside
-a net that is still open leaves the board again.
+inner track per net joins the groups.
+
+Identity: a board the route closes completely, routed with the knob on and
+off, gives the same file. Rescue: open nets with pairs in reach are joined
+and kept; a round that closes no net leaves no trace; open nets without a
+pair are not touched.
 
 Fixture 1, single pairs: one two-column part on the front.
   * PA: a pin of the part and a pad of a two-pad part on the back, one pin
@@ -79,7 +87,7 @@ def _fp(ref, x, y, pads, layer):
 
 def _board(names, body, box):
     nets = ['(net 0 "")'] + [f'(net {1 + i} "{n}")' for i, n in enumerate(names)]
-    return ('(kicad_pcb\n\t(version 20241229)\n\t(generator "test_NNNN_mirror_pads")\n'
+    return ('(kicad_pcb\n\t(version 20241229)\n\t(generator "test_NNNN_mirror_rescue")\n'
             '\t(general\n\t\t(thickness 1.6)\n\t)\n'
             '\t(layers\n\t\t(0 "F.Cu" signal)\n\t\t(4 "In1.Cu" signal)\n'
             '\t\t(6 "In2.Cu" signal)\n\t\t(2 "B.Cu" signal)\n\t\t(44 "Edge.Cuts" user)\n\t)\n\t'
@@ -171,9 +179,9 @@ def _project(q):
             'via_diameter': q['via'], 'via_drill': q['drill']}]}}
 
 
-def _run(d, name, text, value='plan', q=RULES):
-    """The prepass as route.py calls it, twice, with the knob at `value` and
-    the route given the board's rules `q`."""
+def _run(d, name, text, value='1', q=RULES):
+    """The shared vias laid as the rescue lays them, twice, with the knob
+    at `value` and the route given the board's rules `q`."""
     import env_knobs
     from kicad_parser import parse_kicad_pcb
     from routing_config import GridRouteConfig
@@ -194,11 +202,11 @@ def _run(d, name, text, value='plan', q=RULES):
                               # A plane layer follows the back layer in a real run's list.
                               layers=list(LAYERS) + ['In2.Cu'])
         vias, segs, log = [], [], io.StringIO()
-        from mirror_pads import mirror_pads_prepass
+        from mirror_pads import lay_mirror_vias
         nets = [n for n in pcb.nets if n]
         with contextlib.redirect_stdout(log):
-            first = mirror_pads_prepass(pcb, cfg, nets, vias, segs)
-            again = mirror_pads_prepass(pcb, cfg, nets, [], [])
+            first = lay_mirror_vias(pcb, cfg, nets, vias, segs)
+            again = lay_mirror_vias(pcb, cfg, nets, [], [])
     finally:
         if old is None:
             os.environ.pop(KNOB, None)
@@ -318,25 +326,10 @@ def check_pairs(r, errs):
     f = r['first']
     if (f['groups'], f['pairs'], f['vias'], f['stubs'], f['nets']) != (0, 3, 3, 6, 3):
         errs.append(f"counts: {f}")
-    # Back down: XA stays open beside PA's shared via; that via leaves the
-    # board and the lists to write, the others stay.
-    with contextlib.redirect_stdout(io.StringIO()):
-        nets = [ids[n] for n in ('PA', 'PB', 'PE')]
-        if mp.open_nets(pcb, nets):
-            errs.append(f"open before backing down: {mp.open_nets(pcb, nets)}")
-        out = mp.blockers(pcb, r['cfg'], [ids['XA']])
-        if sorted(name[b['net']] for b in out) != ['PA']:
-            errs.append(f"blockers of XA: {sorted(name[b['net']] for b in out)}, want PA's")
-        mp.remove_bones(pcb, out, vias, segs)
-        left = sorted({name[c.net_id] for c in vias + segs})
-        on_board = sorted({name[c.net_id] for c in pcb.vias + pcb.segments})
-        if left != ['PB', 'PE'] or on_board != ['PB', 'PE']:
-            errs.append(f"after backing down, copper to write on {left}, on the board {on_board}")
-        if [name[n] for n in mp.open_nets(pcb, nets)] != ['PA']:
-            errs.append("PA is not open again after its shared via left")
-        own = mp.blockers(pcb, r['cfg'], [ids['PB']])
-        if sorted(name[b['net']] for b in own) != ['PB']:
-            errs.append("an open net's own shared via is not backed down")
+    # The shared vias alone close the three two-pad nets.
+    nets = [ids[n] for n in ('PA', 'PB', 'PE')]
+    if mp.open_nets(pcb, nets):
+        errs.append(f"open after laying the shared vias: {mp.open_nets(pcb, nets)}")
 
 
 def check_groups(r, errs):
@@ -478,7 +471,7 @@ def check_rules(d, r, errs):
 
 
 def check_restore(r, errs):
-    """A back-down round that gains nothing leaves no trace."""
+    """A rescue round that gains nothing leaves no trace."""
     import types
     import mirror_pads as mp
     pcb, vias, segs = r['pcb'], r['vias'], r['segs']
@@ -620,8 +613,181 @@ def check_join_centres(d, errs):
         errs.append("join centres: a move nearer another net than the via or the track was kept")
 
 
+def _rescue_board(d, name):
+    """The single-pairs fixture, parsed, with no copper on it yet."""
+    from kicad_parser import parse_kicad_pcb
+    from routing_config import GridRouteConfig
+    p = os.path.join(d, name + '.kicad_pcb')
+    with open(p, 'w', encoding='utf-8') as f:
+        f.write(pairs_board())
+    with open(os.path.join(d, name + '.kicad_pro'), 'w', encoding='utf-8') as f:
+        json.dump(_project(RULES), f)
+    pcb = parse_kicad_pcb(evidence(p))
+    cfg = GridRouteConfig(track_width=RULES['track'], clearance=RULES['clearance'],
+                          via_size=RULES['via'], via_drill=RULES['drill'], grid_step=0.1,
+                          layers=list(LAYERS) + ['In2.Cu'])
+    return pcb, cfg, {n.name: nid for nid, n in pcb.nets.items()}
+
+
+def _rescue(pcb, cfg, nets, vias, segs, state):
+    """mirror_rescue with the re-route and the obstacle map stubbed out:
+    the re-route records what it was handed and routes nothing."""
+    import types
+    import env_knobs
+    import mirror_pads as mp
+    import obstacle_cache
+    import reroute_loop
+    seen = []
+    old = (reroute_loop.run_reroute_loop, obstacle_cache.refresh_net_obstacles,
+           os.environ.get(KNOB))
+    reroute_loop.run_reroute_loop = lambda st, **kw: seen.append(list(st.reroute_queue))
+    obstacle_cache.refresh_net_obstacles = lambda *a, **kw: None
+    os.environ[KNOB] = '1'
+    env_knobs.refresh()
+    log = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(log):
+            kept = mp.mirror_rescue(pcb, cfg, state, nets, vias, segs)
+    finally:
+        reroute_loop.run_reroute_loop, obstacle_cache.refresh_net_obstacles = old[:2]
+        if old[2] is None:
+            os.environ.pop(KNOB, None)
+        else:
+            os.environ[KNOB] = old[2]
+        env_knobs.refresh()
+    return kept, seen, log.getvalue()
+
+
+def _state(pcb, cfg):
+    import types
+    return types.SimpleNamespace(
+        pcb_data=pcb, config=cfg,
+        diff_pair_by_net_id={}, routed_results={}, results=[], routed_net_ids=[],
+        queued_net_ids=set(), reroute_queue=[], successful=3, failed=2,
+        working_obstacles=None, net_obstacles_cache=None)
+
+
+def check_rescue(d, errs):
+    """Open nets with a pair in reach are joined and kept; a round that
+    closes no net is undone; open nets without a pair are not touched."""
+    import copy
+    import mirror_pads as mp
+    # Kept: PA and PB are two-pad nets; their shared vias close them.
+    pcb, cfg, ids = _rescue_board(d, 'rescue_keep')
+    vias, segs, st = [], [], _state(pcb, cfg)
+    nets = [ids['PA'], ids['PB'], ids['PC']]
+    kept, seen, log = _rescue(pcb, cfg, nets, vias, segs, st)
+    left = mp.open_nets(pcb, nets)
+    print(f"  rescue, pairs in reach: {kept} shared via(s) kept, open nets 3 -> {len(left)}")
+    if 'Mirror rescue: ' not in log or not kept:
+        errs.append(f"rescue: nothing laid for open nets with pairs in reach ({log!r})")
+    if left != [ids['PC']]:
+        errs.append(f"rescue: open after the round {left}, want only PC (out of reach)")
+    if not seen or sorted(n for _, _, n in seen[0]) != sorted(nets):
+        errs.append(f"rescue: the open nets were not handed to the re-route ({seen})")
+    if any(v.net_id not in (ids['PA'], ids['PB']) for v in vias):
+        errs.append("rescue: a shared via on a net without a pair in reach")
+    # Undone: PA has a third pad far off, so its pair alone closes nothing.
+    pcb, cfg, ids = _rescue_board(d, 'rescue_undo')
+    far = copy.copy(pcb.pads_by_net[ids['PC']][0])
+    far.net_id, far.net_name = ids['PA'], 'PA'
+    far.global_x, far.global_y = far.global_x - 2.0, far.global_y + 3.0
+    pcb.pads_by_net[ids['PA']].append(far)
+    vias, segs, st = [], [], _state(pcb, cfg)
+    held = (pcb.segments, pcb.vias, vias, segs, st.reroute_queue, st.queued_net_ids)
+    was = (list(pcb.segments), list(pcb.vias), list(getattr(pcb, mp._STATE, [])))
+    kept, seen, log = _rescue(pcb, cfg, [ids['PA']], vias, segs, st)
+    print(f"  rescue, round closes nothing: {kept} kept, re-routed {len(seen)} time(s)")
+    if not seen:
+        errs.append("rescue: the no-gain round never ran, the check is vacuous")
+    if kept or 'no gain' not in log:
+        errs.append(f"rescue: a round that closed no net was kept ({log!r})")
+    now = (pcb.segments, pcb.vias, vias, segs, st.reroute_queue, st.queued_net_ids)
+    if any(a is not b for a, b in zip(held, now)):
+        errs.append("rescue undo: a container was replaced")
+    if (list(pcb.segments), list(pcb.vias), list(getattr(pcb, mp._STATE, []))) != was \
+            or vias or segs or st.reroute_queue or st.queued_net_ids \
+            or (st.successful, st.failed) != (3, 2):
+        errs.append("rescue undo: the board or the routing state differs from before")
+    # Not touched: PC is open with no pair in reach.
+    pcb, cfg, ids = _rescue_board(d, 'rescue_none')
+    vias, segs, st = [], [], _state(pcb, cfg)
+    kept, seen, log = _rescue(pcb, cfg, [ids['PC']], vias, segs, st)
+    if kept or seen or pcb.vias or pcb.segments or getattr(pcb, mp._STATE, None):
+        errs.append("rescue: an open net without a pair in reach changed the board")
+
+
+def identity_board():
+    """Two short nets the route closes on its own, each with a front pad
+    and a back pad in reach of each other."""
+    names = ['NA', 'NB', 'XA', 'XB']
+    ids = {n: 1 + i for i, n in enumerate(names)}
+    body = _fp('U1', CX, CY, [
+        _smd('1', 0.0, 0.0, ids['NA'], 'NA', 'F.Cu', SMALL),
+        _smd('2', 2.0, 0.0, ids['NB'], 'NB', 'F.Cu', SMALL)], 'F.Cu')
+    body += _fp('U2', CX, CY + 0.8, [
+        _smd('1', 0.0, 0.0, ids['NA'], 'NA', 'B.Cu', SMALL),
+        _smd('2', 2.0, 0.0, ids['NB'], 'NB', 'B.Cu', SMALL)], 'B.Cu')
+    body += _fp('U3', CX + 6.0, CY, [
+        _smd('1', 0.0, 0.0, ids['XA'], 'XA', 'F.Cu', SMALL),
+        _smd('2', 0.0, 3.0, ids['XA'], 'XA', 'F.Cu', SMALL)], 'F.Cu')
+    return _board(names, body, (CX - 6, CY - 6, CX + 12, CY + 6))
+
+
+def check_identity(d, errs):
+    """A board the route closes completely: knob on and off, same file."""
+    import env_knobs
+    from route import batch_route
+    src = os.path.join(d, 'identity.kicad_pcb')
+    with open(src, 'w', encoding='utf-8') as f:
+        f.write(identity_board())
+    with open(os.path.join(d, 'identity.kicad_pro'), 'w', encoding='utf-8') as f:
+        json.dump(_project(RULES), f)
+    import itertools
+    import uuid
+    out, logs, old, uuid4 = {}, {}, os.environ.get(KNOB), uuid.uuid4
+    try:
+        for value in ('', '1'):
+            # The writer mints a fresh uuid4 per item: the same sequence for
+            # both runs, so the files compare byte for byte.
+            seq = itertools.count(1)
+            uuid.uuid4 = lambda: uuid.UUID(int=next(seq))
+            if value:
+                os.environ[KNOB] = value
+            else:
+                os.environ.pop(KNOB, None)
+            env_knobs.refresh()
+            dst = os.path.join(d, f'identity_out{value or 0}.kicad_pcb')
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                ok, fail, _t = batch_route(src, dst, ['NA', 'NB', 'XA'],
+                                           layers=list(LAYERS), track_width=RULES['track'],
+                                           clearance=RULES['clearance'],
+                                           via_size=RULES['via'], via_drill=RULES['drill'])[:3]
+            with open(dst, 'rb') as f:
+                out[value] = f.read()
+            logs[value] = (ok, fail, log.getvalue())
+    finally:
+        uuid.uuid4 = uuid4
+        if old is None:
+            os.environ.pop(KNOB, None)
+        else:
+            os.environ[KNOB] = old
+        env_knobs.refresh()
+    ok, fail, log = logs['1']
+    print(f"  identity: {ok} routed, {fail} failed; outputs "
+          f"{'identical' if out[''] == out['1'] else 'DIFFER'} ({len(out['1'])} bytes)")
+    if fail or ok != 3:
+        errs.append(f"identity: the route left nets open ({ok} routed, {fail} failed), "
+                    f"the check is vacuous")
+    if 'Mirror rescue' in log:
+        errs.append("identity: the rescue ran on a board with no open net")
+    if out[''] != out['1']:
+        errs.append("identity: knob on and off give different files on a closed board")
+
+
 def main():
-    d = tempfile.mkdtemp(prefix='t_mirror_pads_')
+    d = tempfile.mkdtemp(prefix='t_mirror_rescue_')
     errs = []
     try:
         r1 = _run(d, 'pairs', pairs_board())
@@ -629,8 +795,8 @@ def main():
         import env_knobs
         os.environ.pop(KNOB, None)
         env_knobs.refresh()
-        if r1['mode'] != 'plan' or env_knobs.MIRROR_PADS:
-            errs.append(f"knob: 'plan' reads as {r1['mode']!r}, unset as {env_knobs.MIRROR_PADS!r}")
+        if r1['mode'] != '1' or env_knobs.MIRROR_PADS:
+            errs.append(f"knob: '1' reads as {r1['mode']!r}, unset as {env_knobs.MIRROR_PADS!r}")
         check_pairs(r1, errs)
         check_groups(r2, errs)
         check_hostile(d, errs)
@@ -639,6 +805,8 @@ def main():
         check_stub_legs(errs)
         check_graze(d, errs)
         check_join_centres(d, errs)
+        check_rescue(d, errs)
+        check_identity(d, errs)
     finally:
         shutil.rmtree(d, ignore_errors=True)
     for e in errs:
