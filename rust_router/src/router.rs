@@ -2,7 +2,7 @@
 
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::BinaryHeap;
+use crate::open_set::OpenSet;
 
 use crate::obstacle_map::GridObstacleMap;
 use crate::types::{GridState, OpenEntry, RouteStats, SearchSink, StatsSink, FrontierSink, DIRECTIONS, ORTHO_COST, DIAG_COST, DEFAULT_TURN_COST};
@@ -380,7 +380,7 @@ impl TargetHint {
 }
 
 pub(crate) struct GridSearch {
-    pub(crate) open_set: BinaryHeap<OpenEntry>,
+    pub(crate) open_set: OpenSet,
     pub(crate) store: NodeStore,
     path_vias: FxHashMap<u64, Vec<(i32, i32)>>,
     counter: u32,
@@ -450,7 +450,7 @@ impl GridSearch {
             Some(target_states[0].as_key())
         } else { None };
 
-        let mut open_set = BinaryHeap::new();
+        let mut open_set = OpenSet::new();
         let mut store = NodeStore::new();
         // Track via positions for each node's path (only if via_exclusion_radius > 0):
         // node key -> list of (gx, gy) via positions on the path to that node
