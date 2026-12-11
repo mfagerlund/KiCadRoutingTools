@@ -6,6 +6,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::types::{pack_xy, unpack_xy};
 use crate::count_grid::CountGrid;
+use crate::prox_grid::ProxGrid;
 
 /// Per-layer bitmap of blocked cells (S2, issue #384). A PURE CACHE of
 /// "refcount > 0" for `GridObstacleMap.blocked_cells`: the refcount hashmaps
@@ -287,7 +288,7 @@ pub struct GridObstacleMap {
     /// Stub proximity costs: (gx, gy) -> cost
     pub stub_proximity: FxHashMap<u64, i32>,
     /// Layer-specific proximity costs (for track proximity on same layer)
-    pub layer_proximity_costs: Vec<FxHashMap<u64, i32>>,
+    pub layer_proximity_costs: Vec<ProxGrid>,
     /// Number of layers
     #[pyo3(get)]
     pub num_layers: usize,
@@ -331,7 +332,7 @@ impl GridObstacleMap {
             blocked_vias: CountGrid::default(),
             blocked_vias_rungs: Vec::new(),
             stub_proximity: FxHashMap::default(),
-            layer_proximity_costs: (0..num_layers).map(|_| FxHashMap::default()).collect(),
+            layer_proximity_costs: (0..num_layers).map(|_| ProxGrid::default()).collect(),
             num_layers,
             bga_zones: Vec::new(),
             bga_proximity_radius: 0,
@@ -991,7 +992,7 @@ impl GridObstacleMap {
         h = h.wrapping_add(item(8, self.bga_proximity_radius as u32 as u64, self.num_layers as u64));
         for (&k, &v) in self.stub_proximity.iter() { h = h.wrapping_add(item(9, k, v as u32 as u64)); }
         for (layer, m) in self.layer_proximity_costs.iter().enumerate() {
-            for (&k, &v) in m.iter() { h = h.wrapping_add(item(10 + (layer as u64) * 16, k, v as u32 as u64)); }
+            m.for_each(|k, v| { h = h.wrapping_add(item(10 + (layer as u64) * 16, k, v as u32 as u64)); });
         }
         for &k in self.allowed_cells.iter() { h = h.wrapping_add(item(11, k, 0)); }
         for &k in self.free_via_positions.iter() { h = h.wrapping_add(item(12, k, 0)); }
@@ -1433,9 +1434,7 @@ impl GridObstacleMap {
     /// Set layer-specific proximity cost (for track proximity on same layer)
     pub fn set_layer_proximity(&mut self, gx: i32, gy: i32, layer: usize, cost: i32) {
         if layer < self.num_layers && cost > 0 {
-            let key = pack_xy(gx, gy);
-            let entry = self.layer_proximity_costs[layer].entry(key).or_insert(0);
-            *entry = (*entry).max(cost);
+            self.layer_proximity_costs[layer].set_max(gx, gy, cost);
         }
     }
 
@@ -1443,15 +1442,27 @@ impl GridObstacleMap {
     /// Array should have shape (N, 4) with columns [layer, gx, gy, cost]
     pub fn set_layer_proximity_batch(&mut self, costs: PyReadonlyArray2<i32>) {
         let arr = costs.as_array();
+        // Bounding box per layer first, so each grid grows at most once.
+        let mut bbox = vec![(i32::MAX, i32::MAX, i32::MIN, i32::MIN); self.num_layers];
+        for row in arr.rows() {
+            let layer = row[0] as usize;
+            if layer < self.num_layers && row[3] > 0 {
+                let b = &mut bbox[layer];
+                *b = (b.0.min(row[1]), b.1.min(row[2]), b.2.max(row[1]), b.3.max(row[2]));
+            }
+        }
+        for (layer, b) in bbox.iter().enumerate() {
+            if b.0 <= b.2 {
+                self.layer_proximity_costs[layer].reserve_cells(b.0, b.1, b.2, b.3);
+            }
+        }
         for row in arr.rows() {
             let layer = row[0] as usize;
             let gx = row[1];
             let gy = row[2];
             let cost = row[3];
             if layer < self.num_layers && cost > 0 {
-                let key = pack_xy(gx, gy);
-                let entry = self.layer_proximity_costs[layer].entry(key).or_insert(0);
-                *entry = (*entry).max(cost);
+                self.layer_proximity_costs[layer].set_max(gx, gy, cost);
             }
         }
     }
@@ -1462,10 +1473,7 @@ impl GridObstacleMap {
         if layer >= self.num_layers || self.layer_proximity_costs[layer].is_empty() {
             return 0;
         }
-        self.layer_proximity_costs[layer]
-            .get(&pack_xy(gx, gy))
-            .copied()
-            .unwrap_or(0)
+        self.layer_proximity_costs[layer].get(gx, gy)
     }
 
     /// Clear layer-specific proximity costs
