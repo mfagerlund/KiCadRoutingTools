@@ -1860,4 +1860,125 @@ mod rect_tests {
             }
         }
     }
+
+    /// A bitmap with the given window and random cell bits (tail bits zero).
+    fn random_bitmap(next: &mut impl FnMut() -> u64, layers: usize, min_x: i32, min_y: i32,
+                     width: i32, height: i32) -> BlockedBitmap {
+        let mut bm = BlockedBitmap::new(layers);
+        bm.min_x = min_x;
+        bm.min_y = min_y;
+        bm.width = width;
+        bm.height = height;
+        bm.words_per_layer = (width as usize * height as usize + 63) / 64;
+        bm.bits = (0..layers * bm.words_per_layer).map(|_| next()).collect();
+        let tail = width as usize * height as usize;
+        for l in 0..layers {
+            for i in tail..bm.words_per_layer * 64 {
+                bm.bits[l * bm.words_per_layer + (i >> 6)] &= !(1u64 << (i & 63));
+            }
+        }
+        bm
+    }
+
+    /// Widths and shifts on word boundaries (0, 64, 128) and just off them,
+    /// and the zero-growth remap, which must return the old bits unchanged.
+    #[test]
+    fn remap_word_aligned_and_zero_shifts() {
+        let mut seed: u64 = 0x1234_5678_9ABC_DEF1;
+        let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        for &w in &[1, 63, 64, 65, 127, 128, 129, 192] {
+            for &h in &[1, 2, 3, 7] {
+                for &gl in &[0, 1, 63, 64, 65, 128] {
+                    for &gr in &[0, 64, 3] {
+                        for &gt in &[0, 1, 2] {
+                            let bm = random_bitmap(&mut next, 2, -64, -1, w, h);
+                            let (nx, ny, nw, nh) = (bm.min_x - gl, bm.min_y - gt, w + gl + gr, h + gt + 1);
+                            assert_eq!(bm.remap(nx, ny, nw, nh), bm.remap_bitwise(nx, ny, nw, nh),
+                                       "w{w} h{h} gl{gl} gr{gr} gt{gt}");
+                        }
+                    }
+                }
+                let bm = random_bitmap(&mut next, 3, 5, -7, w, h);
+                assert_eq!(bm.remap(bm.min_x, bm.min_y, w, h), bm.bits, "zero growth w{w} h{h}");
+            }
+        }
+    }
+
+    /// Stray bits past the last cell of the old window (never written by
+    /// set(), but possible in principle) are dropped by both remaps alike, and
+    /// the new window's tail stays zero.
+    #[test]
+    fn remap_ignores_old_tail_bits() {
+        let mut seed: u64 = 0x0F0F_1357_2468_ACE1;
+        let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        for case in 0..2000 {
+            let (w, h) = (1 + (next() % 130) as i32, 1 + (next() % 9) as i32);
+            let mut bm = random_bitmap(&mut next, 2, -300, 40, w, h);
+            for wd in bm.bits.iter_mut() { *wd |= next(); } // garbage everywhere incl. tail
+            let (gl, gr, gb) = ((next() % 70) as i32, (next() % 70) as i32, (next() % 3) as i32);
+            let (nx, ny, nw, nh) = (bm.min_x - gl, bm.min_y, w + gl + gr, h + gb);
+            let got = bm.remap(nx, ny, nw, nh);
+            assert_eq!(got, bm.remap_bitwise(nx, ny, nw, nh), "case {case}");
+            let words = (nw as usize * nh as usize + 63) / 64;
+            for l in 0..2 {
+                for i in (nw as usize * nh as usize)..words * 64 {
+                    assert_eq!((got[l * words + (i >> 6)] >> (i & 63)) & 1, 0, "case {case} tail bit {i}");
+                }
+            }
+        }
+    }
+
+    /// grow_to_include end to end (no overflow): the new bits equal the
+    /// upstream bit loop over the window grow chose, including calls for a
+    /// cell already inside the window (margin-only growth) and calls whose
+    /// growth the cap refuses (no change at all).
+    #[test]
+    fn grow_to_include_matches_bitwise_reference() {
+        let mut seed: u64 = 0xDEAD_BEEF_CAFE_F00D;
+        let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        for case in 0..2000 {
+            let layers = 1 + (next() % 3) as usize;
+            let (w, h) = (1 + (next() % 300) as i32, 1 + (next() % 300) as i32);
+            let (mx, my) = ((next() % 4000) as i32 - 2000, (next() % 4000) as i32 - 2000);
+            let mut bm = random_bitmap(&mut next, layers, mx, my, w, h);
+            let before = bm.clone();
+            let (gx, gy) = match case % 4 {
+                0 => (mx + (next() % w as u64) as i32, my + (next() % h as u64) as i32), // inside
+                3 => (mx + 9000, my - 9000), // far: the cap refuses it
+                _ => ((next() % 1200) as i32 - 600 + mx, (next() % 1200) as i32 - 600 + my),
+            };
+            bm.grow_to_include(gx, gy);
+            assert!(bm.min_x <= before.min_x && bm.min_y <= before.min_y, "case {case}");
+            let want = before.remap_bitwise(bm.min_x, bm.min_y, bm.width, bm.height);
+            assert_eq!(bm.bits, want, "case {case} grow to ({gx},{gy})");
+        }
+        // Refused by the cap: window and bits untouched.
+        let mut bm = random_bitmap(&mut next, 1, 0, 0, 100, 100);
+        let before = bm.clone();
+        bm.grow_to_include(1 << 20, 1 << 20);
+        assert_eq!((bm.min_x, bm.min_y, bm.width, bm.height), (0, 0, 100, 100));
+        assert_eq!(bm.bits, before.bits);
+    }
+
+    /// Large windows near the cell cap and windows at the far ends of the
+    /// i32 range remap like the bit loop (index arithmetic stays in range).
+    #[test]
+    fn remap_large_and_extreme_windows() {
+        let mut seed: u64 = 0x5555_AAAA_3333_CCCC;
+        let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        // ~2/3 of the cap per layer, grown to just under it.
+        let mut bm = random_bitmap(&mut next, 1, -3000, -2500, 6000, 7000);
+        let before = bm.clone();
+        bm.grow_to_include(-3000 - 1500, 4500 + 129);
+        assert!((bm.width as i64) * (bm.height as i64) <= BITMAP_MAX_CELLS);
+        assert!(bm.width > before.width && bm.height > before.height, "grew");
+        assert_eq!(bm.bits, before.remap_bitwise(bm.min_x, bm.min_y, bm.width, bm.height));
+        // Origins near i32::MIN and windows ending near i32::MAX.
+        for &(mx, my) in &[(i32::MIN + 200, i32::MIN + 300), (i32::MAX - 500, i32::MAX - 400),
+                           (i32::MIN + 130, i32::MAX - 600)] {
+            let bm = random_bitmap(&mut next, 2, mx, my, 200, 50);
+            let (nx, ny, nw, nh) = (mx - 67, my - 64, 200 + 67 + 100, 50 + 64 + 100);
+            assert_eq!(bm.remap(nx, ny, nw, nh), bm.remap_bitwise(nx, ny, nw, nh), "({mx},{my})");
+        }
+    }
 }
