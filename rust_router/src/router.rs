@@ -1553,6 +1553,7 @@ impl GridRouter {
 #[cfg(test)]
 mod node_store_tests {
     use super::*;
+    use std::collections::BinaryHeap;
 
     /// The pre-shortcut lookups: cache emptied before every ensure_index and
     /// every neighbour read through the tile hash map.
