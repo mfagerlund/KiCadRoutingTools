@@ -174,6 +174,77 @@ class SegmentIndex:
             for gy in range(gy1, gy2):
                 grid[(gx, gy, layer)].append(item)
 
+    #: below this many cell entries `add_strokes` adds track by track
+    BULK_MIN_ENTRIES = 4096
+
+    def add_strokes(self, strokes):
+        """`add(seg, 2 * i)` for every stroke `seg` that is not None, in
+        stroke order: the same cells, made in the same order, each holding the
+        same items in the same order. A large set is laid out with numpy (the
+        same float floor division as `add`) and its lists are cut from one."""
+        idx = [i for i, s in enumerate(strokes) if s is not None]
+        if not idx:
+            return
+        import numpy as np
+        cs = self.cell_size
+        a = np.array([(strokes[i].start_x, strokes[i].start_y,
+                       strokes[i].end_x, strokes[i].end_y) for i in idx],
+                     dtype=np.float64)
+        gx1 = np.floor_divide(np.minimum(a[:, 0], a[:, 2]), cs)
+        gx2 = np.floor_divide(np.maximum(a[:, 0], a[:, 2]), cs)
+        gy1 = np.floor_divide(np.minimum(a[:, 1], a[:, 3]), cs)
+        gy2 = np.floor_divide(np.maximum(a[:, 1], a[:, 3]), cs)
+        if not (np.isfinite(gx1).all() and np.isfinite(gx2).all()
+                and np.isfinite(gy1).all() and np.isfinite(gy2).all()):
+            for i in idx:
+                self.add(strokes[i], 2 * i)
+            return
+        gx1, gx2 = gx1.astype(np.int64), gx2.astype(np.int64)
+        gy1, gy2 = gy1.astype(np.int64), gy2.astype(np.int64)
+        ny = gy2 - gy1 + 1
+        cnt = (gx2 - gx1 + 1) * ny
+        total = int(cnt.sum())
+        if total < self.BULK_MIN_ENTRIES:
+            for i in idx:
+                self.add(strokes[i], 2 * i)
+            return
+        # every (track, cell) entry in add's order: track by track, x outer
+        rep = np.repeat(np.arange(len(idx)), cnt)
+        k = np.arange(total) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+        gx = gx1[rep] + k // ny[rep]
+        gy = gy1[rep] + k % ny[rep]
+        layers = {}
+        lay = np.array([layers.setdefault(strokes[i].layer, len(layers))
+                        for i in idx], dtype=np.int64)[rep]
+        names = list(layers)
+        # one integer per cell; cells numbered in the order add makes them
+        x0, y0 = gx.min(), gy.min()
+        wx, wy = int(gx.max() - x0) + 1, int(gy.max() - y0) + 1
+        if wx * wy * len(names) >= 2 ** 62:
+            for i in idx:
+                self.add(strokes[i], 2 * i)
+            return
+        code = (lay * wx + (gx - x0)) * wy + (gy - y0)
+        _u, first, inv = np.unique(code, return_index=True, return_inverse=True)
+        rank = np.empty(len(first), dtype=np.int64)
+        order = np.argsort(first, kind='stable')
+        rank[order] = np.arange(len(first))
+        perm = np.argsort(rank[inv], kind='stable')
+        heads = first[order]
+        ends = np.cumsum(np.bincount(rank[inv], minlength=len(first)))
+        starts = (ends - np.bincount(rank[inv], minlength=len(first))).tolist()
+        items = [(strokes[i], 2 * i) for i in idx]
+        flat = [items[j] for j in rep[perm].tolist()]
+        keys = zip(gx[heads].tolist(), gy[heads].tolist(),
+                   [names[c] for c in lay[heads].tolist()])
+        grid = self.grid
+        if grid:
+            for key, s0, s1 in zip(keys, starts, ends.tolist()):
+                grid[key].extend(flat[s0:s1])
+        else:
+            grid.update(zip(keys, [flat[s0:s1] for s0, s1
+                                   in zip(starts, ends.tolist())]))
+
     def query_at(self, x: float, y: float, layer: str):
         """Return all segments that might contain point (x, y) on layer."""
         gx, gy = int(x // self.cell_size), int(y // self.cell_size)
@@ -1668,11 +1739,8 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
                         default=0.0)
     _max_reach = max((max_point_size + max_seg_width) / 2, tolerance)
     seg_index = SegmentIndex(cell_size=max(_max_reach * 1.01, 0.05))
-    for seg_idx, seg in enumerate(strokes):
-        if seg is None:
-            continue  # footprint copper: no T-junction/through-pad credit
-        seg_start_id = seg_idx * 2
-        seg_index.add(seg, seg_start_id)
+    # (footprint copper, a None stroke: no T-junction/through-pad credit)
+    seg_index.add_strokes(strokes)
 
     # A track that passes THROUGH a pad mid-span connects it even though
     # neither endpoint lands anywhere near the pad -- e.g. a fanout tap
