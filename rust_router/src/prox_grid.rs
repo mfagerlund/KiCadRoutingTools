@@ -366,4 +366,171 @@ mod tests {
         assert!(!g.spilled);
         check(&g, &m, &[(5, 5), (6, 5)]);
     }
+
+
+    fn put(g: &mut ProxGrid, m: &mut FxHashMap<u64, i32>, x: i32, y: i32, c: i32) {
+        g.set_max(x, y, c);
+        let e = m.entry(pack_xy(x, y)).or_insert(0);
+        *e = (*e).max(c);
+    }
+
+    fn bounded(g: &ProxGrid) {
+        assert!((g.tw as i64) * (g.th as i64) <= TABLE_MAX_TILES);
+        assert!(g.table.len() as i64 <= TABLE_MAX_TILES);
+        assert!(g.used <= TILE_CAP && g.keys.len() == g.used);
+    }
+
+    #[test]
+    fn tile_boundaries_and_i32_extremes() {
+        let mut g = ProxGrid::default();
+        let mut m: FxHashMap<u64, i32> = FxHashMap::default();
+        let edges = [-17, -16, -15, -1, 0, 1, 15, 16, 17, 31, 32];
+        let mut probes = Vec::new();
+        let mut c = 1;
+        for &x in &edges {
+            for &y in &edges {
+                put(&mut g, &mut m, x, y, c);
+                c = c % 9 + 1;
+            }
+        }
+        for &x in &edges {
+            for &y in &edges {
+                for d in -1..=1 {
+                    probes.push((x + d, y));
+                    probes.push((x, y + d));
+                }
+            }
+        }
+        check(&g, &m, &probes);
+        // extremes: far outside any table, must spill and keep values
+        for &(x, y) in &[(i32::MIN, i32::MIN), (i32::MAX, i32::MAX), (i32::MIN, i32::MAX),
+                         (i32::MAX, 0), (0, i32::MIN)] {
+            put(&mut g, &mut m, x, y, 7);
+            probes.push((x, y));
+            probes.push((x.wrapping_add(1), y));
+        }
+        // after the spill, cells in existing blocks and in new tiles
+        put(&mut g, &mut m, 3, 3, 100);
+        put(&mut g, &mut m, 5000, -5000, 4);
+        put(&mut g, &mut m, 5000, -5000, 2);
+        probes.extend([(3, 3), (5000, -5000), (5001, -5000)]);
+        assert!(g.spilled);
+        check(&g, &m, &probes);
+        bounded(&g);
+        let cl = g.clone();
+        check(&cl, &m, &probes);
+    }
+
+    /// Mirror of obstacle_map::set_layer_proximity_batch for one layer:
+    /// bbox of the stored rows, one reserve, then rows in input order.
+    fn batch(g: &mut ProxGrid, m: &mut FxHashMap<u64, i32>, rows: &[(i32, i32, i32)]) {
+        let mut b = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for &(x, y, c) in rows {
+            if c > 0 {
+                b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+            }
+        }
+        if b.0 <= b.2 {
+            g.reserve_cells(b.0, b.1, b.2, b.3);
+        }
+        for &(x, y, c) in rows {
+            if c > 0 {
+                put(g, m, x, y, c);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_reserve_matches_map_incl_outlier_and_nonpositive() {
+        let mut s = 99u64;
+        for case in 0..6 {
+            let mut g = ProxGrid::default();
+            let mut m: FxHashMap<u64, i32> = FxHashMap::default();
+            let mut probes = Vec::new();
+            for round in 0..3 {
+                let mut rows = Vec::new();
+                for _ in 0..3000 {
+                    let x = (lcg(&mut s) % 900) as i32 - 450 + round * 2000;
+                    let y = (lcg(&mut s) % 900) as i32 - 450;
+                    let c = (lcg(&mut s) % 40) as i32 - 5; // includes 0 and negatives
+                    rows.push((x, y, c));
+                    probes.push((x, y));
+                }
+                if case % 2 == 1 {
+                    // one far outlier makes the bbox exceed the table cap
+                    rows.push((i32::MAX - 3, i32::MIN + 3, 11));
+                    probes.push((i32::MAX - 3, i32::MIN + 3));
+                }
+                if case >= 4 {
+                    // outlier with cost 0 must not affect anything
+                    rows.push((i32::MIN, i32::MIN, 0));
+                }
+                batch(&mut g, &mut m, &rows);
+                check(&g, &m, &probes);
+                bounded(&g);
+                if case % 2 == 0 {
+                    assert!(!g.spilled, "case {case} round {round}");
+                }
+            }
+            g.clear();
+            m.clear();
+            check(&g, &m, &probes);
+            batch(&mut g, &mut m, &[(1, 1, 5), (1, 1, 3), (-1, -1, 2)]);
+            check(&g, &m, &[(1, 1), (-1, -1), (0, 0)]);
+        }
+    }
+
+    #[test]
+    fn clone_is_independent_and_clear_reuses_pool() {
+        let mut g = ProxGrid::default();
+        let mut m: FxHashMap<u64, i32> = FxHashMap::default();
+        for i in 0..500 {
+            put(&mut g, &mut m, i * 3 - 700, i * 5 - 1200, 1 + i % 13);
+        }
+        put(&mut g, &mut m, i32::MAX, 0, 9); // spilled state
+        let mut c = g.clone();
+        let mut mc = m.clone();
+        put(&mut c, &mut mc, 1, 1, 77);
+        put(&mut g, &mut m, 2, 2, 55);
+        check(&g, &m, &[(1, 1), (2, 2), (i32::MAX, 0)]);
+        check(&c, &mc, &[(1, 1), (2, 2), (i32::MAX, 0)]);
+        // clear keeps blocks zeroed: old cells read 0 in the new window use
+        let pool = g.tiles.len();
+        g.clear();
+        m.clear();
+        assert_eq!(g.tiles.len(), pool);
+        assert!(g.tiles.iter().all(|t| t.iter().all(|&v| v == 0)));
+        put(&mut g, &mut m, 40_000, 40_000, 3);
+        let probes: Vec<(i32, i32)> = (0..500).map(|i| (i * 3 - 700, i * 5 - 1200)).collect();
+        check(&g, &m, &probes);
+        // clone of an empty grid, then use it
+        let mut e = ProxGrid::default().clone();
+        let mut me: FxHashMap<u64, i32> = FxHashMap::default();
+        put(&mut e, &mut me, -3, 4, 2);
+        check(&e, &me, &[(-3, 4), (4, -3)]);
+        // the source grid is untouched by edits to the clone
+        check(&c, &mc, &[(1, 1), (40_000, 40_000)]);
+    }
+
+    #[test]
+    fn large_board_area_stays_dense_and_bounded() {
+        // a 235 x 420 mm board at 0.1 mm = 2350 x 4200 cells,
+        // every cell set: must fit in tiles (no spill) under the caps.
+        let mut g = ProxGrid::default();
+        g.reserve_cells(0, 0, 2349, 4199);
+        for y in (0..4200).step_by(7) {
+            for x in (0..2350).step_by(3) {
+                g.set_max(x, y, 1 + (x ^ y) % 50);
+            }
+        }
+        for y in 0..4200 {
+            g.set_max(2349, y, 1);
+            g.set_max(0, y, 1);
+        }
+        assert!(!g.spilled && g.overflow.is_empty());
+        bounded(&g);
+        let tiles = ((2350 + 15) / 16) * ((4200 + 15) / 16);
+        assert!(g.used <= tiles, "{} > {}", g.used, tiles);
+        assert!(g.heap_bytes() < 48 << 20, "{}", g.heap_bytes());
+    }
 }
