@@ -870,6 +870,7 @@ def _edge_band_grid(gmin_x: int, gmin_y: int, gmax_x: int, gmax_y: int, grid_mar
 # bool mask), and the clip-window-keyed cutout cache grew one entry set per
 # distinct tap window for the whole run (crkbd: 172+ entries and climbing).
 _EDGE_MASK_CACHE_MAX = 8       # masks (window grids shared separately)
+_EDGE_BOARD_MASK_CACHE: dict = {}   # (outline bytes, step, clearance) -> board mask
 # Outline rasters above this many cells are not built whole for a smaller
 # window (memory: the banded distance holds a float64 per cell while it runs).
 _EDGE_BOARD_MASK_MAX_CELLS = 8_000_000
@@ -960,10 +961,10 @@ def _board_edge_cell_mask_cached(pcb_data, coord: GridCoord, board_outline,
             coord, board_outline, gmin_x, gmin_y, gmax_x, gmax_y,
             grid_margin, edge_clearance)
         return gx_flat, gy_flat, mask
-    cache = getattr(pcb_data, '_edge_board_mask_cache', None)
-    if cache is None:
-        cache = {}
-        pcb_data._edge_board_mask_cache = cache
+    # Module-level: make_local_window hands every tap window a fresh shallow
+    # copy of pcb_data, so a cache on pcb_data never outlives one window. The
+    # key holds every input of the build, so sharing across boards is exact.
+    cache = _EDGE_BOARD_MASK_CACHE
     board = _lru_get(cache, key)
     if board is None:
         _gx, _gy, bmask = _board_edge_cell_mask(

@@ -96,16 +96,42 @@ def test_huge_outline_falls_back():
     pcb = SimpleNamespace()
     old = pob._EDGE_BOARD_MASK_MAX_CELLS
     pob._EDGE_BOARD_MASK_MAX_CELLS = 100
+    pob._EDGE_BOARD_MASK_CACHE.clear()
     try:
         for win in _windows(rng, 0.1, 0, 40, 10):
             assert _check(pcb, coord, outline, win, 2, 0.4)[0] == 0
     finally:
         pob._EDGE_BOARD_MASK_MAX_CELLS = old
-    assert not getattr(pcb, '_edge_board_mask_cache', None)
+    assert not pob._EDGE_BOARD_MASK_CACHE
     print('PASS: small windows on a huge outline build alone')
 
 
+def test_window_copies_share_one_build():
+    # Every tap window is a fresh shallow copy of pcb_data: the board mask
+    # must be built once for all of them, not once per window.
+    rng = random.Random(5463)
+    coord = GridCoord(0.1)
+    outline = _star(rng, 20, 20, 18, 24)
+    pob._EDGE_BOARD_MASK_CACHE.clear()
+    calls = []
+    real = pob._board_edge_cell_mask
+
+    def counting(*a, **k):
+        calls.append(a[2:6])
+        return real(*a, **k)
+    pob._board_edge_cell_mask = counting
+    try:
+        for win in _windows(rng, 0.1, 0, 40, 6):
+            pob._board_edge_cell_mask_cached(
+                SimpleNamespace(), coord, outline, *win, 2, 0.35)
+    finally:
+        pob._board_edge_cell_mask = real
+    assert len(calls) == 1, calls
+    print('PASS: 6 window copies, 1 board build')
+
+
 if __name__ == '__main__':
+    test_window_copies_share_one_build()
     test_slices_equal_window_builds()
     test_in_place_outline_edit_misses()
     test_huge_outline_falls_back()
