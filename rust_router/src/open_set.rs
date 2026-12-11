@@ -207,7 +207,7 @@ mod tests {
         let mut old: BinaryHeap<OpenEntry> = BinaryHeap::new();
         let mut new = OpenSet::new();
         for i in 0..64u32 {
-            let e = entry((i % 3) as i32, u32::MAX - 31 + i, &mut s);
+            let e = entry((i % 3) as i32, (u32::MAX - 31).wrapping_add(i), &mut s);
             old.push(e);
             new.push(e);
         }
