@@ -15,6 +15,7 @@ mod types;
 mod count_grid;
 mod obstacle_map;
 mod router;
+mod open_set;
 mod dubins;
 mod pose_router;
 mod lane_search;
