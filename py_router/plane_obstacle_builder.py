@@ -870,6 +870,9 @@ def _edge_band_grid(gmin_x: int, gmin_y: int, gmax_x: int, gmax_y: int, grid_mar
 # bool mask), and the clip-window-keyed cutout cache grew one entry set per
 # distinct tap window for the whole run (crkbd: 172+ entries and climbing).
 _EDGE_MASK_CACHE_MAX = 8       # masks (window grids shared separately)
+# Outline rasters above this many cells are not built whole for a smaller
+# window (memory: the banded distance holds a float64 per cell while it runs).
+_EDGE_BOARD_MASK_MAX_CELLS = 8_000_000
 _EDGE_GRID_CACHE_MAX = 2       # (gx_flat, gy_flat) meshgrids per window
 _CUTOUT_CACHE_MAX = 512        # small per-cutout window entries
 _CUTOUT_CACHE_MAX_BYTES = 128 * 1024 * 1024
@@ -921,31 +924,71 @@ def _board_edge_cell_mask_cached(pcb_data, coord: GridCoord, board_outline,
     flats are a pure function of the window and come from the shared
     window-grid cache, so N clearance variants of one window no longer store
     N copies of the same 96 MB meshgrid."""
-    cache = getattr(pcb_data, '_edge_mask_cache', None)
-    if cache is None:
-        cache = {}
-        pcb_data._edge_mask_cache = cache
-    # Outline identity in the key (same #490 lesson as _cutout_fingerprint):
-    # the cache dict rides along on make_local_window's shallow copies, and
-    # keys must never assume the caller's outline is the whole board's.
-    if not board_outline:
-        _ol_fp = None
-    elif isinstance(board_outline[0][0], (int, float)):
-        _ol_fp = _cutout_fingerprint(board_outline)  # single ring
-    else:
-        _ol_fp = tuple(_cutout_fingerprint(o)        # #304 multi-outline
-                       for o in board_outline)
-    key = (_ol_fp, round(coord.grid_step, 9), gmin_x, gmin_y, gmax_x, gmax_y,
-           grid_margin, round(edge_clearance, 9))
     gx_flat, gy_flat = _edge_band_grid_cached(
         pcb_data, gmin_x, gmin_y, gmax_x, gmax_y, grid_margin)
-    mask = _lru_get(cache, key)
-    if mask is None:
+    rings = _edge_outline_rings(board_outline)
+    if not rings:
         _gx, _gy, mask = _board_edge_cell_mask(
             coord, board_outline, gmin_x, gmin_y, gmax_x, gmax_y,
             grid_margin, edge_clearance)
-        _lru_put(cache, key, mask, _EDGE_MASK_CACHE_MAX)
-    return gx_flat, gy_flat, mask
+        return gx_flat, gy_flat, mask
+    # One mask per (outline, step, clearance) over the whole outline raster,
+    # sliced per window. make_local_window installs every tap window as
+    # board_bounds, so a window-keyed cache missed on every tap build
+    # (g474_power_charger: 12% of a route). Each cell's bit depends only on
+    # its world coordinate (g * step, one lattice) and the outline -- the
+    # scanline inside test and the banded edge distance are per-point exact
+    # (see their docstrings) -- so a slice equals the window's own build, and
+    # a window cell outside the outline raster is outside the outline (mask
+    # True, as the kernel answers there). Keyed on the exact outline bytes,
+    # step and clearance (in-place outline edits miss, never go stale).
+    key = (tuple(r.tobytes() for r in rings), coord.grid_step, edge_clearance)
+    xs = [r[:, 0] for r in rings]
+    ys = [r[:, 1] for r in rings]
+    step = coord.grid_step
+    bx0 = int(math.floor(min(float(a.min()) for a in xs) / step)) - 1
+    bx1 = int(math.ceil(max(float(a.max()) for a in xs) / step)) + 1
+    by0 = int(math.floor(min(float(a.min()) for a in ys) / step)) - 1
+    by1 = int(math.ceil(max(float(a.max()) for a in ys) / step)) + 1
+    wx0, wx1 = gmin_x - grid_margin, gmax_x + grid_margin
+    wy0, wy1 = gmin_y - grid_margin, gmax_y + grid_margin
+    board_cells = (bx1 - bx0 + 1) * (by1 - by0 + 1)
+    window_cells = (wx1 - wx0 + 1) * (wy1 - wy0 + 1)
+    if board_cells > max(window_cells, _EDGE_BOARD_MASK_MAX_CELLS):
+        # A huge outline raster for a small window: build the window alone.
+        _gx, _gy, mask = _board_edge_cell_mask(
+            coord, board_outline, gmin_x, gmin_y, gmax_x, gmax_y,
+            grid_margin, edge_clearance)
+        return gx_flat, gy_flat, mask
+    cache = getattr(pcb_data, '_edge_board_mask_cache', None)
+    if cache is None:
+        cache = {}
+        pcb_data._edge_board_mask_cache = cache
+    board = _lru_get(cache, key)
+    if board is None:
+        _gx, _gy, bmask = _board_edge_cell_mask(
+            coord, board_outline, bx0, by0, bx1, by1, 0, edge_clearance)
+        board = (bx0, by0, bmask.reshape(by1 - by0 + 1, bx1 - bx0 + 1))
+        _lru_put(cache, key, board, _EDGE_MASK_CACHE_MAX)
+    bx0, by0, bmask = board
+    bny, bnx = bmask.shape
+    out = np.ones((wy1 - wy0 + 1, wx1 - wx0 + 1), dtype=bool)
+    ox0, ox1 = max(wx0, bx0), min(wx1, bx0 + bnx - 1)
+    oy0, oy1 = max(wy0, by0), min(wy1, by0 + bny - 1)
+    if ox0 <= ox1 and oy0 <= oy1:
+        out[oy0 - wy0:oy1 - wy0 + 1, ox0 - wx0:ox1 - wx0 + 1] = \
+            bmask[oy0 - by0:oy1 - by0 + 1, ox0 - bx0:ox1 - bx0 + 1]
+    return gx_flat, gy_flat, out.ravel()
+
+
+def _edge_outline_rings(board_outline):
+    """The outline's rings as (n, 2) float64 arrays -- one outer ring or a
+    LIST of them (#304), the same split _board_edge_cell_mask makes."""
+    if not board_outline:
+        return []
+    rings = [board_outline] if isinstance(board_outline[0], tuple) \
+        else list(board_outline)
+    return [np.array(r, dtype=np.float64) for r in rings]
 
 
 def _cutout_fingerprint(cutout):
