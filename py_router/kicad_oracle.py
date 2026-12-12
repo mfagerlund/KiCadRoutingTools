@@ -2667,6 +2667,26 @@ def oracle_reconnect(board_file: str, net_names, config,
             break
         ours = [l for l in links if l[0] in names]
         remaining = len(ours)
+        _dd = os.environ.get('KRT_ORACLE_DUMP')
+        if _dd and ours:
+            global _DBG_N
+            try:
+                _DBG_N += 1
+            except NameError:
+                _DBG_N = 1
+            _tag = f"{_DBG_N:03d}_r{rnd}"
+            try:
+                os.makedirs(_dd, exist_ok=True)
+                shutil.copy(board_file, os.path.join(_dd, f"oracle_{_tag}.kicad_pcb"))
+                _pro = os.path.splitext(board_file)[0] + '.kicad_pro'
+                if os.path.exists(_pro):
+                    shutil.copy(_pro, os.path.join(_dd, f"oracle_{_tag}.kicad_pro"))
+                with open(os.path.join(_dd, f"oracle_{_tag}.links"), 'w') as _f:
+                    _f.write(f"src={board_file} exact={_links_from_exact} names={sorted(names)}\n")
+                    for _l in ours:
+                        _f.write(f"{'CLI' if (not _links_from_exact or id(_l) in _cli_origin) else 'EXACT'} {_l!r}\n")
+            except Exception as _de:
+                print(f"  (oracle dump failed: {_de})")
         if ours:
             pcb_data = parse_kicad_pcb(board_file)
             name_to_id = {net.name: nid for nid, net in pcb_data.nets.items()}
@@ -2812,6 +2832,13 @@ def oracle_reconnect(board_file: str, net_names, config,
                         join_link_end(pcb_data, nid, B))
             _snapped.append((net_name, A, B))
         del _snap_cache
+        if _dd:
+            try:
+                with open(os.path.join(_dd, f"oracle_{_tag}.snapped"), 'w') as _f:
+                    for _l in _snapped:
+                        _f.write(f"{_l!r}\n")
+            except Exception:
+                pass
         ours = sorted(_snapped,
                       key=lambda l: (l[0], l[1][:2], l[2][:2],
                                      l[1][3], l[2][3]))
