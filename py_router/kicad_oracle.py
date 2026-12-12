@@ -2674,7 +2674,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                 _DBG_N += 1
             except NameError:
                 _DBG_N = 1
-            _tag = f"{_DBG_N:03d}_r{rnd}"
+            _tag = f"{os.path.splitext(os.path.basename(board_file))[0]}_{os.getpid()}_{_DBG_N:03d}_r{rnd}"
             try:
                 os.makedirs(_dd, exist_ok=True)
                 shutil.copy(board_file, os.path.join(_dd, f"oracle_{_tag}.kicad_pcb"))
