@@ -611,6 +611,12 @@ impl GridSearch {
             return SearchStep::IterationCap;
         }
         self.iterations += 1;
+        // an abandoned speculative search (cancel.rs); a thread with no
+        // token installed never stops here
+        if self.iterations % crate::cancel::CANCEL_POLL == 0
+            && crate::cancel::search_cancelled() {
+            return SearchStep::IterationCap;
+        }
         // #529 first-tranche reference snapshot (>= not ==: the boundary pop
         // may be a duplicate skip below, but iterations counts it either way).
         if self.iterations >= self.snapshot_at {
@@ -1111,6 +1117,7 @@ impl GridRouter {
     #[allow(clippy::too_many_arguments)]
     pub fn route_multi(
         &self,
+        py: Python<'_>,
         obstacles: &GridObstacleMap,
         sources: Vec<(i32, i32, u8)>,
         targets: Vec<(i32, i32, u8)>,
@@ -1127,6 +1134,9 @@ impl GridRouter {
         grace_tranches: u32,
         via_rung: usize,
     ) -> (Option<Vec<(i32, i32, u8)>>, u32, std::collections::HashMap<String, f64>) {
+        // GIL released: the search reads only Rust state (the obstacle map is
+        // borrowed shared), so other Python threads run while it searches.
+        py.allow_threads(move || {
         let mut opts = SearchOptions::new(collinear_vias, via_exclusion_radius,
                                       start_direction, end_direction,
                                       direction_steps, track_margin);
@@ -1169,6 +1179,7 @@ impl GridRouter {
         sink.stats.closed_set_size = search.store.closed_len();
         let stats_dict = self.stats_to_dict(&sink.stats);
         (None, search.iterations, stats_dict)
+        })
     }
 
     /// Route with frontier analysis - returns blocked cells on failure.
@@ -1189,6 +1200,7 @@ impl GridRouter {
     #[allow(clippy::too_many_arguments)]
     pub fn route_with_frontier(
         &self,
+        py: Python<'_>,
         obstacles: &GridObstacleMap,
         sources: Vec<(i32, i32, u8)>,
         targets: Vec<(i32, i32, u8)>,
@@ -1205,6 +1217,7 @@ impl GridRouter {
         grace_tranches: u32,
         via_rung: usize,
     ) -> (Option<Vec<(i32, i32, u8)>>, u32, Vec<(i32, i32, u8)>) {
+        py.allow_threads(move || {
         let mut opts = SearchOptions::new(collinear_vias, via_exclusion_radius,
                                       start_direction, end_direction,
                                       direction_steps, track_margin);
@@ -1225,6 +1238,7 @@ impl GridRouter {
         }
 
         (None, search.iterations, sink.tracker.get_blocked())
+        })
     }
 }
 
