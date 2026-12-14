@@ -467,6 +467,134 @@ def _component_points(segs, vias, comp_of_seg, comp_of_via, root,
     return pts
 
 
+def _extent_prims(pcb_data, net_id, x, y, lyr, comps):
+    """#2153: the copper extent of one link end as exact primitives
+    [(x1, y1, x2, y2, layer|None), ...] (a point is a zero-length primitive,
+    a via has layer None), plus (root, on_copper). Unlike _cluster_points'
+    point list there is no max_pts stride: the canonical anchor must be the
+    true nearest approach, not the nearest sampled endpoint."""
+    pts, root = _cluster_points(pcb_data, net_id, x, y, lyr, comps)
+    if root is not None:
+        comp_of_seg, comp_of_via, segs, vias, _ = comps
+        prims = [(s.start_x, s.start_y, s.end_x, s.end_y, s.layer)
+                 for i, s in enumerate(segs)
+                 if comp_of_seg[i] == root and not getattr(s, 'sense', '')]
+        prims += [(v.x, v.y, v.x, v.y, None) for j, v in enumerate(vias)
+                  if comp_of_via[j] == root and not getattr(v, 'sense', '')]
+        if prims:
+            return prims, root, True
+    on_copper = root is not None or not (
+        len(pts) == 1 and abs(pts[0][0] - x) < 1e-9
+        and abs(pts[0][1] - y) < 1e-9)
+    return ([(q[0], q[1], q[0], q[1], q[2] if len(q) > 2 else None)
+             for q in pts], root, on_copper)
+
+
+def _nearest_approach(pa, pb, same_layer_within: float = 3.0):
+    """#2153: exact closest points between two primitive sets (see
+    _extent_prims). Two segments that do not cross reach their minimum
+    distance at an endpoint of one of them, so the minimum over every
+    endpoint projected onto every primitive of the other set is exact.
+    Same selection as kicad_exact_fill.nearest_pair: a same-layer pair
+    (layer None matches any) within `same_layer_within` wins over a closer
+    cross-layer one. Returns ((x, y, layer|None), (x, y, layer|None)) or
+    (None, None); ties break by primitive order (board order)."""
+    import numpy as _np
+    if not pa or not pb:
+        return None, None
+    best = [None, None]  # [global, same-layer] as (d, a, b)
+
+    def _scan(src, dst, swap):
+        E = []
+        for (x1, y1, x2, y2, L) in src:
+            E.append((x1, y1, L))
+            if (x2, y2) != (x1, y1):
+                E.append((x2, y2, L))
+        S = _np.asarray([(q[0], q[1], q[2], q[3]) for q in dst], float)
+        dx, dy = S[:, 2] - S[:, 0], S[:, 3] - S[:, 1]
+        L2 = dx * dx + dy * dy
+        safe = _np.where(L2 > 0, L2, 1.0)
+        lay_d = [q[4] for q in dst]
+        step = max(1, 2_000_000 // max(1, len(dst)))
+        for c0 in range(0, len(E), step):
+            chunk = E[c0:c0 + step]
+            P = _np.asarray([(e[0], e[1]) for e in chunk], float)
+            t = ((P[:, :1] - S[:, 0]) * dx + (P[:, 1:] - S[:, 1]) * dy) / safe
+            t = _np.where(L2 > 0, _np.clip(t, 0.0, 1.0), 0.0)
+            qx = S[:, 0] + t * dx
+            qy = S[:, 1] + t * dy
+            D = _np.hypot(P[:, :1] - qx, P[:, 1:] - qy)
+            same = _np.asarray([[e[2] is None or ld is None or e[2] == ld
+                                 for ld in lay_d] for e in chunk], bool)
+            for k, M in ((0, None), (1, same)):
+                DD = D if M is None else _np.where(M, D, _np.inf)
+                f = int(_np.argmin(DD))
+                i, j = divmod(f, len(dst))
+                d = float(DD[i, j])
+                if not _np.isfinite(d):
+                    continue
+                e = chunk[i]
+                pe = (e[0], e[1], e[2]) if e[2] else (e[0], e[1])
+                lq = lay_d[j]
+                q = (float(qx[i, j]), float(qy[i, j]))
+                pq = (q[0], q[1], lq) if lq else q
+                pair = (pq, pe) if swap else (pe, pq)
+                if best[k] is None or d < best[k][0]:
+                    best[k] = (d, pair[0], pair[1])
+
+    _scan(pa, pb, False)
+    _scan(pb, pa, True)
+    if best[1] is not None and best[1][0] <= same_layer_within:
+        return best[1][1], best[1][2]
+    return (best[0][1], best[0][2]) if best[0] else (None, None)
+
+
+def _canon_cli_ends(pcb_data, net_id, A, B, comps):
+    """#2153: run-independent anchors for one kicad-cli-origin link.
+
+    kicad-cli refills the zones with threaded fillers before its DRC, so the
+    item it names for each side of an unconnected pair -- and the point on
+    that item -- moves between identical-input runs (measured: one side was
+    an In1.Cu track at (121.00,77.10) in one run and a B.Cu track at
+    (121.30,77.40) of the same copper component in the next). The zone snap
+    only canonicalizes 'zone' ends. Here every end that lies on copper is
+    resolved to its copper extent (_cluster_points: the track+via component,
+    or the pad group), and the link is re-anchored at the nearest approach
+    between the two extents' exact geometry (_nearest_approach: segment
+    to segment, no sampling stride; nearest_pair's same-layer preference) --
+    a function of the board alone. An end on no copper (bare fill) keeps its
+    point; both ends on ONE component (nothing to bridge in the track graph)
+    leave the link as reported."""
+    ext = []
+    for (x, y, lyr, kind) in (A, B):
+        if kind == 'zone':
+            ext.append(([(x, y, x, y, lyr)], None, False, 'zone'))
+            continue
+        prims, root, on_copper = _extent_prims(pcb_data, net_id, x, y, lyr,
+                                               comps)
+        # The kind follows the resolved copper, not kicad-cli's report
+        # (which names a via in one run, a track in the next): track+via
+        # component -> 'track', pad group -> 'pad'. Downstream only tells
+        # 'zone' from the rest.
+        ext.append((prims, root, on_copper,
+                    kind if not on_copper else
+                    'track' if root is not None else 'pad'))
+    (pa, ra, ca, ka), (pb, rb, cb, kb) = ext
+    if not (ca or cb) or (ra is not None and ra == rb):
+        return A, B
+    a, b = _nearest_approach(pa, pb)
+    if a is None:
+        return A, B
+
+    def _end(p, orig, kind):
+        if len(p) > 2:
+            return (p[0], p[1], p[2], kind)
+        if kind == 'zone' or kind == orig[3] and p == (orig[0], orig[1]):
+            return orig
+        return (p[0], p[1], None, 'via')
+    return _end(a, A, ka), _end(b, B, kb)
+
+
 def _pad_cluster_rung(pcb_data, net_id, x, y, layer, comps, tol):
     """Pad rung of _cluster_points (see its docstring for the motivation).
 
@@ -2533,6 +2661,12 @@ def oracle_reconnect(board_file: str, net_names, config,
         # clusters its fill truth reproducibly and anchors each link at the
         # true nearest approach.
         _links_from_exact = False
+        # #2153: ids of the links the SOURCE UNION below takes from kicad-cli.
+        # They carry kicad-cli's threaded anchor jitter however the round's
+        # source is labelled, so the canonicalizing snap treats them as
+        # kicad-cli links (the list keeps each object alive, so ids are
+        # stable for the round).
+        _cli_origin = set()
         try:
             from kicad_exact_fill import exact_unconnected
             links = exact_unconnected(board_file, names,
@@ -2596,6 +2730,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                         continue
                     if not _exn:
                         _out648.extend(_cln)
+                        _cli_origin.update(id(_c) for _c in _cln)
                         _added648 += len(_cln)
                         continue
                     _out648.extend(_exn)
@@ -2620,6 +2755,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                                 break
                         if not _cov:
                             _out648.append(_c648)
+                            _cli_origin.add(id(_c648))
                             _added648 += 1
                 if _dropped648 or _added648:
                     print(f"  KiCad-oracle recheck: source union -- "
@@ -2768,8 +2904,10 @@ def oracle_reconnect(board_file: str, net_names, config,
             progress_callback(0, 0, f"KiCad-oracle round {rnd + 1}: "
                                     f"canonicalizing {len(ours)} anchor(s)...")
         _snap_cache = {}
+        _comps_cache = {}
         _snapped = []
-        for net_name, A, B in ours:
+        for _link in ours:
+            net_name, A, B = _link
             nid = name_to_id.get(net_name)
             # #648: snap ONLY kicad-cli anchors. The snap canonicalizes that
             # source's threaded-ratsnest jitter; EXACT-source anchors are
@@ -2777,7 +2915,12 @@ def oracle_reconnect(board_file: str, net_names, config,
             # snapping one to its raster island's lex-min cell moved a
             # 0.036mm gap anchor 1.26mm away (the weld then fought the
             # wrong corridor for three rounds).
-            if nid is not None and not _links_from_exact:
+            # #2153: "kicad-cli anchors" means every link of kicad-cli
+            # ORIGIN, including those the source union adds to an exact
+            # round; left raw, their jitter picked different weld anchors on
+            # identical inputs.
+            if nid is not None and (not _links_from_exact
+                                    or id(_link) in _cli_origin):
                 ax_, ay_, al_, ak_ = A
                 bx_, by_, bl_, bk_ = B
                 if ak_ == 'zone':
@@ -2790,6 +2933,15 @@ def oracle_reconnect(board_file: str, net_names, config,
                                                  bl_, config.clearance,
                                                  cache=_snap_cache)
                     B = (bx_, by_, bl_, bk_)
+                # #2153: track/via/pad ends jitter too (kicad-cli names a
+                # different item of the same copper per run): re-anchor at
+                # the nearest approach between the two copper extents.
+                if ak_ != 'zone' or bk_ != 'zone':
+                    if nid not in _comps_cache:
+                        _comps_cache[nid] = _net_track_components(pcb_data,
+                                                                  nid)
+                    A, B = _canon_cli_ends(pcb_data, nid, A, B,
+                                           _comps_cache[nid])
             if nid is not None:
                 # #1279: an end on a protected sense branch off its join pad
                 # lands on the join pad (KiCad's ratsnest and the exact
@@ -2797,7 +2949,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                 A, B = (join_link_end(pcb_data, nid, A),
                         join_link_end(pcb_data, nid, B))
             _snapped.append((net_name, A, B))
-        del _snap_cache
+        del _snap_cache, _comps_cache
         ours = sorted(_snapped,
                       key=lambda l: (l[0], l[1][:2], l[2][:2],
                                      l[1][3], l[2][3]))
