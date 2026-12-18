@@ -1718,49 +1718,111 @@ def _polygon_track_more(poly, g, margin, extra, band, gx_lo, gy_lo, nx, ny, mask
 
 
 
-#: The largest radial error a parse path leaves in a custom pad's tessellated
-#: curve: both parse paths tessellate arcs and circles INSCRIBED, refined to
-#: at most 5 um (`_pad_circle_n`, the anchor circle, pcbnew's default max
-#: error). It bounds `polygon_arc_sagitta`.
-PAD_ARC_MAX_ERROR_MM = 0.005
+#: The largest radial error read off a custom pad's tessellated curve, in mm.
+#: Both parse paths tessellate arcs and circles INSCRIBED at a 5 um target,
+#: but pcbnew's segment count is rounded (KiROUND), so a 90 deg corner of
+#: radius 0.1 mm gets 2 segments and 7.6 um. The cap only bounds a straight
+#: polygon misread as a curve (an octagon's 45 deg steps).
+PAD_ARC_MAX_ERROR_MM = 0.010
 
-#: A vertex turn at most this is read as a step along a tessellated curve
-#: (the coarsest tessellation either path writes is a 16-gon: 22.5 deg).
-_ARC_TURN_MAX_RAD = math.radians(25.0)
+#: A vertex turn at most this is read as a step along a tessellated curve:
+#: KiCad's coarsest is 8 segments a circle (45 deg), plus rounding slack.
+_ARC_TURN_MAX_RAD = math.radians(46.0)
+
+#: An edge longer than this many times its shorter neighbour is a straight
+#: side between two curves (its end turns are half steps), not a curve step.
+_ARC_EDGE_LEN_RATIO = 1.5
+
+
+def _polygon_arc_offsets(P):
+    """Per edge (P[i] -> P[i+1]) of a deduplicated closed polygon: the
+    sagitta of the convex curve the edge is a chord of, 0.0 for a straight
+    edge or a concave curve (whose chord already stands outside the copper).
+    An edge is a curve step when both its end turns are convex and in
+    (1e-6, 46 deg], and it is at most 1.5 times its shorter neighbour."""
+    e = np.roll(P, -1, axis=0) - P
+    L = np.hypot(e[:, 0], e[:, 1])
+    area2 = float(np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1]))
+    if abs(area2) < 1e-18:
+        return np.zeros(len(P)), e, L
+    sgn = 1.0 if area2 > 0 else -1.0
+    prev = np.roll(e, 1, axis=0)
+    # signed turn at the START of edge i (from edge i-1 to edge i), convex > 0
+    turn = sgn * np.arctan2(prev[:, 0] * e[:, 1] - prev[:, 1] * e[:, 0],
+                            prev[:, 0] * e[:, 0] + prev[:, 1] * e[:, 1])
+    t0, t1 = turn, np.roll(turn, -1)
+    short = np.minimum(np.roll(L, 1), np.roll(L, -1))
+    arc = ((t0 > 1e-6) & (t1 > 1e-6) & (t0 <= _ARC_TURN_MAX_RAD) & (t1 <= _ARC_TURN_MAX_RAD)
+           & (L <= _ARC_EDGE_LEN_RATIO * short))
+    off = np.where(arc, (L / 2.0) * np.tan(np.maximum(t0, t1) / 4.0), 0.0)
+    return np.minimum(off, PAD_ARC_MAX_ERROR_MM), e, L
+
+
+def _dedup_closed(poly):
+    P = np.asarray(poly, dtype=np.float64)
+    if P.ndim != 2 or len(P) < 3:
+        return None
+    L = np.hypot(*(np.roll(P, -1, axis=0) - P).T)
+    P = P[L > 1e-9]
+    return P if len(P) >= 3 else None
 
 
 def polygon_arc_sagitta(poly) -> float:
-    """How far a pad polygon's tessellated curves may sit INSIDE the real
-    copper, in mm: the largest chord sagitta (L/2 * tan(turn/4)) over edges
-    whose two end turns are both small (a step along an arc), capped at
-    PAD_ARC_MAX_ERROR_MM. 0.0 for a polygon with no such edge (rects,
-    chamfers, trapezoids).
+    """The largest distance, in mm, a pad polygon's tessellated convex curves
+    may sit INSIDE the real copper (see `polygon_arc_outset`); 0.0 for a
+    polygon with no curve step (rects, chamfers, trapezoids)."""
+    P = _dedup_closed(poly)
+    if P is None:
+        return 0.0
+    off, _e, _L = _polygon_arc_offsets(P)
+    return float(off.max()) if len(off) else 0.0
 
-    The polygons are inscribed so check_drc grades no phantom graze, but the
-    router's keep-out measured from them lets a track centre stand up to the
-    sagitta nearer the real curve than the clearance: KiCad measured 0.0956 mm
-    against a 0.1 mm clearance beside a 4 mm round anchor read as a 45-gon."""
-    P = np.asarray(poly, dtype=np.float64)
-    if P.ndim != 2 or len(P) < 8:
-        return 0.0
-    e = np.roll(P, -1, axis=0) - P                      # edge i: P[i] -> P[i+1]
-    L = np.hypot(e[:, 0], e[:, 1])
-    ok = L > 1e-9
-    if not ok.all():
-        P = P[ok]
-        if len(P) < 8:
-            return 0.0
-        e = np.roll(P, -1, axis=0) - P
-        L = np.hypot(e[:, 0], e[:, 1])
-    ang = np.arctan2(e[:, 1], e[:, 0])
-    # turn at the START of edge i (between edge i-1 and edge i)
-    turn = np.abs((ang - np.roll(ang, 1) + np.pi) % (2.0 * np.pi) - np.pi)
-    t0, t1 = turn, np.roll(turn, -1)
-    arc = (t0 > 1e-6) & (t1 > 1e-6) & (t0 <= _ARC_TURN_MAX_RAD) & (t1 <= _ARC_TURN_MAX_RAD)
-    if not arc.any():
-        return 0.0
-    s = (L[arc] / 2.0) * np.tan(np.maximum(t0[arc], t1[arc]) / 4.0)
-    return float(min(PAD_ARC_MAX_ERROR_MM, s.max()))
+
+def polygon_arc_outset(poly):
+    """A pad polygon whose tessellated convex curves are moved out onto the
+    real curve's tangents, or `poly` itself when it has none.
+
+    The parse paths tessellate arcs and circles INSCRIBED so check_drc grades
+    no phantom graze, but a keep-out measured from the chords lets a track
+    centre stand up to the sagitta nearer the real curve than the clearance:
+    KiCad measured 0.0956 mm against a 0.1 mm clearance beside a 4 mm round
+    anchor read as a 45-gon. Each curve step's line is moved out by its
+    sagitta (it then touches the curve at the chord's middle) and the
+    vertices are the moved lines' intersections, so the result holds the
+    whole real curve and stands at most about one sagitta past it. Straight
+    edges stay on their own lines: a side's exact-tie channel cells (#188)
+    keep their width."""
+    P = _dedup_closed(poly)
+    if P is None:
+        return poly
+    off, e, L = _polygon_arc_offsets(P)
+    if not (off > 0.0).any():
+        return poly
+    sgn = 1.0 if float(np.sum(P[:, 0] * np.roll(P[:, 1], -1)
+                              - np.roll(P[:, 0], -1) * P[:, 1])) > 0 else -1.0
+    d = e / L[:, None]
+    n = sgn * np.column_stack([d[:, 1], -d[:, 0]])     # outward normal
+    out = P.copy()
+    m = len(P)
+    for k in range(m):
+        a, b = k - 1, k                                 # edges meeting at P[k]
+        oa, ob = off[a], off[b]
+        if oa == 0.0 and ob == 0.0:
+            continue
+        pa = P[k] + oa * n[a]                           # a point on each moved line
+        pb = P[k] + ob * n[b]
+        den = d[a, 0] * d[b, 1] - d[a, 1] * d[b, 0]
+        q = None
+        if abs(den) > 1e-9:
+            w = pb - pa
+            s = (w[0] * d[b, 1] - w[1] * d[b, 0]) / den
+            q = pa + s * d[a]
+            if np.hypot(*(q - P[k])) > max(L[a], L[b]):
+                q = None
+        if q is None:                                   # (near) parallel lines
+            q = P[k] + max(oa, ob) * (n[a] + n[b]) / max(np.hypot(*(n[a] + n[b])), 1e-12)
+        out[k] = q
+    return [tuple(p) for p in out.tolist()]
 
 
 def polygon_pad_track_mask(poly, coord: GridCoord, margin: float, corner_buffer: float):
@@ -6095,15 +6157,15 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
                             blocked_cells[li].update(zip(gxs.tolist(), gys.tolist()))
 
         for poly in pad_polys:
-            # the real curve may stand up to the tessellation's sagitta past
-            # the inscribed polygon: keep that much further off it
-            arc_err = polygon_arc_sagitta(poly)
+            # the real curves stand up to the tessellation's sagitta past the
+            # inscribed polygon: measure from their tangents
+            poly = polygon_arc_outset(poly)
             for (g_clr, g_ex), g_idxs in (() if isinstance(obstacles, _RungViaSink)   # #1226
                                           else clr_groups.items()):
-                _emit(poly, g_clr + g_ex + arc_err,
+                _emit(poly, g_clr + g_ex,
                       via_pass=False, layer_idxs=g_idxs)
             if on_copper:
-                _emit(poly, via_margin + arc_err, via_pass=True)
+                _emit(poly, via_margin, via_pass=True)
         return
 
     # Compute corner radius based on pad shape:

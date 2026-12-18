@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A custom pad's round copper keeps a track a full clearance off its REAL curve, not off the inscribed polygon the
-parser reads it as (obstacle_map.polygon_arc_sagitta; the custom-pad branches of obstacle_map._add_pad_obstacle and
+parser reads it as (obstacle_map.polygon_arc_outset; the custom-pad branches of obstacle_map._add_pad_obstacle and
 obstacle_cache._collect_pad_obstacles).
 
   python3 tests/test_NNNN_custom_pad_arc_keepout.py
@@ -13,7 +13,11 @@ mm off the pad against the board's 0.1 mm clearance.
 
 1. polygon_arc_sagitta reads the parsed circle's chord sagitta (> 0, at most 5 um), and 0 for a rectangle;
 2. the router's base map and the per-net cache close every cell whose centre stands inside the reach of the TRUE
-   circle (R + track/2 + clearance from its centre), and close no cell more than a grid step past that reach.
+   circle (R + track/2 + clearance from its centre), and close no cell more than a grid step past that reach;
+3. a rounded rect's straight sides stay where they are: the cell exactly track/2 + clearance off a long side stays
+   open (#188's exact-tie channel), and its 1 um corner arcs read about 1 um, not a cap;
+4. a small circle the way pcbnew tessellates it (radius 0.1 mm, a 10-gon, 36 deg steps) reads its sagitta, and the
+   moved-out polygon holds the whole real circle.
 """
 import contextlib
 import io
@@ -116,6 +120,43 @@ with tempfile.TemporaryDirectory() as td:
               (f'{len(open_in)} cell(s) open inside it, e.g. one {R + REACH - dist[open_in[0]]:.4f} mm inside'
                if open_in else '') +
               (f'; {len(far)} cell(s) closed past it, e.g. one {dist[far[0]] - R - REACH:.4f} mm out' if far else ''))
+
+    # ---- 3. straight sides keep their exact tie
+    from obstacle_map import polygon_arc_outset, polygon_pad_track_mask, _box_masked_cells
+
+    def rounded_rect(w, h, r, err):
+        n = max(2, math.ceil((math.pi / 2) / (2 * math.acos(1 - err / r))))
+        pts = []
+        for cx, cy, a0 in ((w / 2 - r, h / 2 - r, 0.0), (-w / 2 + r, h / 2 - r, 90.0),
+                           (-w / 2 + r, -h / 2 + r, 180.0), (w / 2 - r, -h / 2 + r, 270.0)):
+            for k in range(n + 1):
+                a = math.radians(a0 + 90.0 * k / n)
+                pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+        return pts
+
+    rr = rounded_rect(0.3, 0.8, 0.075, 0.001)
+    s_rr = polygon_arc_sagitta(rr)
+    check('3. a rounded rect\'s 1 um corner arcs read about 1 um', 0.0 < s_rr <= 0.0011, f'read {s_rr * 1000:.2f} um')
+    out = polygon_arc_outset(rr)
+    for buf in (0.0, 0.025):
+        ras = polygon_pad_track_mask(out, GridCoord(0.05), REACH, buf)
+        tied = False
+        if ras is not None:
+            gxs, gys = _box_masked_cells(ras[0], ras[1], ras[2], ras[3])
+            tied = (6, 0) not in set(zip(gxs.tolist(), gys.tolist()))
+        check(f'   ...the cell exactly {REACH:.2f} mm off its long side stays open (corner buffer {buf})', tied)
+
+    # ---- 4. a pcbnew-tessellated small circle
+    r10 = 0.1
+    deca = [(r10 * math.cos(2 * math.pi * k / 10), r10 * math.sin(2 * math.pi * k / 10)) for k in range(10)]
+    s10 = polygon_arc_sagitta(deca)
+    true10 = r10 * (1 - math.cos(math.pi / 10))
+    o10 = polygon_arc_outset(deca)
+    apo = min(abs((x2 - x1) * y1 - (y2 - y1) * x1) / math.hypot(x2 - x1, y2 - y1)
+              for (x1, y1), (x2, y2) in zip(o10, o10[1:] + o10[:1]))
+    check('4. a 10-gon circle of radius 0.1 mm reads its sagitta, and its moved-out polygon holds the circle',
+          abs(s10 - true10) < 1e-6 and apo >= r10 - 1e-9,
+          f'read {s10 * 1000:.2f} um (true {true10 * 1000:.2f}), nearest moved edge {apo:.6f} mm from the centre')
 
 print(f'\n{N[0] - len(BAD)}/{N[0]} passed')
 if BAD:
