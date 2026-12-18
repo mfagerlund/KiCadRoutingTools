@@ -158,6 +158,43 @@ with tempfile.TemporaryDirectory() as td:
           abs(s10 - true10) < 1e-6 and apo >= r10 - 1e-9,
           f'read {s10 * 1000:.2f} um (true {true10 * 1000:.2f}), nearest moved edge {apo:.6f} mm from the centre')
 
+    # ---- 5. a curve meeting a straight edge at a sharp corner
+    def holds(out, cx, cy, r, a0, a1):
+        """The circle arc from a0 to a1 (radians) about (cx, cy) lies within
+        `out`, to 1 nm (sampled finely)."""
+        from shapely.geometry import Polygon, Point
+        po = Polygon(out)
+        worst = 0.0
+        for k in range(2001):
+            a = a0 + (a1 - a0) * k / 2000
+            pt = Point(cx + r * math.cos(a), cy + r * math.sin(a))
+            if not po.covers(pt):
+                worst = max(worst, po.exterior.distance(pt))
+        return worst
+
+    R = 1.0
+    half = [(R * math.cos(math.pi * k / 16), R * math.sin(math.pi * k / 16)) for k in range(17)]
+    under = holds(polygon_arc_outset(half), 0.0, 0.0, R, 0.0, math.pi)
+    check('5. a half disc (its arc ends at the diameter\'s sharp corners) holds its whole arc, end chords too',
+          under < 1e-6, f'arc {under * 1000:.2f} um outside')
+
+    from shapely.geometry import Polygon as _Poly
+    from shapely.ops import unary_union
+    circ = _Poly([(0.5 * math.cos(2 * math.pi * k / 22), 0.5 * math.sin(2 * math.pi * k / 22)) for k in range(22)])
+    u = unary_union([circ, _Poly([(0, -0.3), (1.2, -0.3), (1.2, 0.3), (0, 0.3)])])
+    uo = polygon_arc_outset(list(u.exterior.coords)[:-1])
+    a_cut = math.asin(0.3 / 0.5)
+    under = holds(uo, 0.0, 0.0, 0.5, a_cut, 2 * math.pi - a_cut)
+    check('   ...and a circle cut by a rect (a clipped chord at a concave junction) holds its arc',
+          under < 1e-6, f'arc {under * 1000:.2f} um outside')
+
+    # ---- 6. a chamfered (non-custom) pad's octagon is not a curve
+    from kicad_parser import chamfered_rect_polygon, CHAMFER_CORNERS
+    octo = chamfered_rect_polygon(0.0, 0.0, 1.0, 1.0, 0.0, [c[0] for c in CHAMFER_CORNERS], 0.2929, 0.0)
+    moved = max(math.dist(a, b) for a, b in zip(octo, polygon_arc_outset(octo, custom=False)))
+    check('6. an Eagle octagon (chamfered rect, ratio 0.2929) read as a chamfered pad keeps every side',
+          moved == 0.0 and polygon_arc_sagitta(octo, custom=False) == 0.0, f'moved {moved * 1000:.2f} um')
+
 print(f'\n{N[0] - len(BAD)}/{N[0]} passed')
 if BAD:
     print('FAILED: ' + '; '.join(BAD))

@@ -1378,7 +1378,7 @@ def _collect_pad_obstacles(pad, coord: GridCoord, layer_map: Dict[str, int],
                       + config.via_hole_extra(_via_clr(expanded_layers), pad=pad))
         for poly in pad_polys:
             # as _add_pad_obstacle: measure from the real curves' tangents
-            poly = polygon_arc_outset(poly)
+            poly = polygon_arc_outset(poly, getattr(pad, 'shape', 'custom') == 'custom')
             for (g_clr, g_ex), g_idxs in clr_groups.items():
                 margin = g_clr + g_ex
                 # the corner buffer this cache's other pad shapes carry

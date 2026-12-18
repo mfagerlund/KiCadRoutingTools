@@ -1733,13 +1733,29 @@ _ARC_TURN_MAX_RAD = math.radians(46.0)
 #: side between two curves (its end turns are half steps), not a curve step.
 _ARC_EDGE_LEN_RATIO = 1.5
 
+#: A non-custom pad's edge turned at least this at both ends is a 45 deg
+#: chamfer cut, not a step of a rounded corner.
+_CHAMFER_TURN_RAD = math.radians(44.9)
 
-def _polygon_arc_offsets(P):
+
+def _polygon_arc_offsets(P, custom=True):
     """Per edge (P[i] -> P[i+1]) of a deduplicated closed polygon: the
     sagitta of the convex curve the edge is a chord of, 0.0 for a straight
     edge or a concave curve (whose chord already stands outside the copper).
-    An edge is a curve step when both its end turns are convex and in
-    (1e-6, 46 deg], and it is at most 1.5 times its shorter neighbour."""
+
+    A custom pad's curve may meet a straight edge at a sharp corner (a half
+    disc, a ring's seam, a circle cut by a rect), so an edge is a curve step
+    when ONE end turn is convex and in (1e-6, 46 deg] (the other end may be
+    a sharp or a concave junction) and the edge is at most 1.5 times its
+    neighbour across that end.
+    Its sagitta is that of the longer of itself and that neighbour (a chord
+    clipped at a junction lies on a full chord's line) at the in-gate turn.
+
+    Other pads' curves (`custom=False`: a chamfered rect's rounded corners)
+    always meet their sides tangentially, so both end turns must be in the
+    gate, and an edge cut at 45 deg at BOTH ends is a chamfer, never a curve
+    step (pcbnew splits a quarter arc into at least 2 segments): an Eagle
+    octagon's straight sides stay on their lines."""
     e = np.roll(P, -1, axis=0) - P
     L = np.hypot(e[:, 0], e[:, 1])
     area2 = float(np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1]))
@@ -1751,10 +1767,21 @@ def _polygon_arc_offsets(P):
     turn = sgn * np.arctan2(prev[:, 0] * e[:, 1] - prev[:, 1] * e[:, 0],
                             prev[:, 0] * e[:, 0] + prev[:, 1] * e[:, 1])
     t0, t1 = turn, np.roll(turn, -1)
-    short = np.minimum(np.roll(L, 1), np.roll(L, -1))
-    arc = ((t0 > 1e-6) & (t1 > 1e-6) & (t0 <= _ARC_TURN_MAX_RAD) & (t1 <= _ARC_TURN_MAX_RAD)
-           & (L <= _ARC_EDGE_LEN_RATIO * short))
-    off = np.where(arc, (L / 2.0) * np.tan(np.maximum(t0, t1) / 4.0), 0.0)
+    Lp, Ln = np.roll(L, 1), np.roll(L, -1)
+    g0 = (t0 > 1e-6) & (t0 <= _ARC_TURN_MAX_RAD)
+    g1 = (t1 > 1e-6) & (t1 <= _ARC_TURN_MAX_RAD)
+    if custom:
+        s0 = g0 & (L <= _ARC_EDGE_LEN_RATIO * Lp)
+        s1 = g1 & (L <= _ARC_EDGE_LEN_RATIO * Ln)
+    else:
+        chamfer = (t0 >= _CHAMFER_TURN_RAD) & (t1 >= _CHAMFER_TURN_RAD)
+        both = g0 & g1 & ~chamfer & (L <= _ARC_EDGE_LEN_RATIO * np.minimum(Lp, Ln))
+        s0 = s1 = both
+    t = np.maximum(np.where(s0, t0, 0.0), np.where(s1, t1, 0.0))
+    # the neighbour across an in-gate end; with both, the shorter (a chord
+    # beside a tangent side must not take the side's length)
+    nb = np.where(s0 & s1, np.minimum(Lp, Ln), np.where(s0, Lp, Ln))
+    off = np.where(s0 | s1, (np.maximum(L, nb) / 2.0) * np.tan(t / 4.0), 0.0)
     return np.minimum(off, PAD_ARC_MAX_ERROR_MM), e, L
 
 
@@ -1767,18 +1794,18 @@ def _dedup_closed(poly):
     return P if len(P) >= 3 else None
 
 
-def polygon_arc_sagitta(poly) -> float:
+def polygon_arc_sagitta(poly, custom=True) -> float:
     """The largest distance, in mm, a pad polygon's tessellated convex curves
     may sit INSIDE the real copper (see `polygon_arc_outset`); 0.0 for a
     polygon with no curve step (rects, chamfers, trapezoids)."""
     P = _dedup_closed(poly)
     if P is None:
         return 0.0
-    off, _e, _L = _polygon_arc_offsets(P)
+    off, _e, _L = _polygon_arc_offsets(P, custom)
     return float(off.max()) if len(off) else 0.0
 
 
-def polygon_arc_outset(poly):
+def polygon_arc_outset(poly, custom=True):
     """A pad polygon whose tessellated convex curves are moved out onto the
     real curve's tangents, or `poly` itself when it has none.
 
@@ -1795,7 +1822,7 @@ def polygon_arc_outset(poly):
     P = _dedup_closed(poly)
     if P is None:
         return poly
-    off, e, L = _polygon_arc_offsets(P)
+    off, e, L = _polygon_arc_offsets(P, custom)
     if not (off > 0.0).any():
         return poly
     sgn = 1.0 if float(np.sum(P[:, 0] * np.roll(P[:, 1], -1)
@@ -6159,7 +6186,7 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
         for poly in pad_polys:
             # the real curves stand up to the tessellation's sagitta past the
             # inscribed polygon: measure from their tangents
-            poly = polygon_arc_outset(poly)
+            poly = polygon_arc_outset(poly, getattr(pad, 'shape', 'custom') == 'custom')
             for (g_clr, g_ex), g_idxs in (() if isinstance(obstacles, _RungViaSink)   # #1226
                                           else clr_groups.items()):
                 _emit(poly, g_clr + g_ex,
