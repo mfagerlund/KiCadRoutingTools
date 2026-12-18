@@ -1370,15 +1370,18 @@ def _collect_pad_obstacles(pad, coord: GridCoord, layer_map: Dict[str, int],
     pad_polys = getattr(pad, 'polygons', None)
     if pad_polys:
         from obstacle_map import (_rasterize_polygon_box, _box_masked_cells,
-                                  polygon_pad_track_mask)
+                                  polygon_pad_track_mask, polygon_arc_sagitta)
         expanded_layers = expand_pad_layers(pad.layers, config.layers)
         clr_groups = _clr_groups(expanded_layers)
         on_copper = any(l.endswith('.Cu') for l in expanded_layers)
         via_margin = (config.via_size / 2 + _via_clr(expanded_layers) + config.grid_step / 2
                       + config.via_hole_extra(_via_clr(expanded_layers), pad=pad))
         for poly in pad_polys:
+            # as _add_pad_obstacle: the real curve may stand up to the
+            # tessellation's sagitta past the inscribed polygon
+            arc_err = polygon_arc_sagitta(poly)
             for (g_clr, g_ex), g_idxs in clr_groups.items():
-                margin = g_clr + g_ex
+                margin = g_clr + g_ex + arc_err
                 # the corner buffer this cache's other pad shapes carry
                 # (pad_blocked_cells_array's default, half a cell)
                 _raster = polygon_pad_track_mask(poly, coord, margin, config.grid_step / 2)
@@ -1394,9 +1397,9 @@ def _collect_pad_obstacles(pad, coord: GridCoord, layer_map: Dict[str, int],
                             blocked_cells.append(rows)
             if on_copper:
                 vgx_lo, vgy_lo, vnx, vny, vin, ved = _rasterize_polygon_box(
-                    poly, coord, via_margin)
+                    poly, coord, via_margin + arc_err)
                 if vin is not None:
-                    vm = vin | (ved <= via_margin - GRID_TIE_EPS)
+                    vm = vin | (ved <= via_margin + arc_err - GRID_TIE_EPS)
                     if vm.any():
                         vgxs, vgys = _box_masked_cells(vgx_lo, vgy_lo, vnx, vm)
                         blocked_vias.append(np.column_stack([vgxs, vgys]))

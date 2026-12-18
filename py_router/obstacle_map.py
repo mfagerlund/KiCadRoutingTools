@@ -1717,6 +1717,52 @@ def _polygon_track_more(poly, g, margin, extra, band, gx_lo, gy_lo, nx, ny, mask
     return idx
 
 
+
+#: The largest radial error a parse path leaves in a custom pad's tessellated
+#: curve: both parse paths tessellate arcs and circles INSCRIBED, refined to
+#: at most 5 um (`_pad_circle_n`, the anchor circle, pcbnew's default max
+#: error). It bounds `polygon_arc_sagitta`.
+PAD_ARC_MAX_ERROR_MM = 0.005
+
+#: A vertex turn at most this is read as a step along a tessellated curve
+#: (the coarsest tessellation either path writes is a 16-gon: 22.5 deg).
+_ARC_TURN_MAX_RAD = math.radians(25.0)
+
+
+def polygon_arc_sagitta(poly) -> float:
+    """How far a pad polygon's tessellated curves may sit INSIDE the real
+    copper, in mm: the largest chord sagitta (L/2 * tan(turn/4)) over edges
+    whose two end turns are both small (a step along an arc), capped at
+    PAD_ARC_MAX_ERROR_MM. 0.0 for a polygon with no such edge (rects,
+    chamfers, trapezoids).
+
+    The polygons are inscribed so check_drc grades no phantom graze, but the
+    router's keep-out measured from them lets a track centre stand up to the
+    sagitta nearer the real curve than the clearance: KiCad measured 0.0956 mm
+    against a 0.1 mm clearance beside a 4 mm round anchor read as a 45-gon."""
+    P = np.asarray(poly, dtype=np.float64)
+    if P.ndim != 2 or len(P) < 8:
+        return 0.0
+    e = np.roll(P, -1, axis=0) - P                      # edge i: P[i] -> P[i+1]
+    L = np.hypot(e[:, 0], e[:, 1])
+    ok = L > 1e-9
+    if not ok.all():
+        P = P[ok]
+        if len(P) < 8:
+            return 0.0
+        e = np.roll(P, -1, axis=0) - P
+        L = np.hypot(e[:, 0], e[:, 1])
+    ang = np.arctan2(e[:, 1], e[:, 0])
+    # turn at the START of edge i (between edge i-1 and edge i)
+    turn = np.abs((ang - np.roll(ang, 1) + np.pi) % (2.0 * np.pi) - np.pi)
+    t0, t1 = turn, np.roll(turn, -1)
+    arc = (t0 > 1e-6) & (t1 > 1e-6) & (t0 <= _ARC_TURN_MAX_RAD) & (t1 <= _ARC_TURN_MAX_RAD)
+    if not arc.any():
+        return 0.0
+    s = (L[arc] / 2.0) * np.tan(np.maximum(t0[arc], t1[arc]) / 4.0)
+    return float(min(PAD_ARC_MAX_ERROR_MM, s.max()))
+
+
 def polygon_pad_track_mask(poly, coord: GridCoord, margin: float, corner_buffer: float):
     """A custom pad polygon's TRACK keep-out on the grid: ``(gx_lo, gy_lo,
     nx, mask)`` in `_rasterize_polygon_box`'s layout (read the cells with
@@ -6049,12 +6095,15 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
                             blocked_cells[li].update(zip(gxs.tolist(), gys.tolist()))
 
         for poly in pad_polys:
+            # the real curve may stand up to the tessellation's sagitta past
+            # the inscribed polygon: keep that much further off it
+            arc_err = polygon_arc_sagitta(poly)
             for (g_clr, g_ex), g_idxs in (() if isinstance(obstacles, _RungViaSink)   # #1226
                                           else clr_groups.items()):
-                _emit(poly, g_clr + g_ex,
+                _emit(poly, g_clr + g_ex + arc_err,
                       via_pass=False, layer_idxs=g_idxs)
             if on_copper:
-                _emit(poly, via_margin, via_pass=True)
+                _emit(poly, via_margin + arc_err, via_pass=True)
         return
 
     # Compute corner radius based on pad shape:
