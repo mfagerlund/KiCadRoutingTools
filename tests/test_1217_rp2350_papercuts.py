@@ -14,9 +14,9 @@ tests/test_check_weird.py.
      diagonal to a same-net ball (C4 -> D5, 23 um of slack).
 
 Checks:
-  1. resolve_hole_clearance announces "for NPTH holes ... plated holes and
-     vias: copper clearance"; the relaxation line for min_hole_clearance says
-     the router holds it at NPTH walls only.
+  1. resolve_hole_clearance announces the value "for every hole of another
+     net" (#2244: plated holes and vias too); the relaxation line for
+     min_hole_clearance says re-routing at the original floor restores it.
   2./3. bga_fanout on tracked glasgow_revC U30 with a 0.6 mm via at 0.8 mm
      pitch and --escalation off: the warning names the fab ladder's smallest
      via instead of a sub-floor size, and the dropped balls get one line each
@@ -109,17 +109,16 @@ def main():
                 SimpleNamespace(source_path=b), SimpleNamespace(hole_clearance=0.0),
                 pcb_file=b)
         line = buf.getvalue().strip()
-        check('the copper-to-hole floor says NPTH only',
-              abs(v - 0.3) < 1e-9 and 'for NPTH holes' in line
-              and 'plated holes and vias: copper clearance' in line, line)
+        check('the copper-to-hole floor names every hole of another net',
+              abs(v - 0.3) < 1e-9 and 'for every hole of another net' in line, line)
         from fix_kicad_drc_settings import _fab_floor_disclosure
         lines = _fab_floor_disclosure(
             '', {'min_hole_clearance': 0.25},
             {'board': {'design_settings': {'rules': {'min_hole_clearance': 0.1}}}},
             {}, objects={})
         rel = next((l for l in lines if 'copper-to-hole' in l), '')
-        check('the relaxation line says re-routing cannot restore it at plated holes',
-              'NPTH walls only' in rel, rel.strip())
+        check('the relaxation line says re-routing at the original floor restores it',
+              'every hole of another net' in rel and 'restores it' in rel, rel.strip())
 
         # 2./3. The under-pad warning and the dropped-ball report.
         g = os.path.join(tmp, 'g.kicad_pcb')

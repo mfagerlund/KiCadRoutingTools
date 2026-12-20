@@ -1312,12 +1312,11 @@ def _fab_floor_disclosure(output_pcb: str, rules_before: dict, proj: dict,
         tail = (f"; {under} of {total} object(s) on this board are below the "
                 f"ORIGINAL {was:g}mm" if under is not None else "")
         if key == "min_hole_clearance":
-            # #1217: no router setting holds copper off a via drill or a PTH
-            # barrel at this floor (the router applies it at NPTH walls), so
-            # "re-route at that floor" cannot restore it there.
-            tail += ("; the router holds it at NPTH walls only -- plated holes "
-                     "and vias sit at copper clearance, which re-routing does "
-                     "not change")
+            # #2244: the router holds copper off every hole of another net
+            # (NPTH walls, via drills, PTH barrels) at the min_hole_clearance
+            # it ran with, so re-routing at the original floor restores it.
+            tail += ("; the router holds it at every hole of another net, so "
+                     "re-routing at the original floor restores it")
         if moved_here:
             lines.append(f"    {label}: {was:g} -> {now:g} mm{tail}")
         else:
