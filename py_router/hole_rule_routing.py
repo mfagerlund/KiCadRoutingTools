@@ -28,9 +28,23 @@ larger of the rule's value and what the rules before it give. Copper that
 reaches into the area only along a segment that passes the hole outside it
 is the one case this does not hold; the step's own grade of the copper it
 laid (`check_drc.hole_rule_step_grade`) names any such row.
+
+#2244: Board Setup's minimum hole clearance (``min_hole_clearance``) is the
+same constraint at board scope -- KiCad holds every other net's copper that
+far off EVERY drilled hole, via drills and plated barrels as well as NPTH.
+`install` hands it to the walk as ``floor``, read through the one resolver
+(`obstacle_map.resolve_hole_clearance`), and every answer is at least that
+(tighten-safe: a rule asking less is still held at the board's minimum).
+A floor no larger than the thinnest annular ring plus the smallest copper
+clearance asks nothing copper clearance does not already hold, so it is not
+installed and such a board routes exactly as before.
+Before #2244 the board value reached NPTH walls only, so a board declaring a
+hole clearance above its annular ring plus copper clearance routed tracks
+into its own via and PTH hole bands.
 """
 
 import fnmatch
+import math
 from dataclasses import replace
 from typing import Dict, Optional, Sequence
 
@@ -67,9 +81,11 @@ class RoutedHoleRules:
 
     def __init__(self, dr, pcb_data, new_via_type: str = 'through',
                  new_via_layers: Optional[Sequence[str]] = None,
-                 copper_reach: float = 0.0):
+                 copper_reach: float = 0.0, floor: float = 0.0):
         from design_rules import parse_condition_maybe, _eval3, match_dp_suffix, _wx_matches
         self.dr = dr
+        #: #2244: the board's own minimum hole clearance, mm (0.0 = none)
+        self.floor = float(floor or 0.0)
         self.walk = []
         if pcb_data is not None and getattr(pcb_data, 'board_info', None) is not None and any(
                 'hole_clearance' in r.constraints and r.area_scoped_condition is not None
@@ -158,7 +174,7 @@ class RoutedHoleRules:
         self.new_via_layers = [l for l in (new_via_layers or cu) if l in cu] or cu
 
     def __bool__(self):
-        return bool(self.walk)
+        return bool(self.walk) or self.floor > 0
 
     def _others(self, own: int):
         """One net of each group other than ``own``: a group reads alike to
@@ -174,6 +190,7 @@ class RoutedHoleRules:
         if key in self._decided:
             return self._decided[key]
         vals = []
+        bound = False
         for r, ast, mn in reversed(self.walk):
             if id(r) in self.positional:
                 m = self._area_match(r, ast, a, b, layer)
@@ -194,8 +211,15 @@ class RoutedHoleRules:
             if m:
                 if r.severity not in ('ignore', 'exclusion'):
                     vals.append(mn)
+                bound = True
                 break
         out = max(vals) if vals else None
+        if self.floor > 0 and not bound:
+            # #2244: the board's minimum binds every pair no rule binds; a
+            # rule that binds REPLACES it (lower too, or ignored), as KiCad
+            # and check_drc read it. A rule that only may bind (positional)
+            # keeps the floor under it: the larger of the two, tighten-safe.
+            out = self.floor if out is None else max(out, self.floor)
         self._decided[key] = out
         return out
 
@@ -404,6 +428,77 @@ class RoutedHoleRules:
         return vals['copper']
 
 
+def _thinnest_ring(config, pcb_data) -> Optional[float]:
+    """The thinnest annular ring (mm) of any plated hole on the board or of a
+    via the run may place: the hole whose copper sits closest to its drill."""
+    rings = []
+    for v in getattr(pcb_data, 'vias', None) or ():
+        if (v.drill or 0) > 0:
+            rings.append((v.size - v.drill) / 2.0)
+    for fp in (getattr(pcb_data, 'footprints', None) or {}).values():
+        for pad in fp.pads:
+            if (pad.drill or 0) <= 0 or getattr(pad, 'pad_type', None) == 'np_thru_hole':
+                continue
+            dw = getattr(pad, 'drill_w', 0.0) or pad.drill
+            dh = getattr(pad, 'drill_h', 0.0) or pad.drill
+            # a custom pad's size is its primitives' extent; the ring around
+            # the drill is the anchor's
+            sx, sy = getattr(pad, 'anchor_size', None) or (pad.size_x, pad.size_y)
+            # an offset drill sits off the pad centre: its near-side ring is
+            # thinner by the offset, whichever way the pad is rotated
+            hx, hy = getattr(pad, 'hole_x', None), getattr(pad, 'hole_y', None)
+            off = (math.hypot(hx - pad.global_x, hy - pad.global_y)
+                   if hx is not None and hy is not None
+                   and getattr(pad, 'global_x', None) is not None else 0.0)
+            rings.append(min(sx - dw, sy - dh) / 2.0 - off)
+    sizes = [(config.via_size, config.via_drill)]
+    sizes += list((getattr(config, 'net_via_sizes', None) or {}).values())
+    for vs, vd in sizes:
+        if vd and vd > 0:
+            rings.append((float(vs) - float(vd)) / 2.0)
+    return min(rings) if rings else None
+
+
+def _thinnest_clearance(config) -> float:
+    """The smallest copper clearance any pair on the board may be held to:
+    the run's, every net class's, every per-layer rule's and every
+    `.kicad_dru` clearance rule's minimum, read off the rules themselves so
+    the answer does not depend on which installer ran first."""
+    vals = [float(config.clearance)]
+    vals += [float(c) for c in (getattr(config, 'net_clearances', None) or {}).values()]
+    vals += [float(c) for c in (getattr(config, 'layer_clearances', None) or {}).values()]
+    dr = getattr(config, 'rules', None)
+    for r in (getattr(dr, 'rules', None) or ()):
+        if getattr(r, 'severity', None) in ('ignore', 'exclusion'):
+            continue
+        c = (getattr(r, 'constraints', None) or {}).get('clearance') or {}
+        if isinstance(c, dict) and isinstance(c.get('min'), (int, float)):
+            vals.append(float(c['min']))
+    return max(0.0, min(vals))
+
+
+def board_floor(config, pcb_data) -> float:
+    """#2244: the board's own minimum hole clearance (mm, 0.0 = none), read
+    through the one resolver every hole keep-out uses -- or 0.0 when it cannot
+    bind: copper clearance to the thinnest ring already holds every other
+    net's copper at least ring + clearance off each drill, so a floor at or
+    under that asks nothing more and the board routes as before."""
+    try:
+        from obstacle_map import resolve_hole_clearance
+        v = float(resolve_hole_clearance(pcb_data, config) or 0.0)
+        if v <= 0:
+            return 0.0
+        ring = _thinnest_ring(config, pcb_data)
+        if ring is not None and v <= ring + _thinnest_clearance(config) + 1e-9:
+            return 0.0
+        return v
+    except Exception as e:                                      # noqa: BLE001
+        print(f"  ERROR: the board's minimum hole clearance could not be read "
+              f"({type(e).__name__}: {e}); plated holes and vias are held at "
+              f"copper clearance only")
+        return 0.0
+
+
 def _routed(config, pcb_data, rules=None):
     from via_span import via_kind
     span = getattr(config, 'via_span', None) if config is not None else None
@@ -413,7 +508,8 @@ def _routed(config, pcb_data, rules=None):
     return RoutedHoleRules(rules if rules is not None else config.rules, pcb_data,
                            new_via_type=via_kind(config) if config is not None else 'through',
                            new_via_layers=list(span) if span else None,
-                           copper_reach=reach)
+                           copper_reach=reach,
+                           floor=board_floor(config, pcb_data) if config is not None else 0.0)
 
 
 def install(config, pcb_data) -> None:
@@ -429,6 +525,10 @@ def install(config, pcb_data) -> None:
         print(f"  ERROR: the board's hole_clearance rules could not be set up "
               f"({type(e).__name__}: {e}); this run routes WITHOUT them")
         return
+    # #2244: the floor rides on the step's rules, so every gate that grades
+    # with them (`check_drc.hole_rule_refusal`, the rip-up restore, the step
+    # grade, plane taps, fan-outs) holds it too
+    dr.routed_hole_floor = got.floor
     if got:
         config.hole_rules = got
 

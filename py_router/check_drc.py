@@ -3978,13 +3978,21 @@ def hole_rule_refusal(pcb_data, dr, segments=(), vias=()):
     return _hole_gate_verdict(board, pcb_data, dr, segments, vias)
 
 
+def _hole_rule_floor(dr) -> float:
+    """#2244: the board's minimum hole clearance the routing step holds at
+    every drill (`hole_rule_routing.install` stamps it on the step's rules),
+    0.0 when none binds."""
+    return float(getattr(dr, 'routed_hole_floor', 0.0) or 0.0) if dr is not None else 0.0
+
+
 def _hole_rule_reach(dr) -> float:
-    """The widest hole_clearance a reporting rule of `dr` asks, 0.0 with none."""
+    """The widest hole_clearance a reporting rule of `dr` asks, or the board
+    floor the step holds (#2244), 0.0 with neither."""
     if dr is None:
         return 0.0
     return max([(r.constraints['hole_clearance'].get('min') or 0.0) for r in dr.rules
                 if 'hole_clearance' in r.constraints
-                and r.severity not in ('ignore', 'exclusion')] or [0.0])
+                and r.severity not in ('ignore', 'exclusion')] + [_hole_rule_floor(dr)])
 
 
 def _hole_gate_verdict(board, pcb_data, dr, segments, vias) -> str:
@@ -3993,7 +4001,9 @@ def _hole_gate_verdict(board, pcb_data, dr, segments, vias) -> str:
     copper = list(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
                   or dr.copper_layers)
     nets = {getattr(i, 'net_id', 0) for i in list(segments) + list(vias)}
-    rows, _unread = hole_rule_grade(board, dr, copper, 0.0, 0.0, nets, area_board=pcb_data)
+    rows, _unread = hole_rule_grade(board, dr, copper, 0.0, 0.0, nets, area_board=pcb_data,
+                                    board_min=_hole_rule_floor(dr) or None)
+    rows = [r for r in rows if not r.get('accepted')]
     via_at = {(round(v.x, 6), round(v.y, 6)) for v in vias}
     seg_at = {(round(s.start_x, 6), round(s.start_y, 6), round(s.end_x, 6),
                round(s.end_y, 6), s.layer) for s in segments}
@@ -4038,6 +4048,8 @@ def board_design_rules(pcb_data):
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             install_layer_clearances(cfg, None, None, pcb_data)
+            from hole_rule_routing import install as _hole_install
+            _hole_install(cfg, pcb_data)          # stamps the #2244 floor on cfg.rules
         dr = getattr(cfg, 'rules', None)
     except Exception:                                            # noqa: BLE001
         dr = None
@@ -4280,7 +4292,9 @@ def hole_rule_step_rows(pcb_data, dr, segments=(), vias=()):
     copper = list(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
                   or dr.copper_layers)
     nets = {s.net_id for s in segs} | {v.net_id for v in vs}
-    rows, _unread = hole_rule_grade(board, dr, copper, 0.0, 0.0, nets, area_board=pcb_data)
+    rows, _unread = hole_rule_grade(board, dr, copper, 0.0, 0.0, nets, area_board=pcb_data,
+                                    board_min=_hole_rule_floor(dr) or None)
+    rows = [r for r in rows if not r.get('accepted')]
     name_to_id = {n.name: nid for nid, n in pcb_data.nets.items() if n.name}
     out = []
     for r in rows:
