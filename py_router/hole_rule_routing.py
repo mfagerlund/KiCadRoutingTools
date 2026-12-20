@@ -189,6 +189,7 @@ class RoutedHoleRules:
         if key in self._decided:
             return self._decided[key]
         vals = []
+        bound = False
         for r, ast, mn in reversed(self.walk):
             if id(r) in self.positional:
                 m = self._area_match(r, ast, a, b, layer)
@@ -209,10 +210,14 @@ class RoutedHoleRules:
             if m:
                 if r.severity not in ('ignore', 'exclusion'):
                     vals.append(mn)
+                bound = True
                 break
         out = max(vals) if vals else None
-        if self.floor > 0:
-            # #2244: the board's minimum binds every pair under the rules
+        if self.floor > 0 and not bound:
+            # #2244: the board's minimum binds every pair no rule binds; a
+            # rule that binds REPLACES it (lower too, or ignored), as KiCad
+            # and check_drc read it. A rule that only may bind (positional)
+            # keeps the floor under it: the larger of the two, tighten-safe.
             out = self.floor if out is None else max(out, self.floor)
         self._decided[key] = out
         return out
@@ -435,7 +440,13 @@ def _thinnest_ring(config, pcb_data) -> Optional[float]:
                 continue
             dw = getattr(pad, 'drill_w', 0.0) or pad.drill
             dh = getattr(pad, 'drill_h', 0.0) or pad.drill
-            rings.append(min(pad.size_x - dw, pad.size_y - dh) / 2.0)
+            # an offset drill sits off the pad centre: its near-side ring is
+            # thinner by the offset
+            hx, hy = getattr(pad, 'hole_x', None), getattr(pad, 'hole_y', None)
+            off = (max(abs(hx - pad.global_x), abs(hy - pad.global_y))
+                   if hx is not None and hy is not None
+                   and getattr(pad, 'global_x', None) is not None else 0.0)
+            rings.append(min(pad.size_x - dw, pad.size_y - dh) / 2.0 - off)
     sizes = [(config.via_size, config.via_drill)]
     sizes += list((getattr(config, 'net_via_sizes', None) or {}).values())
     for vs, vd in sizes:
@@ -445,9 +456,21 @@ def _thinnest_ring(config, pcb_data) -> Optional[float]:
 
 
 def _thinnest_clearance(config) -> float:
+    """The smallest copper clearance any pair on the board may be held to:
+    the run's, every net class's, every per-layer rule's and every
+    `.kicad_dru` clearance rule's minimum, read off the rules themselves so
+    the answer does not depend on which installer ran first."""
     vals = [float(config.clearance)]
     vals += [float(c) for c in (getattr(config, 'net_clearances', None) or {}).values()]
-    return min(vals)
+    vals += [float(c) for c in (getattr(config, 'layer_clearances', None) or {}).values()]
+    dr = getattr(config, 'rules', None)
+    for r in (getattr(dr, 'rules', None) or ()):
+        if getattr(r, 'severity', None) in ('ignore', 'exclusion'):
+            continue
+        c = (getattr(r, 'constraints', None) or {}).get('clearance') or {}
+        if isinstance(c, dict) and isinstance(c.get('min'), (int, float)):
+            vals.append(float(c['min']))
+    return max(0.0, min(vals))
 
 
 def board_floor(config, pcb_data) -> float:

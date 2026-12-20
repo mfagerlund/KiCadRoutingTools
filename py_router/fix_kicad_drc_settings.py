@@ -1315,8 +1315,9 @@ def _fab_floor_disclosure(output_pcb: str, rules_before: dict, proj: dict,
             # #2244: the router holds copper off every hole of another net
             # (NPTH walls, via drills, PTH barrels) at the min_hole_clearance
             # it ran with, so re-routing at the original floor restores it.
-            tail += ("; the router holds it at every hole of another net, so "
-                     "re-routing at the original floor restores it")
+            tail += ("; the routing engines hold it at every hole of another "
+                     "net (plane taps and fan-outs at NPTH walls only), so "
+                     "re-routing at the original floor restores it there")
         if moved_here:
             lines.append(f"    {label}: {was:g} -> {now:g} mm{tail}")
         else:

@@ -18,8 +18,10 @@ the `.kicad_dru` rule carried there. The same tight/fits outcomes must hold.
 
 Checks:
   1. the walk: a floor alone installs it, the floor answers every hole, a
-     larger rule still wins, a smaller rule does not undercut the floor, and
-     nothing is installed at a minimum the ring and clearance already cover;
+     binding rule replaces it (larger, smaller, or ignored, as KiCad and
+     check_drc read it), nothing is installed at a minimum the ring and
+     clearance already cover, and that gate counts per-layer and scoped
+     clearance rules and an offset drill's thinner ring;
   2. a new via's keep-out grows by the floor's excess;
   3. *_tight boards: SIG is not routed at 0.254 and is routed at 0.1;
   4. *_fits boards: SIG routes, its track stands the minimum off the hole,
@@ -110,6 +112,44 @@ def rule(value):
             f'  (constraint hole_clearance (min {value}mm)))\n')
 
 
+IGNORE = ('(version 1)\n(rule "holes"\n'
+          '  (severity ignore)\n  (constraint hole_clearance (min 0.1mm)))\n')
+
+
+def clr(value, clause):
+    return ('(version 1)\n(rule "thin"\n'
+            f'  {clause}\n  (constraint clearance (min {value}mm)))\n')
+
+
+def gate(td):
+    print("1b. the gate counts every clearance the board may hold copper at")
+    from hole_rule_routing import _thinnest_ring
+    b = stage(os.path.join(td, 'g_probe'), 'track_fits', min_hole=0.0)
+    p = load(b)
+    c = rules_of(b, p)
+    ring = _thinnest_ring(c, p)
+    # above ring + 0.01, at or under ring + the run's clearance
+    mh = round(ring + 0.05, 4)
+    b0 = stage(os.path.join(td, 'g_none'), 'track_fits', min_hole=mh)
+    ok(rules_of(b0, load(b0)).hole_rules is None,
+       f"min {mh} under ring {ring:g} + clearance installs nothing")
+    for tag, clause in (('a per-layer rule', '(layer "F.Cu")'),
+                        ('a scoped rule', '(condition "A.NetName == \'SIG\'")')):
+        b1 = stage(os.path.join(td, 'g_' + tag.split()[1]), 'track_fits',
+                   min_hole=mh, dru=clr(0.01, clause))
+        h = rules_of(b1, load(b1)).hole_rules
+        ok(h is not None and abs(h.floor - mh) < 1e-9,
+           f"{tag} at 0.01 brings the floor in: {getattr(h, 'floor', None)}")
+    from types import SimpleNamespace as NS
+    cfg = NS(via_size=0.8, via_drill=0.4, net_via_sizes={})
+    pad = NS(drill=1.0, drill_w=0.0, drill_h=0.0, pad_type='thru_hole',
+             size_x=1.7, size_y=1.7, global_x=10.0, global_y=10.0,
+             hole_x=10.3, hole_y=10.0)
+    pcbx = NS(vias=[], footprints={'U': NS(pads=[pad])})
+    got = _thinnest_ring(cfg, pcbx)
+    ok(abs(got - 0.05) < 1e-9, f"an offset drill's near-side ring counts: {got}")
+
+
 def walk(td):
     print("1. the walk")
     from hole_rule_routing import RoutedHoleRules
@@ -132,13 +172,17 @@ def walk(td):
                               for l in pcb.board_info.copper_layers),
        f"the board's minimum answers a via's hole on every layer: "
        f"{hr.via_value(via, 'F.Cu') if hr else None}")
-    for tag, value, want in (('a larger rule', 0.35, 0.35), ('a smaller rule', 0.15, FLOOR)):
+    for tag, dru, want in (('a larger rule', rule(0.35), 0.35),
+                           ('a smaller rule', rule(0.15), 0.15),
+                           ('an ignored rule', IGNORE, None)):
         b = stage(os.path.join(td, 'w_' + tag.replace(' ', '_')), 'track_fits',
-                  dru=rule(value))
+                  dru=dru)
         p = load(b)
         h = rules_of(b, p).hole_rules
         got = h.via_value(p.vias[0], 'F.Cu') if h is not None else None
-        ok(got is not None and abs(got - want) < 1e-9, f"{tag} ({value}): {got}")
+        ok((got is None) if want is None else
+           (got is not None and abs(got - want) < 1e-9),
+           f"{tag} replaces the floor: {got}")
 
 
 def growth(td):
@@ -179,6 +223,7 @@ def fits(td, name):
 def main():
     with tempfile.TemporaryDirectory() as td:
         walk(td)
+        gate(td)
         growth(td)
         tight(td, 'track_tight')
         tight(td, 'pth_tight')
