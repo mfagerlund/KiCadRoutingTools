@@ -44,6 +44,7 @@ into its own via and PTH hole bands.
 """
 
 import fnmatch
+import math
 from dataclasses import replace
 from typing import Dict, Optional, Sequence
 
@@ -440,13 +441,16 @@ def _thinnest_ring(config, pcb_data) -> Optional[float]:
                 continue
             dw = getattr(pad, 'drill_w', 0.0) or pad.drill
             dh = getattr(pad, 'drill_h', 0.0) or pad.drill
+            # a custom pad's size is its primitives' extent; the ring around
+            # the drill is the anchor's
+            sx, sy = getattr(pad, 'anchor_size', None) or (pad.size_x, pad.size_y)
             # an offset drill sits off the pad centre: its near-side ring is
-            # thinner by the offset
+            # thinner by the offset, whichever way the pad is rotated
             hx, hy = getattr(pad, 'hole_x', None), getattr(pad, 'hole_y', None)
-            off = (max(abs(hx - pad.global_x), abs(hy - pad.global_y))
+            off = (math.hypot(hx - pad.global_x, hy - pad.global_y)
                    if hx is not None and hy is not None
                    and getattr(pad, 'global_x', None) is not None else 0.0)
-            rings.append(min(pad.size_x - dw, pad.size_y - dh) / 2.0 - off)
+            rings.append(min(sx - dw, sy - dh) / 2.0 - off)
     sizes = [(config.via_size, config.via_drill)]
     sizes += list((getattr(config, 'net_via_sizes', None) or {}).values())
     for vs, vd in sizes:
@@ -521,6 +525,10 @@ def install(config, pcb_data) -> None:
         print(f"  ERROR: the board's hole_clearance rules could not be set up "
               f"({type(e).__name__}: {e}); this run routes WITHOUT them")
         return
+    # #2244: the floor rides on the step's rules, so every gate that grades
+    # with them (`check_drc.hole_rule_refusal`, the rip-up restore, the step
+    # grade, plane taps, fan-outs) holds it too
+    dr.routed_hole_floor = got.floor
     if got:
         config.hole_rules = got
 

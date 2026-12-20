@@ -22,7 +22,9 @@ Checks:
      check_drc read it), nothing is installed at a minimum the ring and
      clearance already cover, and that gate counts per-layer and scoped
      clearance rules and an offset drill's thinner ring;
-  2. a new via's keep-out grows by the floor's excess;
+  2. a new via's keep-out grows by the floor's excess, and the hole-rule
+     gate every other generator asks (plane taps, fan-outs, the rip-up
+     restore) refuses copper inside the floor;
   3. *_tight boards: SIG is not routed at 0.254 and is routed at 0.1;
   4. *_fits boards: SIG routes, its track stands the minimum off the hole,
      check_drc is clean.
@@ -148,6 +150,13 @@ def gate(td):
     pcbx = NS(vias=[], footprints={'U': NS(pads=[pad])})
     got = _thinnest_ring(cfg, pcbx)
     ok(abs(got - 0.05) < 1e-9, f"an offset drill's near-side ring counts: {got}")
+    rot = NS(**dict(vars(pad), hole_x=10.0 + 0.3 * 0.6, hole_y=10.0 + 0.3 * 0.8))
+    got = _thinnest_ring(cfg, NS(vias=[], footprints={'U': NS(pads=[rot])}))
+    ok(abs(got - 0.05) < 1e-9, f"a rotated offset counts its full length: {got}")
+    custom = NS(**dict(vars(pad), size_x=4.0, size_y=4.0, anchor_size=(1.2, 1.2),
+                       hole_x=10.0))
+    got = _thinnest_ring(cfg, NS(vias=[], footprints={'U': NS(pads=[custom])}))
+    ok(abs(got - 0.1) < 1e-9, f"a custom pad's ring is its anchor's: {got}")
 
 
 def walk(td):
@@ -195,6 +204,27 @@ def growth(td):
        f"{cfg.via_hole_extra(0.0889):.4f}")
 
 
+def refusal(td):
+    print("2b. the hole-rule gate holds the floor with no rule")
+    from check_drc import hole_rule_refusal
+    from kicad_parser import Segment
+    for tag, mh, refused in (('w_gate', FLOOR, True), ('w_gate0', 0.0, False)):
+        b = stage(os.path.join(td, tag), 'track_fits', min_hole=mh)
+        p = load(b)
+        dr = rules_of(b, p).rules
+        v = p.vias[0]
+        other = next(n.net_id for n in p.nets.values()
+                     if n.net_id not in (0, v.net_id))
+        w = 0.1
+        # clear of the via's ring by clearance + 0.01, inside the floor of its hole
+        x = v.x + v.size / 2.0 + w / 2.0 + 0.0889 + 0.01
+        seg = Segment(x, v.y - 1.0, x, v.y + 1.0, w, 'F.Cu', other)
+        why = hole_rule_refusal(p, dr, [seg], [])
+        ok(bool(why) == refused,
+           f"min_hole_clearance {mh}: a track {x - v.x - w / 2.0 - v.drill / 2.0:.3f} mm "
+           f"off another net's via hole is {'refused' if refused else 'free'}: {why!r}")
+
+
 def tight(td, name):
     print(f"3. {name}")
     sub = os.path.join(td, name)
@@ -225,6 +255,7 @@ def main():
         walk(td)
         gate(td)
         growth(td)
+        refusal(td)
         tight(td, 'track_tight')
         tight(td, 'pth_tight')
         fits(td, 'track_fits')

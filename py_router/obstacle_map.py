@@ -3479,12 +3479,12 @@ def resolve_hole_clearance(pcb_data: PCBData, config,
                 "min_hole_clearance")
         # #2244: the floor holds copper off every other net's hole -- NPTH
         # walls here, via drills and PTH barrels through the hole-rule walk
-        # (hole_rule_routing.install reads this same value). The routing
-        # engines read that walk; plane taps and fan-out engines do not yet.
-        print(f"Copper-to-hole {v:g}mm for every hole of another net the "
-              f"routing engines pass (from {_src}, above the "
-              f"{defaults.NPTH_TO_TRACK_CLEARANCE}mm fab floor; plane taps "
-              f"and fan-outs hold NPTH walls only)")
+        # (hole_rule_routing.install reads this same value and stamps it on
+        # the step's rules, where the hole-rule gates of plane taps, fan-outs,
+        # the rip-up restore and the step grade read it).
+        print(f"Copper-to-hole {v:g}mm for every hole of another net "
+              f"(from {_src}, above the "
+              f"{defaults.NPTH_TO_TRACK_CLEARANCE}mm fab floor)")
     return v
 
 
