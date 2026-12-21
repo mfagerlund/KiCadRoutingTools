@@ -2192,7 +2192,68 @@ def _note_rungs(pcb_data, config, used, site):
             pass
 
 
-def _exchange_gap(state, net_id, gap, island_points, net_clearances):
+def _pending_taps_taken(pcb_data, config, net_id, moved, new_s, new_v):
+    """The pads of a poured net still off their pour whose tap site the new copper takes.
+
+    A pad of a net with a pour that is not yet on it waits for the plane tap, which runs after the rescue and joins it
+    by a via beside the pad. A rescue exchange laid before that tap, on any layer, across the ring a via beside the pad
+    stands in (the pad's half size, a via, the clearance) leaves the tap no site: the exchange joined one net and the
+    tap then lost a pad (measured: a moved signal across a ground pad's only via site). The ring is the board's own
+    via and clearance; the new copper's own width counts."""
+    poured = {z.net_id for z in (getattr(pcb_data, 'zones', None) or ()) if z.net_id}
+    poured -= {net_id} | set(moved)
+    pts = ([(s.start_x, s.start_y, s.end_x, s.end_y, s.width / 2) for s in new_s]
+           + [(v.x, v.y, v.x, v.y, v.size / 2) for v in new_v])
+    if not poured or not pts:
+        return []
+    reach = config.via_size + config.clearance
+    x0 = min(min(a, c) - w for a, _b, c, _d, w in pts) - reach
+    x1 = max(max(a, c) + w for a, _b, c, _d, w in pts) + reach
+    y0 = min(min(b, d) - w for _a, b, _c, d, w in pts) - reach
+    y1 = max(max(b, d) + w for _a, b, _c, d, w in pts) + reach
+
+    def dist(px, py, ax, ay, bx, by):
+        dx, dy = bx - ax, by - ay
+        ll = dx * dx + dy * dy
+        t = 0.0 if ll == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / ll))
+        return math.hypot(ax + t * dx - px, ay + t * dy - py)
+
+    out = []
+    for n in sorted(poured):
+        near = [q for q in pcb_data.pads_by_net.get(n, ())
+                if x0 - max(q.size_x, q.size_y) <= q.global_x <= x1 + max(q.size_x, q.size_y)
+                and y0 - max(q.size_x, q.size_y) <= q.global_y <= y1 + max(q.size_x, q.size_y)]
+        if not near:
+            continue
+        _num, _pts, comp_pads = _net_component_info(pcb_data, n)
+        if not comp_pads:
+            continue
+        main = max(comp_pads.values(), key=len)
+        on = {id(q) for q in main}
+        for q in near:
+            if id(q) in on:
+                continue
+            r = max(q.size_x, q.size_y) / 2 + reach
+            if any(dist(q.global_x, q.global_y, a, b, c, d) < r + w for a, b, c, d, w in pts):
+                out.append(q)
+    return out
+
+
+def _exchange_boxes(gap):
+    """The windows _exchange_gap asks a gap's move in, in turn -> [[box, ...], ...]. First the pockets round its two
+    ends alone (RESCUE_EXCHANGE_WINDOW round each): an end walled in by other nets' routes of the run needs only those
+    walls moved, and lifting every route across a long gap's box lets the way run across nets that cannot join again
+    in free space. Then the gap's whole box (and RESCUE_EXCHANGE_WINDOW round it). A gap whose pockets cover its box
+    has the box ask alone."""
+    _d, ax, ay, bx, by = gap
+    m = defaults.RESCUE_EXCHANGE_WINDOW
+    box = (min(ax, bx) - m, min(ay, by) - m, max(ax, bx) + m, max(ay, by) + m)
+    pockets = [(ax - m, ay - m, ax + m, ay + m), (bx - m, by - m, bx + m, by + m)]
+    covered = any(p[0] <= box[0] and p[1] <= box[1] and p[2] >= box[2] and p[3] >= box[3] for p in pockets)
+    return [[box]] if covered or (abs(ax - bx) <= 2 * m and abs(ay - by) <= 2 * m) else [pockets, [box]]
+
+
+def _exchange_gap(state, net_id, gap, island_points, net_clearances, boxes=None):
     """A GAP OF A NET WHOSE ONLY WAY ANOTHER NET'S ROUTE OF THIS RUN TAKES, asked with that route moved: a transaction
     -> (the gap's result, its rung config, {moved net id: (pieces taken, pieces laid)}), or None with the board as it
     was.
@@ -2222,13 +2283,13 @@ def _exchange_gap(state, net_id, gap, island_points, net_clearances):
                 owner[id(o)] = nid
     if not owner:
         return None
-    _d, ax, ay, bx, by = gap
-    m = defaults.RESCUE_EXCHANGE_WINDOW
-    x0, y0, x1, y1 = min(ax, bx) - m, min(ay, by) - m, max(ax, bx) + m, max(ay, by) + m
-    lift_s = [s for s in pcb_data.segments if id(s) in owner
-              and max(s.start_x, s.end_x) >= x0 and min(s.start_x, s.end_x) <= x1
-              and max(s.start_y, s.end_y) >= y0 and min(s.start_y, s.end_y) <= y1]
-    lift_v = [v for v in pcb_data.vias if id(v) in owner and x0 <= v.x <= x1 and y0 <= v.y <= y1]
+    if boxes is None:
+        boxes = _exchange_boxes(gap)[-1]
+    lift_s = [s for s in pcb_data.segments if id(s) in owner and any(
+              max(s.start_x, s.end_x) >= x0 and min(s.start_x, s.end_x) <= x1
+              and max(s.start_y, s.end_y) >= y0 and min(s.start_y, s.end_y) <= y1 for x0, y0, x1, y1 in boxes)]
+    lift_v = [v for v in pcb_data.vias if id(v) in owner
+              and any(x0 <= v.x <= x1 and y0 <= v.y <= y1 for x0, y0, x1, y1 in boxes)]
     if not lift_s and not lift_v:
         return None
     segs0, vias0 = list(pcb_data.segments), list(pcb_data.vias)
@@ -2247,7 +2308,10 @@ def _exchange_gap(state, net_id, gap, island_points, net_clearances):
                                          island_points=island_points, fit_gap=True)
     finally:
         _restore()
+    _what = 'pockets' if len(boxes) > 1 else 'box'
+    _nl = len({owner[id(o)] for o in lift_s + lift_v})
     if result is None:
+        print(f"    exchange ({_what}): {len(lift_s) + len(lift_v)} piece(s) of {_nl} net(s) lifted, no way")
         return None
     way_s, way_v = list(result['new_segments']), list(result.get('new_vias') or [])
     way = SimpleNamespace(segments=way_s, vias=way_v)
@@ -2274,6 +2338,9 @@ def _exchange_gap(state, net_id, gap, island_points, net_clearances):
         way_ids = {id(o) for o in way_s + way_v}
         laid_s = [s for s in pcb_data.segments if id(s) not in old_s and id(s) not in way_ids]
         laid_v = [v for v in pcb_data.vias if id(v) not in old_v and id(v) not in way_ids]
+        # (no pad still off its pour may lose the via site its plane tap, after this pass, joins it by)
+        ok = not _pending_taps_taken(pcb_data, config, net_id, moved, way_s + laid_s, way_v + laid_v)
+    if ok:
         # (the pours all the new copper reaches: none may have a pad more off it than on the board it started from)
         pours = sorted({n for s, v in ((way_s, way_v), (laid_s, laid_v))
                         for n in _pour_nets_reached(pcb_data, net_id, s, v)} - set(moved))
@@ -2286,6 +2353,8 @@ def _exchange_gap(state, net_id, gap, island_points, net_clearances):
             pcb_data.vias[:] = now_v
             pcb_data._copper_epoch = getattr(pcb_data, '_copper_epoch', 0) + 1
     if not ok:
+        print(f"    exchange ({_what}): {len(lift_s) + len(lift_v)} piece(s) of {_nl} net(s) lifted, a way across "
+              f"{len(moved)} net(s), not kept")
         _restore()
         return None
     _note_rungs(pcb_data, config, rejoined, 'rescue exchange: a moved net joined again')
@@ -3239,9 +3308,14 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                     # No way in either window: where another net's route of
                     # this run takes the only one, a transaction moves it
                     # (_exchange_gap, which checks the pours itself).
-                    exch = _exchange_gap(state, net_id, gap, _isl, net_clearances)
-                    if exch is not None:
-                        result, used_cfg, moved = exch
+                    # (the pockets round the gap's ends first, then its
+                    # whole box: _exchange_boxes)
+                    for _boxes in _exchange_boxes(gap):
+                        exch = _exchange_gap(state, net_id, gap, _isl, net_clearances,
+                                             boxes=_boxes)
+                        if exch is not None:
+                            result, used_cfg, moved = exch
+                            break
                 if result is None:
                     ask += 1
                     seen[key] = ask
