@@ -54,6 +54,7 @@ Design constraints (#331/#371 review):
 
 import env_knobs
 import contextlib
+import copy
 import math
 import os
 import collections as _c
@@ -1177,6 +1178,225 @@ def _tally_search(stats, result):
                                + int((result or {}).get('iterations') or 0))
 
 
+def _rung_map(window, pcb_data, cfg, net_id, rung_clearances, scope_key, own=None):
+    """The map one rung searches in `window`: the base map, the fence, the
+    net's own barrels as free layer transitions and their spacing. `own`: the
+    window holding the net's vias, when copper laid for this gap is not on the
+    board yet (_launch_tile)."""
+    obstacles = _pristine_rescue_map(window, pcb_data, cfg, net_id,
+                                     rung_clearances, scope_key)
+    _fence_window(obstacles, window, cfg)
+    # #470: existing same-net vias/through-holes in the window are FREE
+    # layer transitions. The rescue map never registered them (unlike the
+    # main-loop working map), so a rescue route paid full via cost
+    # everywhere, felt no pull toward the net's own barrels, and dropped a
+    # fresh via sub-mm from an existing one (USB_D_P's 0.94mm pair).
+    # Conversion suppresses the duplicate emit at these cells
+    # (get_same_net_through_hole_positions), completing the reuse.
+    from routing_context import _add_free_via_positions
+    _add_free_via_positions(obstacles, own or window, [net_id], cfg)
+    # Same-net via/drill spacing (the custody-pass h2h bug, cy GND<->GND
+    # drill): seeding alone lets the search drop a NEW via 1-2 cells off
+    # an existing same-net barrel -- sub-h2h drills, a real KiCad
+    # violation (hole clearance is net-blind). Every OTHER seeding site
+    # (routing_context prepare paths, diff pairs) pairs the seeding with
+    # these guards; rescue was the one that didn't. The seeded free cells
+    # still override AT the barrel, so the semantics are "reuse it
+    # exactly, or keep your distance" -- reuse itself is unaffected.
+    from obstacle_map import (add_same_net_via_clearance,
+                              add_same_net_pad_drill_via_clearance)
+    add_same_net_via_clearance(obstacles, own or window, net_id, cfg)
+    add_same_net_pad_drill_via_clearance(obstacles, window, net_id, cfg)
+    # #581: the window holds pads by CENTER, so a long pad whose center
+    # lies outside but whose copper reaches in is invisible to the
+    # window-based stamp above -- the rescue then drops a via inside its
+    # keep-out (neo6502 /A15: 0.025-grid rescue via 0.272mm from a 4.25mm
+    # BUS pad whose center sat 2.6mm outside). Stamp the same-net pad via
+    # keep-out from the FULL board; cells outside the fenced window are
+    # unreachable anyway, so the extra stamps are inert.
+    from obstacle_map import same_net_pad_via_keepout_cells, _stamp_rungs_at_own_via
+    _cells581 = same_net_pad_via_keepout_cells(pcb_data, net_id, cfg)
+    if len(_cells581):
+        obstacles.add_blocked_vias_batch(_cells581)
+        # #1226: and the rungs the net may search at, each at its own via.
+        _stamp_rungs_at_own_via(
+            obstacles, cfg,
+            lambda s, c: s.add_blocked_vias_batch(
+                same_net_pad_via_keepout_cells(pcb_data, net_id, c)),
+            populated_only=True)
+    return obstacles
+
+
+def _tight_ends(result, cfg):
+    """The ends (0 source, 1 target) a failed search was walled in at: their
+    probe ran out of cells below its iteration limit."""
+    if not result or not result.get('failed'):
+        return set()
+    lim = getattr(cfg, 'max_probe_iterations', 0) or 0
+    order = (1, 0) if cfg.direction_order in ("backwards", "backward") else (0, 1)
+    return {e for e, k in zip(order, ('iterations_forward', 'iterations_backward'))
+            if 0 < (result.get(k) or 0) < lim}
+
+
+def _launch_tile(pcb_data, net_id, gap, cfg, rung_clearances, window, scope_key,
+                 bounds, rows, endpoints, island_points, result, stats):
+    """A failed rung again, its walled-in end routed out at the fine step.
+
+    A long gap's window does not fit the cell budget at RESCUE_GRID_STEP, so
+    _choose_grid coarsens the whole of it, and a fine-pitch pad whose only way
+    out lies between the coarse grid's points is walled in there (#2244: a pad
+    exhausted at 0.05 mm in 129 states leaves at 0.025 mm in 811). Only the
+    launch needs the fine step: this end is searched on a small fine tile to a
+    free point of the RUNG's grid RESCUE_LAUNCH_RADIUS out, on any layer, and
+    the rest from there on the rung's own grid. An end with no way out at
+    RESCUE_GRID_STEP is asked once more at half of it. The tile changes the
+    grid and nothing else: width, clearance and via are the rung's.
+
+    `rows`: the failed search's (source, target) seed rows; `result`: that
+    search. Returns the joined result, or None."""
+    from connectivity import get_net_endpoints_anchor_split
+    from plane_pad_tap import WINDOW_LOCAL_CACHES, make_local_window
+    from routing_config import GridCoord
+    from single_ended_routing import route_net_with_obstacles
+
+    d, ax, ay, bx, by = gap
+    radius = defaults.RESCUE_LAUNCH_RADIUS
+    tight = _tight_ends(result, cfg)
+    if not tight or d <= 2 * radius:
+        return None
+    # (halved, so every point of the rung's grid is one of the tile's)
+    step, ratio = cfg.grid_step, 1
+    while step > defaults.RESCUE_GRID_STEP + 1e-9:
+        step, ratio = step / 2, ratio * 2
+    if ratio == 1:
+        return None
+    # (the maps round a keep-out up by as much as half a step at a pad's
+    # corner: a gap the rules allow by less than that is shut at `step` and
+    # open at half of it)
+    tiles = []
+    for k in (1, 2):
+        fine = replace(cfg, grid_step=step / k, island_first=True,
+                       max_iterations=min(cfg.max_iterations,
+                                          defaults.RESCUE_LAUNCH_ITERATIONS))
+        if (max(fine.track_margins_for_net(net_id), default=0.0)
+                > defaults.RESCUE_MAX_MARGIN_CELLS + 1e-9):
+            break       # (a wide net: _bound_rung_margin coarsened its rung)
+        if endpoints is not None:
+            seeds = [seed_rows(endpoints[e], fine, window) for e in (0, 1)]
+        else:
+            src, tgt, err = get_net_endpoints_anchor_split(
+                window, net_id, fine, (ax, ay), (bx, by),
+                island_points=island_points)
+            if err:
+                break
+            seeds = [src, tgt]
+        tiles.append((fine, ratio * k, seeds))
+    if not tiles:
+        return None
+    coarse, ends = GridCoord(cfg.grid_step), ((ax, ay), (bx, by))
+    n = max(1, int(round(radius / cfg.grid_step)))
+    rows, used = [list(rows[0]), list(rows[1])], ([], [])
+    laid = [None, None]
+    free = _rung_map(window, pcb_data, cfg, net_id, rung_clearances, scope_key)
+    say = f"    rescue launch tile: net={net_id} to grid {cfg.grid_step:g}"
+
+    def _own(base):
+        w = copy.copy(base)
+        w.segments, w.vias = list(base.segments), list(base.vias)
+        for r in laid:
+            if r:
+                w.segments += r.get('new_segments') or []
+                w.vias += r.get('new_vias') or []
+        for k in WINDOW_LOCAL_CACHES:
+            w.__dict__.pop(k, None)
+        return w
+
+    def _launch(e, fine, ratio, seeds):
+        """Route end `e` out to a free point of the rung's grid."""
+        x, y = ends[e]
+        half = radius + defaults.RESCUE_LAUNCH_MARGIN
+        tile = make_local_window(pcb_data, x, y, half)
+        seed = [r for r in seeds[e]
+                if abs(r[3] - x) <= radius and abs(r[4] - y) <= radius]
+        if not seed:
+            return False
+        laid[e] = None
+        own = _own(tile)
+        tmap = _rung_map(tile, pcb_data, fine, net_id, rung_clearances,
+                         ('win', x, y, half), own=own)
+        stamp_keep_away(tmap, fine, pcb_data, net_id,
+                        window=tile.board_info.board_bounds)
+        x0, y0, x1, y1 = tile.board_info.board_bounds
+        gx, gy = coarse.to_grid(x, y)
+        ring = {(gx + i, gy + s * n) for i in range(-n, n + 1) for s in (-1, 1)}
+        ring |= {(gx + s * n, gy + i) for i in range(-n, n + 1) for s in (-1, 1)}
+        exits = []
+        for cx, cy in sorted(ring):
+            if not (bounds is None or (bounds[0] <= cx <= bounds[2]
+                                       and bounds[1] <= cy <= bounds[3])):
+                continue
+            px, py = coarse.to_float(cx, cy)
+            # (a point beside one the rest was walled in at is in its pocket)
+            if (not (x0 <= px <= x1 and y0 <= py <= y1)
+                    or any(math.hypot(px - ux, py - uy) < radius / 2
+                           for ux, uy in used[e])):
+                continue
+            for li, cost in enumerate(cfg.get_layer_costs()):
+                if (cost >= 0 and not free.is_blocked(cx, cy, li)
+                        and not tmap.is_blocked(cx * ratio, cy * ratio, li)):
+                    exits.append((cx * ratio, cy * ratio, li, px, py))
+        if not exits:
+            return False
+        fc = GridCoord(fine.grid_step)
+        res = route_net_with_obstacles(
+            own, net_id, fine, tmap,
+            bounds=(*fc.to_grid(x0, y0), *fc.to_grid(x1, y1)),
+            sources_override=seed, targets_override=exits)
+        _tally_search(stats, res)
+        if (not res or res.get('failed') or not res.get('path')
+                or _result_escapes_window(res, tile, fine)):
+            return False
+        path = [tuple(p[:3]) for p in res['path']]
+        at = {r[:3]: r for r in exits}
+        hit = at.get(path[-1]) or at.get(path[0])
+        if hit is None:
+            return False
+        laid[e] = res
+        used[e].append(hit[3:5])
+        rows[e] = [(hit[0] // ratio, hit[1] // ratio, hit[2], hit[3], hit[4])]
+        print(f"{say}: ({x:.3f}, {y:.3f}) out to ({hit[3]:.3f}, {hit[4]:.3f}) "
+              f"{cfg.layers[hit[2]]} at {fine.grid_step:g} in {res.get('iterations', 0)} iterations")
+        return True
+
+    for _try in range(defaults.RESCUE_LAUNCH_TRIES):
+        if not all([any(_launch(e, *t) for t in tiles) for e in sorted(tight)]):
+            print(f"{say}: no way out of the tile")
+            return None
+        own = _own(window)
+        cmap = _rung_map(window, pcb_data, cfg, net_id, rung_clearances,
+                         scope_key, own=own)
+        stamp_keep_away(cmap, cfg, pcb_data, net_id,
+                        window=window.board_info.board_bounds)
+        res = route_net_with_obstacles(own, net_id, replace(cfg, island_first=True),
+                                       cmap, bounds=bounds, sources_override=rows[0],
+                                       targets_override=rows[1])
+        _tally_search(stats, res)
+        if res and not res.get('failed'):
+            joined = dict(res)
+            for k in ('new_segments', 'new_vias'):
+                joined[k] = [c for r in (laid[0], res, laid[1]) if r
+                             for c in r.get(k) or []]
+            joined['iterations'] = sum(r.get('iterations') or 0
+                                       for r in (laid[0], res, laid[1]) if r)
+            print(f"{say}: the rest routed in {res.get('iterations', 0)} iterations")
+            return joined
+        tight = _tight_ends(res, cfg)
+        if not tight:
+            break
+    print(f"{say}: the rest has no route")
+    return None
+
+
 def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
                   strict_endpoints: bool = False, island_points=None,
                   endpoints=None, stats=None, fit_gap: bool = False,
@@ -1217,6 +1437,7 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
     from plane_pad_tap import make_local_window
     from routing_config import GridCoord
     from single_ended_routing import route_net_with_obstacles
+    import pair_exchange as _px
 
     d, ax, ay, bx, by = gap
     cx, cy = (ax + bx) / 2, (ay + by) / 2
@@ -1274,47 +1495,8 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
         rung_clearances = net_clearances
         if not at_nominal and net_clearances:
             rung_clearances = {k: v for k, v in net_clearances.items() if k != net_id}
-        obstacles = _pristine_rescue_map(window, pcb_data, cfg, net_id,
-                                         rung_clearances, scope_key)
-        _fence_window(obstacles, window, cfg)
-        # #470: existing same-net vias/through-holes in the window are FREE
-        # layer transitions. The rescue map never registered them (unlike the
-        # main-loop working map), so a rescue route paid full via cost
-        # everywhere, felt no pull toward the net's own barrels, and dropped a
-        # fresh via sub-mm from an existing one (USB_D_P's 0.94mm pair).
-        # Conversion suppresses the duplicate emit at these cells
-        # (get_same_net_through_hole_positions), completing the reuse.
-        from routing_context import _add_free_via_positions
-        _add_free_via_positions(obstacles, window, [net_id], cfg)
-        # Same-net via/drill spacing (the custody-pass h2h bug, cy GND<->GND
-        # drill): seeding alone lets the search drop a NEW via 1-2 cells off
-        # an existing same-net barrel -- sub-h2h drills, a real KiCad
-        # violation (hole clearance is net-blind). Every OTHER seeding site
-        # (routing_context prepare paths, diff pairs) pairs the seeding with
-        # these guards; rescue was the one that didn't. The seeded free cells
-        # still override AT the barrel, so the semantics are "reuse it
-        # exactly, or keep your distance" -- reuse itself is unaffected.
-        from obstacle_map import (add_same_net_via_clearance,
-                                  add_same_net_pad_drill_via_clearance)
-        add_same_net_via_clearance(obstacles, window, net_id, cfg)
-        add_same_net_pad_drill_via_clearance(obstacles, window, net_id, cfg)
-        # #581: the window holds pads by CENTER, so a long pad whose center
-        # lies outside but whose copper reaches in is invisible to the
-        # window-based stamp above -- the rescue then drops a via inside its
-        # keep-out (neo6502 /A15: 0.025-grid rescue via 0.272mm from a 4.25mm
-        # BUS pad whose center sat 2.6mm outside). Stamp the same-net pad via
-        # keep-out from the FULL board; cells outside the fenced window are
-        # unreachable anyway, so the extra stamps are inert.
-        from obstacle_map import same_net_pad_via_keepout_cells, _stamp_rungs_at_own_via
-        _cells581 = same_net_pad_via_keepout_cells(pcb_data, net_id, cfg)
-        if len(_cells581):
-            obstacles.add_blocked_vias_batch(_cells581)
-            # #1226: and the rungs the net may search at, each at its own via.
-            _stamp_rungs_at_own_via(
-                obstacles, cfg,
-                lambda s, c: s.add_blocked_vias_batch(
-                    same_net_pad_via_keepout_cells(pcb_data, net_id, c)),
-                populated_only=True)
+        obstacles = _rung_map(window, pcb_data, cfg, net_id, rung_clearances,
+                              scope_key)
         # Constrain the route to the window: drop endpoints outside it and keep the
         # source/target overrides from punching the fence, so the A* can never leave
         # the stamped region and cross foreign copper the window never modelled (#396).
@@ -1401,6 +1583,11 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
         searched = (cfg, src_over, tgt_over, blocked_rows, result)
         if _xdig is not None and (not result or result.get('failed')):
             _EXHAUSTED.setdefault(_xkey, {})[_xdig] = result
+        if (_px.opt_in() and not run_grid and result and result.get('failed')
+                and src_over and tgt_over):
+            result = _launch_tile(pcb_data, net_id, gap, cfg, rung_clearances,
+                                  window, scope_key, bounds, (src_over, tgt_over),
+                                  endpoints, island_points, result, stats)
         if result and not result.get('failed'):
             if _result_escapes_window(result, window, cfg):
                 print(f"    rescue rung rejected: route escaped the window "

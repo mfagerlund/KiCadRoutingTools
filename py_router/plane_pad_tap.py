@@ -574,6 +574,20 @@ def _query_bucket(bucket, min_x, min_y, max_x, max_y):
     return out
 
 
+#: Derived-geometry caches a copy with its own copper must not share.
+WINDOW_LOCAL_CACHES = (
+    '_foreign_pad_arr_cache', '_foreign_seg_arr_cache',
+    '_foreign_seg_arr_trust', '_foreign_seg_arr_fixed', '_foreign_seg_arr_pin',
+    '_foreign_via_arr_cache', '_foreign_hole_cap_cache',
+    '_edge_grid_cache', '_edge_mask_cache',
+    '_cutout_mask_cache', '_tap_spatial_index_cache',
+    '_net_tie_lift', '_attach_pts_memo', '_tap_map_cache',
+    # the keep-outs' cells: the window's are clipped to it, so
+    # kept on the board they stayed there after the window
+    '_net_keepout_cells', '_net_keepout_unions',
+)
+
+
 def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                       half_size: float, half_y: Optional[float] = None) -> PCBData:
     """Build a shallow PCBData copy restricted to a square window around (cx, cy).
@@ -644,15 +658,7 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
     # itself at every splice of its own. The window is a DIFFERENT object with
     # rebound segments, so it inherits no such promise and must re-earn the
     # #803 digest.
-    for _cattr in ('_foreign_pad_arr_cache', '_foreign_seg_arr_cache',
-                   '_foreign_seg_arr_trust', '_foreign_seg_arr_fixed', '_foreign_seg_arr_pin',
-                   '_foreign_via_arr_cache', '_foreign_hole_cap_cache',
-                   '_edge_grid_cache', '_edge_mask_cache',
-                   '_cutout_mask_cache', '_tap_spatial_index_cache',
-                   '_net_tie_lift', '_attach_pts_memo', '_tap_map_cache',
-                   # the keep-outs' cells: the window's are clipped to it, so
-                   # kept on the board they stayed there after the window
-                   '_net_keepout_cells', '_net_keepout_unions'):
+    for _cattr in WINDOW_LOCAL_CACHES:
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]
 

@@ -368,6 +368,13 @@ RESCUE_MAX_MARGIN_CELLS = 30      # a rung whose wide-net A* track margin exceed
                                   # past the run's own): the swept-capsule test
                                   # costs (2r+1)^2 cells per neighbour
 RESCUE_MAX_EDGES_PER_NET = 8      # max gap-closing attempts per rescued net
+RESCUE_LAUNCH_RADIUS = 1.0        # mm - a gap end walled in on a grid coarser than
+                                  # RESCUE_GRID_STEP is routed out this far at the
+                                  # fine step, the rest at the rung's own grid
+                                  # (net_rescue._launch_tile, --escalation board)
+RESCUE_LAUNCH_MARGIN = 1.0        # mm of launch tile past that, on every side
+RESCUE_LAUNCH_ITERATIONS = 180_000  # A* budget of one launch search
+RESCUE_LAUNCH_TRIES = 3           # searches of the rest per rung
 RESCUE_EXCHANGE_WINDOW = 1.5      # mm past a failed gap's box: the other nets'
                                   # routes of the run there may move for it
                                   # (net_rescue._exchange_gap)
