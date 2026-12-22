@@ -1811,14 +1811,17 @@ def _shove_escape_stage(output_file, config, project_from=None,
             out = {job for job, nets in won.items() if blame & set(nets)}
             # New copper KiCad refuses, for what the router does not model:
             # once more round it, before the pad is given up.
-            back = {job for job in out - again
-                    if {o.net for o in off} & set(won[job])}
+            laid = {job for job in out if {o.net for o in off} & set(won[job])}
+            back = laid - again
             if back:
                 avoid += off
+                dropped |= laid & again          # these had their second try
                 again |= back
                 print(f"  Shove escape: pass {_pass + 1} not kept "
                       f"({'; '.join(why[:6])}); again round {len(off)} "
-                      f"piece(s) of new copper KiCad refuses")
+                      f"piece(s) of new copper KiCad refuses"
+                      + (f", without {len(laid - back)} pad(s)"
+                         if laid - back else ""))
                 continue
             print(f"  Shove escape: pass {_pass + 1} not kept "
                   f"({'; '.join(why[:6])}); "

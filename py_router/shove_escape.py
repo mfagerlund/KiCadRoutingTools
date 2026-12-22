@@ -18,6 +18,7 @@ here. Distances are exact (`conflicts`), the raster only proposes. Used by
 route.py under `--escalation board` only (#2244).
 """
 
+import copy
 import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 EPS = 1e-4                 # mm, slack of every exact comparison (KiCad: 1 nm)
+NEAR = 1.0                 # mm round an item the exact check looks
 STEP = 0.05                # mm, raster
 STEP_FINE = 0.025          # mm, raster of a small window
 FINE_WINDOW = 7.0          # mm, largest side of a window searched at STEP_FINE
@@ -240,6 +242,24 @@ class Board:
     def restore(self, snap):
         self.segs, self.vias = list(snap[0]), list(snap[1])
 
+    def part(self, x0, y0, x1, y1):
+        """This board with only what can conflict with an item inside the
+        box, for many exact checks in one place."""
+        m = NEAR + 2 * EPS
+
+        def near(a, b, c, d):
+            return c >= x0 - m and a <= x1 + m and d >= y0 - m and b <= y1 + m
+        b = copy.copy(self)
+        b.segs = [s for s in self.segs
+                  if near(min(s.x1, s.x2), min(s.y1, s.y2),
+                          max(s.x1, s.x2), max(s.y1, s.y2))]
+        b.vias = [v for v in self.vias if near(v.x, v.y, v.x, v.y)]
+        b.pads = [p for p in self.pads if near(*p.box)]
+        b.edges = [e for e in self.edges
+                   if near(min(e[0], e[2]), min(e[1], e[3]),
+                           max(e[0], e[2]), max(e[1], e[3]))]
+        return b
+
     # -- exact checks -----------------------------------------------------
     def conflicts(self, item, movable_only=False):
         """What the new `item` (Seg or Via) is too close to: a list of the
@@ -254,7 +274,7 @@ class Board:
             layers = (item.layer,)
         x0, x1 = min(s[0], s[2]) - hw, max(s[0], s[2]) + hw
         y0, y1 = min(s[1], s[3]) - hw, max(s[1], s[3]) + hw
-        pad = 1.0
+        pad = NEAR
 
         def near(a, b, c, d):
             return not (c < x0 - pad or a > x1 + pad
@@ -777,7 +797,7 @@ def _refused(bd, net, win, nodes, asked):
         l, rest = divmod(k, n)
         return l, float(win.xs[rest % win.nx]), float(win.ys[rest // win.nx])
 
-    def solid(u, v):
+    def solid(u, v, bd=bd):
         key = (min(u, v), max(u, v))
         if key not in asked:
             (lu, xu, yu), (lv, xv, yv) = at(u), at(v)
@@ -800,8 +820,12 @@ def _refused(bd, net, win, nodes, asked):
     for i, j in runs:
         if not solid(nodes[i], nodes[j]):
             continue
+        (_, xi, yi), (_, xj, yj) = at(nodes[i]), at(nodes[j])
+        m = max(R.track(net), *R.via(net)) + 3 * win.step
+        here = bd.part(min(xi, xj) - m, min(yi, yj) - m,
+                       max(xi, xj) + m, max(yi, yj) + m)
         for u, v in zip(nodes[i:j], nodes[i + 1:j + 1]):
-            if not solid(u, v):
+            if not solid(u, v, here):
                 continue
             bad.add((min(u, v), max(u, v)))
             if nl in (u // n, v // n):
@@ -812,7 +836,8 @@ def _refused(bd, net, win, nodes, asked):
                     if all(0 <= k < nl * n
                            and k // n == u // n
                            and abs(k % n % win.nx - o % n % win.nx) == abs(dx)
-                           for k, o in ((a, u), (b, v))) and solid(a, b):
+                           for k, o in ((a, u), (b, v))) and \
+                            solid(a, b, here):
                         bad.add((min(a, b), max(a, b)))
     return bad
 
