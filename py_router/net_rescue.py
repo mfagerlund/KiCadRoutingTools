@@ -1107,12 +1107,15 @@ def _gap_line(k, n, gap, outcome, stats, secs):
 #: from the same seeds in the same window skips it (the search is a pure
 #: function of those inputs, so it would end the same way).
 _EXHAUSTED: Dict[tuple, dict] = {}
+#: the launch tiles that found nothing: (key, digest, _launch_digest)
+_LAUNCH_FAILED = set()
 _EXHAUSTED_HITS = [0]
 
 
 def exhausted_reset() -> None:
     """A new board: forget the last board's exhausted searches."""
     _EXHAUSTED.clear()
+    _LAUNCH_FAILED.clear()
     _EXHAUSTED_HITS[0] = 0
 
 
@@ -1178,11 +1181,12 @@ def _tally_search(stats, result):
                                + int((result or {}).get('iterations') or 0))
 
 
-def _rung_map(window, pcb_data, cfg, net_id, rung_clearances, scope_key, own=None):
+def _rung_map(window, pcb_data, cfg, net_id, rung_clearances, scope_key, own=None, free=None):
     """The map one rung searches in `window`: the base map, the fence, the
     net's own barrels as free layer transitions and their spacing. `own`: the
     window holding the net's vias, when copper laid for this gap is not on the
-    board yet (_launch_tile)."""
+    board yet (_launch_tile); `free`: the one holding those of them that are
+    free layer transitions on this grid."""
     obstacles = _pristine_rescue_map(window, pcb_data, cfg, net_id,
                                      rung_clearances, scope_key)
     _fence_window(obstacles, window, cfg)
@@ -1194,7 +1198,7 @@ def _rung_map(window, pcb_data, cfg, net_id, rung_clearances, scope_key, own=Non
     # Conversion suppresses the duplicate emit at these cells
     # (get_same_net_through_hole_positions), completing the reuse.
     from routing_context import _add_free_via_positions
-    _add_free_via_positions(obstacles, own or window, [net_id], cfg)
+    _add_free_via_positions(obstacles, free or own or window, [net_id], cfg)
     # Same-net via/drill spacing (the custody-pass h2h bug, cy GND<->GND
     # drill): seeding alone lets the search drop a NEW via 1-2 cells off
     # an existing same-net barrel -- sub-h2h drills, a real KiCad
@@ -1233,9 +1237,25 @@ def _tight_ends(result, cfg):
     if not result or not result.get('failed'):
         return set()
     lim = getattr(cfg, 'max_probe_iterations', 0) or 0
-    order = (1, 0) if cfg.direction_order in ("backwards", "backward") else (0, 1)
-    return {e for e, k in zip(order, ('iterations_forward', 'iterations_backward'))
+    # (the search reports them by end, whichever it probed first)
+    return {e for e, k in enumerate(('iterations_forward', 'iterations_backward'))
             if 0 < (result.get(k) or 0) < lim}
+
+
+def _launch_digest(pcb_data, gap, rung_clearances, endpoints, island_points):
+    """What a launch tile reads beside the failed search's own key and digest:
+    the copper round the gap's two ends, finer than the rung's grid shows it."""
+    from plane_pad_tap import make_local_window
+    half = defaults.RESCUE_LAUNCH_RADIUS + defaults.RESCUE_LAUNCH_MARGIN
+    near = []
+    for x, y in (gap[1:3], gap[3:5]):
+        w = make_local_window(pcb_data, x, y, half)
+        near.append((
+            sorted((s.net_id, s.layer, s.start_x, s.start_y, s.end_x, s.end_y, s.width)
+                   for s in w.segments),
+            sorted((v.net_id, v.x, v.y, v.size, v.drill) for v in w.vias)))
+    return repr((gap, sorted((rung_clearances or {}).items()), endpoints,
+                 island_points, near))
 
 
 def _launch_tile(pcb_data, net_id, gap, cfg, rung_clearances, window, scope_key,
@@ -1300,13 +1320,22 @@ def _launch_tile(pcb_data, net_id, gap, cfg, rung_clearances, window, scope_key,
     free = _rung_map(window, pcb_data, cfg, net_id, rung_clearances, scope_key)
     say = f"    rescue launch tile: net={net_id} to grid {cfg.grid_step:g}"
 
-    def _own(base):
+    def _own(base, step=None):
+        """`base` with the copper laid so far; `step`: without the laid vias
+        whose point on that grid lies off their copper. A layer change there
+        would count as the via's and be joined to nothing."""
+        def _reached(v):
+            g = GridCoord(step)
+            x, y = g.to_float(*g.to_grid(v.x, v.y))
+            return math.hypot(x - v.x, y - v.y) < v.size / 2
+
         w = copy.copy(base)
         w.segments, w.vias = list(base.segments), list(base.vias)
         for r in laid:
             if r:
                 w.segments += r.get('new_segments') or []
-                w.vias += r.get('new_vias') or []
+                w.vias += [v for v in r.get('new_vias') or []
+                           if step is None or _reached(v)]
         for k in WINDOW_LOCAL_CACHES:
             w.__dict__.pop(k, None)
         return w
@@ -1321,9 +1350,9 @@ def _launch_tile(pcb_data, net_id, gap, cfg, rung_clearances, window, scope_key,
         if not seed:
             return False
         laid[e] = None
-        own = _own(tile)
+        own = _own(tile, fine.grid_step)
         tmap = _rung_map(tile, pcb_data, fine, net_id, rung_clearances,
-                         ('win', x, y, half), own=own)
+                         ('win', x, y, half), own=_own(tile), free=own)
         stamp_keep_away(tmap, fine, pcb_data, net_id,
                         window=tile.board_info.board_bounds)
         x0, y0, x1, y1 = tile.board_info.board_bounds
@@ -1372,9 +1401,9 @@ def _launch_tile(pcb_data, net_id, gap, cfg, rung_clearances, window, scope_key,
         if not all([any(_launch(e, *t) for t in tiles) for e in sorted(tight)]):
             print(f"{say}: no way out of the tile")
             return None
-        own = _own(window)
+        own = _own(window, cfg.grid_step)
         cmap = _rung_map(window, pcb_data, cfg, net_id, rung_clearances,
-                         scope_key, own=own)
+                         scope_key, own=_own(window), free=own)
         stamp_keep_away(cmap, cfg, pcb_data, net_id,
                         window=window.board_info.board_bounds)
         res = route_net_with_obstacles(own, net_id, replace(cfg, island_first=True),
@@ -1564,6 +1593,8 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
         _xkey = _exhausted_key(net_id, cfg, src_over, tgt_over, bounds)
         # (digested before the search: the search stamps its own terminals)
         _xdig = _exact_digest(obstacles, window, net_id) if _xkey is not None else None
+        tiled = (_px.opt_in() and not run_grid and src_over and tgt_over)
+        result = None
         if _xdig is not None and _xkey in _EXHAUSTED:
             if _xdig in _EXHAUSTED[_xkey]:
                 # (the next rung's `_repeats_search` reads it as searched)
@@ -1573,21 +1604,30 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
                 print(f"    rescue rung skipped: the same search ran out "
                       f"before on this board (net={net_id}, "
                       f"{_EXHAUSTED_HITS[0]} skip(s))")
+                # (the rung's own search ran out; its launch tile may not have)
+                result = _EXHAUSTED[_xkey][_xdig]
+                if not (tiled and result):
+                    continue
+        if result is None:
+            # (island_first: only the path is read from a rung's search)
+            result = route_net_with_obstacles(
+                window, net_id, replace(cfg, island_first=True), obstacles,
+                bounds=bounds, sources_override=src_over, targets_override=tgt_over)
+            _tally_search(stats, result)
+            searched = (cfg, src_over, tgt_over, blocked_rows, result)
+            if _xdig is not None and (not result or result.get('failed')):
+                _EXHAUSTED.setdefault(_xkey, {})[_xdig] = result
+        if tiled and result and result.get('failed') and _tight_ends(result, cfg):
+            _lkey = None if _xdig is None else (
+                _xkey, _xdig, _launch_digest(pcb_data, gap, rung_clearances,
+                                             endpoints, island_points))
+            if _lkey is not None and _lkey in _LAUNCH_FAILED:
                 continue
-        # (island_first: only the path is read from a rung's search)
-        result = route_net_with_obstacles(window, net_id, replace(cfg, island_first=True),
-                                          obstacles, bounds=bounds,
-                                          sources_override=src_over,
-                                          targets_override=tgt_over)
-        _tally_search(stats, result)
-        searched = (cfg, src_over, tgt_over, blocked_rows, result)
-        if _xdig is not None and (not result or result.get('failed')):
-            _EXHAUSTED.setdefault(_xkey, {})[_xdig] = result
-        if (_px.opt_in() and not run_grid and result and result.get('failed')
-                and src_over and tgt_over):
             result = _launch_tile(pcb_data, net_id, gap, cfg, rung_clearances,
                                   window, scope_key, bounds, (src_over, tgt_over),
                                   endpoints, island_points, result, stats)
+            if result is None and _lkey is not None:
+                _LAUNCH_FAILED.add(_lkey)
         if result and not result.get('failed'):
             if _result_escapes_window(result, window, cfg):
                 print(f"    rescue rung rejected: route escaped the window "

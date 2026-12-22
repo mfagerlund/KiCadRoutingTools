@@ -13,6 +13,12 @@ lies between the points of the rung's grid (0.1 mm here, by a small cell budget)
   4. an open board: no tile, the search is the one fab runs.
   5. hostile: rows 1 to 3 under coarse board rules (0.3 mm track and clearance,
      the board's own minimums). A tile on the fab floor would close row 3's U.
+  6. asked again, the gap is closed again: the exhausted cache remembers the
+     coarse search, also from a run_grid probe, and not the tile's success. A
+     tile that found nothing is not searched twice.
+  7. a backward search launches the same end.
+  8. a tile's via between the points of the rung's grid is no layer change at
+     the point beside it: the copper of a closed gap is one piece.
 
 The copper of each closed gap is checked against the board's rules exactly,
 and joins the two pads.
@@ -25,6 +31,7 @@ import math
 import os
 import sys
 import tempfile
+from dataclasses import replace
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS_DIR)
@@ -37,6 +44,7 @@ import pair_exchange as px                                      # noqa: E402
 import routing_defaults as defaults                             # noqa: E402
 import test_rescue_exhausted_cache as xc                        # noqa: E402
 from kicad_parser import parse_kicad_pcb                        # noqa: E402
+from routing_config import GridRouteConfig                      # noqa: E402
 from synth import RoutingBoard                                  # noqa: E402
 
 FAILS = []
@@ -102,17 +110,21 @@ def _legal(pcb, res, rule, off):
     return gap >= rule - 1e-4 and thin >= rule - 1e-6 and joined, f'gap {gap:.4f}, width {thin:g}, joined {joined}'
 
 
-def _ask(pcb, pol, rule, off=0.0):
+def _ask(pcb, pol, rule, off=0.0, again=False, order=None, **kw):
     # (as batch_route sets them: the board's own minimums under every policy)
     fab_tiers.set_escalation_policy(pol, {'clearance': rule, 'track_width': rule})
     px.opt_in_reset(pol)
     px.budget_reset()
-    net_rescue.exhausted_reset()
+    if not again:
+        net_rescue.exhausted_reset()
+    cfg = xc._cfg(track=rule, clearance=rule)
+    if order:
+        cfg = replace(cfg, direction_order=order)
     a, stats, buf = xc._net(pcb, 'A'), {}, io.StringIO()
     with contextlib.redirect_stdout(buf):
         res = net_rescue._attempt_edge(
             pcb, a, (10.0, 10.0, 10.0 + off, 20.0, 10.0),
-            xc._cfg(track=rule, clearance=rule), None, stats=stats)
+            cfg, None, stats=stats, **kw)
     return res, stats.get('searches', 0), buf.getvalue()
 
 
@@ -136,6 +148,60 @@ def rows(rule, tag=''):
     check(r is None and 'no way out of the tile' in log, 'board: open, and says so')
 
 
+def again_rows():
+    print('6. the same gap asked again')
+    pcb = _board(0.1, 0.025, 0.02)
+    _ask(pcb, 'board', 0.1, 0.025)
+    (r, _c), n, _l = _ask(pcb, 'board', 0.1, 0.025, again=True)
+    check(r is not None and n == 2, f'closed again, by the tile and the rest alone ({n} searches)')
+    (r, _c), _n, _l = _ask(pcb, 'board', 0.1, 0.025, run_grid=True)
+    check(r is None, 'a run_grid probe has no tile')
+    (r, _c), _n, _l = _ask(pcb, 'board', 0.1, 0.025, again=True)
+    check(r is not None, 'closed after that probe')
+    shut = _board(0.1, 0.025, -0.02)
+    _ask(shut, 'board', 0.1, 0.025)
+    (r, _c), n, log = _ask(shut, 'board', 0.1, 0.025, again=True)
+    check(r is None and n == 0 and SAY not in log, f'a shut one is not searched twice ({n} searches)')
+    print('7. a backward search')
+    for order in ('backward', 'backwards'):
+        (r, _c), _n, log = _ask(pcb, 'board', 0.1, 0.025, order=order)
+        check(r is not None and '(20.000, 10.000) out' not in log, f'{order}: the walled-in end is launched')
+
+
+def via_row():
+    print("8. a tile's via between the points of the rung's grid")
+    b, y = RoutingBoard(w=32, h=24), 9.625
+    b.pad('U1', 9.6, y, 'A', sx=0.1, sy=0.1)
+    b.pad('U2', 20.8, 9.6, 'A')
+    b.ring([(9, 8.8), (10.8, 8.8), (10.8, 10.4), (9, 10.4)], 'B', w=0.1)
+    b.seg(9.3, y - 0.22, 10.1, y - 0.22, 'B', w=0.1)
+    b.seg(9.3, y - 0.22, 9.3, y + 0.22, 'B', w=0.1)
+    b.seg(9.3, y + 0.22, 10.1, y + 0.22, 'B', w=0.1)
+    b.seg(9, y, 10.1, y, 'B', w=0.4, layer='B.Cu')
+    path = os.path.join(tempfile.mkdtemp(prefix='launch_'), 'b.kicad_pcb')
+    with open(path, 'w', encoding='utf-8') as fh:
+        fh.write(b.text())
+    pcb = parse_kicad_pcb(path)
+    fab_tiers.set_escalation_policy('board', {'clearance': 0.1, 'track_width': 0.1,
+                                              'via_diameter': 0.25, 'via_drill': 0.1})
+    px.opt_in_reset('board')
+    px.budget_reset()
+    net_rescue.exhausted_reset()
+    cfg = GridRouteConfig(layers=['F.Cu', 'B.Cu'], grid_step=0.1, track_width=0.1, clearance=0.1,
+                          via_size=0.25, via_drill=0.1, layer_costs=[1, 4])
+    a, buf = xc._net(pcb, 'A'), io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        r, _c = net_rescue._attempt_edge(pcb, a, (11.2, 9.6, y, 20.8, 9.6), cfg, None)
+    check('B.Cu at' in buf.getvalue(), 'the tile leaves by a via')
+    if r is None:
+        check(False, 'the gap is closed')
+        return
+    pcb.segments += r['new_segments']
+    pcb.vias += r['new_vias']
+    parts = net_rescue._net_component_info(pcb, a)[0]
+    check(parts == 1, f'closed in one piece ({parts}, {len(r["new_vias"])} via(s))')
+
+
 def main():
     saved = defaults.RESCUE_MAX_WINDOW_CELLS
     defaults.RESCUE_MAX_WINDOW_CELLS = 100_000
@@ -147,6 +213,9 @@ def main():
         (r, _c), n1, log = _ask(pcb, 'board', 0.1)
         check(r is not None and n0 == n1 and SAY not in log, f'board: no tile, {n1} search(es) as fab')
         rows(0.3, '5. hostile: ')
+        again_rows()
+        defaults.RESCUE_MAX_WINDOW_CELLS = 200      # (a 1.6 mm rung)
+        via_row()
     finally:
         defaults.RESCUE_MAX_WINDOW_CELLS = saved
         fab_tiers.set_escalation_policy('fab', {})
