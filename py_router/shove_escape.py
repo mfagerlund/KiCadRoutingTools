@@ -41,6 +41,7 @@ MAX_JOINS = 14             # joins in one attempt (the target and its victims)
 MAX_TRIES = 8              # attempts for one open connection
 MARGIN = 4.0               # mm round the two ends that is searched
 MAX_NODES = 3_000_000      # raster nodes of one search
+MAX_REFUSED = 12           # searches again round steps the exact check refuses
 
 
 @dataclass
@@ -164,6 +165,7 @@ class Board:
         from check_drc import _pad_copper_core
         self.pcb, self.rules = pcb, rules
         self.layers = list(pcb.board_info.copper_layers)
+        self.avoid = []           # Seg/Via a net may not be laid on again
         self.li = {n: i for i, n in enumerate(self.layers)}
         self.pours = pour_islands or {}
         hold = hold or set()
@@ -495,6 +497,18 @@ def _maps(bd: Board, net, win: _Win, walls):
     V = np.full((win.ny, win.nx), VIA_COST, np.float32)
     X0, Y0, X1, Y1 = win.xs[0], win.ys[0], win.xs[-1], win.ys[-1]
     S = 2e-4             # the raster must not be stricter than the exact test
+    for o in bd.avoid:   # where KiCad refused this net's copper before
+        if o.net != net:
+            continue
+        gx, gy = np.meshgrid(win.xs, win.ys)
+        if isinstance(o, Via):
+            V[np.hypot(gx - o.x, gy - o.y) < o.size / 2] = np.inf
+            continue
+        dx, dy = o.x2 - o.x1, o.y2 - o.y1
+        t = np.clip(((gx - o.x1) * dx + (gy - o.y1) * dy)
+                    / max(dx * dx + dy * dy, 1e-12), 0, 1)
+        T[o.layer][np.hypot(gx - o.x1 - t * dx, gy - o.y1 - t * dy)
+                   < o.w / 2] = np.inf
 
     def walled(o, x, y):
         return any(o.net == n and math.hypot(x - wx, y - wy) < wr
@@ -709,18 +723,28 @@ def _search(bd, net, src, dst, box, walls, pour=False):
     rows.append(np.full(len(f), D, np.int32))
     cols.append((f + nl * n).astype(np.int32))
     vals.append(V.ravel()[f] / 2 + 1e-4)
-    G = csr_matrix((np.concatenate(vals), (np.concatenate(rows),
-                                           np.concatenate(cols))),
-                   shape=(D + 1, D + 1))
-    dist, pred = dijkstra(G, directed=False, indices=S,
-                          return_predecessors=True)
-    if not np.isfinite(dist[D]):
-        return None
-    nodes, k = [], int(pred[D])
-    while k != S and k >= 0:
-        nodes.append(k)
-        k = int(pred[k])
-    nodes.reverse()
+    rows, cols, vals = map(np.concatenate, (rows, cols, vals))
+    asked = {}                    # steps the exact check was asked about
+    for turn in range(MAX_REFUSED + 1):
+        G = csr_matrix((vals, (rows, cols)), shape=(D + 1, D + 1))
+        dist, pred = dijkstra(G, directed=False, indices=S,
+                              return_predecessors=True)
+        if not np.isfinite(dist[D]):
+            return None
+        nodes, k = [], int(pred[D])
+        while k != S and k >= 0:
+            nodes.append(k)
+            k = int(pred[k])
+        nodes.reverse()
+        bad = _refused(bd, net, win, nodes, asked)
+        if not bad:
+            break
+        if turn == MAX_REFUSED:
+            return None
+        lo, hi = np.minimum(rows, cols), np.maximum(rows, cols)
+        keep = ~np.isin(lo.astype(np.int64) * (D + 1) + hi,
+                        [u * (D + 1) + v for u, v in bad])
+        rows, cols, vals = rows[keep], cols[keep], vals[keep]
     out, run, layer = [], [], None
     for k in nodes:
         l, rest = divmod(k, n)
@@ -739,6 +763,58 @@ def _search(bd, net, src, dst, box, walls, pour=False):
     if len(run) > 1:
         out.append(('t', layer, _corners(run)))
     return out
+
+
+def _refused(bd, net, win, nodes, asked):
+    """The steps of the path `nodes` the exact check refuses for a fixed
+    thing, and those beside them it refuses too, as (lower node, higher node).
+    The raster tests the cells; the step between two free cells still cuts the
+    corner of a round clearance. `asked` caches the answers."""
+    R, nl = bd.rules, len(bd.layers)
+    n = win.nx * win.ny
+
+    def at(k):
+        l, rest = divmod(k, n)
+        return l, float(win.xs[rest % win.nx]), float(win.ys[rest // win.nx])
+
+    def solid(u, v):
+        key = (min(u, v), max(u, v))
+        if key not in asked:
+            (lu, xu, yu), (lv, xv, yv) = at(u), at(v)
+            it = Via(net, xu, yu, *R.via(net)) if nl in (lu, lv) else \
+                Seg(net, xu, yu, xv, yv, R.track(net), lu)
+            asked[key] = any(o is None or o.new or o.locked
+                             for o in bd.conflicts(it))
+        return asked[key]
+
+    # Whole straight runs first: most paths pass, and pass in a few tests.
+    runs, i = [], 0
+    while i + 1 < len(nodes):
+        j, d = i + 1, nodes[i + 1] - nodes[i]
+        if nodes[i] // n < nl and nodes[i + 1] // n < nl:
+            while j + 1 < len(nodes) and nodes[j + 1] - nodes[j] == d:
+                j += 1
+        runs.append((i, j))
+        i = j
+    bad = set()
+    for i, j in runs:
+        if not solid(nodes[i], nodes[j]):
+            continue
+        for u, v in zip(nodes[i:j], nodes[i + 1:j + 1]):
+            if not solid(u, v):
+                continue
+            bad.add((min(u, v), max(u, v)))
+            if nl in (u // n, v // n):
+                continue
+            for dy in range(-2, 3):          # the same step, moved aside
+                for dx in range(-2, 3):
+                    a, b = u + dy * win.nx + dx, v + dy * win.nx + dx
+                    if all(0 <= k < nl * n
+                           and k // n == u // n
+                           and abs(k % n % win.nx - o % n % win.nx) == abs(dx)
+                           for k, o in ((a, u), (b, v))) and solid(a, b):
+                        bad.add((min(a, b), max(a, b)))
+    return bad
 
 
 def _corners(pts):
@@ -1040,6 +1116,7 @@ def close(bd: Board, net, pads, name=str, log=print, max_tries=MAX_TRIES):
         if fail is None:
             for m in [net] + moved:
                 _prune(bd, m)
+                _weld(bd, m)
             split = [m for m in moved if not _whole(bd, m, first[m])]
             if split or not _joined(bd, net, pads):
                 fail = (split[0] if split else net, 'came apart on clean-up')
@@ -1147,6 +1224,29 @@ def _prune(bd, net):
                 break
         if done:
             return
+
+
+def _weld(bd, net):
+    """Run each loose end of the net's new track on to the track end it only
+    overlaps: round caps that touch carry current but are no joint to the
+    connectivity checks."""
+    mine = [s for s in bd.segs if s.net == net]
+    for s in mine:
+        if s.orig is not None:
+            continue
+        for x, y in ((s.x1, s.y1), (s.x2, s.y2)):
+            best = None
+            for o in mine:
+                if o is s or o.layer != s.layer:
+                    continue
+                fx, fy = _foot(x, y, o)
+                d = math.hypot(x - fx, y - fy)
+                if d < (s.w + o.w) / 2 and (best is None or d < best[0]):
+                    best = (d, fx, fy, min(s.w, o.w))
+            if best and best[0] > EPS:
+                t = Seg(net, x, y, *best[1:], s.layer, new=True)
+                if not bd.conflicts(t):
+                    bd.segs.append(t)
 
 
 def _widen(bd, widths):

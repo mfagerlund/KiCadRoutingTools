@@ -1519,8 +1519,8 @@ def _shove_rules(pcb, config, project_from=None):
 def _shove_kicad_drc(path, project_from, cli):
     """KiCad's own verdict on the board `path` under the run's project:
     (Counter of (type, item uuids) of its errors, {that key: net names},
-    Counter of open connections per net name), pours refilled. None when
-    kicad-cli gave none."""
+    Counter of open connections per net name, {that key: [(net name, x, y)] of
+    its items}), pours refilled. None when kicad-cli gave none."""
     import shutil
     import subprocess
     import tempfile
@@ -1547,15 +1547,18 @@ def _shove_kicad_drc(path, project_from, cli):
         return {m.group(1) for m in (_NET_RE.search(i.get('description', ''))
                                      for i in v.get('items', ())) if m}
 
-    found, nets, opens = Counter(), {}, Counter()
+    found, nets, opens, where = Counter(), {}, Counter(), {}
     for v in rep.get('violations', ()):
         key = (v.get('type'),) + tuple(sorted(
             str(i.get('uuid')) for i in v.get('items', ())))
         found[key] += 1
         nets[key] = _nets(v)
+        where[key] = [(m.group(1), i['pos']['x'], i['pos']['y'])
+                      for i in v.get('items', ()) if i.get('pos')
+                      for m in [_NET_RE.search(i.get('description', ''))] if m]
     for u in rep.get('unconnected_items', ()):
         opens.update(_nets(u))
-    return found, nets, opens
+    return found, nets, opens, where
 
 
 def _shove_settle(closed, singles, multipoint):
@@ -1651,7 +1654,8 @@ def _shove_escape_stage(output_file, config, project_from=None,
 
     def _drc(path, pcb, rules):
         rows = run_drc(path, clearance=rules.clearance, quiet=True,
-                       print_summary=False, clearance_margin=0.0,
+                       print_summary=False,
+                       clearance_margin_mm=_sh.EPS,   # as the exact check
                        hole_to_hole_clearance=rules.hole_to_hole,
                        board_edge_clearance=rules.edge_clearance,
                        hole_clearance=rules.hole_clearance,
@@ -1697,9 +1701,10 @@ def _shove_escape_stage(output_file, config, project_from=None,
               f"{len({j[0] for j in jobs})} net(s): "
               f"{', '.join(sorted({names[j[0]] for j in jobs}))}")
         before = kbefore = None
-        dropped = set()
-        for _pass in range(3):
+        dropped, avoid, again = set(), [], set()
+        for _pass in range(4):
             bd = _sh.Board(pcb, rules, fills, hold)
+            bd.avoid = avoid
             won, spent = {}, 0
             for job in jobs:
                 if job in dropped:
@@ -1743,7 +1748,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
             if before is None:
                 before = _drc(output_file, pcb, rules)
             pcb_a, bad_a, fills_a = _open(tmp)
-            blame, why = set(), []
+            blame, why, off = set(), [], []
             if set(fills_a) != set(fills):
                 print("  Shove escape: not kept (no exact fill of the "
                       "result); board unchanged")
@@ -1775,6 +1780,12 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 hit = set()
                 for key, n in (kafter[0] - kbefore[0]).items():
                     hit |= kafter[1][key]
+                    off += [o for nm, x, y in kafter[3].get(key, ())
+                            for o in new_s + new_v if names.get(o.net) == nm
+                            and any(abs(px - x) < 1e-3 and abs(py - y) < 1e-3
+                                    for px, py in (
+                                        [(o.x, o.y)] if isinstance(o, _sh.Via)
+                                        else [(o.x1, o.y1), (o.x2, o.y2)]))]
                     why.append(f"KiCad: {n} new {key[0]} "
                                f"{sorted(kafter[1][key])}")
                 won_n = {names.get(j[0]) for j in won}
@@ -1798,6 +1809,17 @@ def _shove_escape_stage(output_file, config, project_from=None,
                       f"{_time.time() - t0:.1f} s")
                 return closed
             out = {job for job, nets in won.items() if blame & set(nets)}
+            # New copper KiCad refuses, for what the router does not model:
+            # once more round it, before the pad is given up.
+            back = {job for job in out - again
+                    if {o.net for o in off} & set(won[job])}
+            if back:
+                avoid += off
+                again |= back
+                print(f"  Shove escape: pass {_pass + 1} not kept "
+                      f"({'; '.join(why[:6])}); again round {len(off)} "
+                      f"piece(s) of new copper KiCad refuses")
+                continue
             print(f"  Shove escape: pass {_pass + 1} not kept "
                   f"({'; '.join(why[:6])}); "
                   + (f"again without {len(out)} of {len(won)} pad(s)"

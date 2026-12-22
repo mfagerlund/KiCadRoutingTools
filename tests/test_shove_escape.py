@@ -295,18 +295,18 @@ def row7_kicad(tmp):
             '(min 50mm)))\n'))
         check(n == 0 and same and 'new track_segment_length' in log,
               f'a rule only KiCad grades: not kept ({log.strip()[-160:]})')
-    none = (Counter(), {}, Counter({'A': 1}))
+    none = (Counter(), {}, Counter({'A': 1}), {})
     bad = ('t', 'u1', 'u2')
     real, find = route._shove_kicad_drc, ko.find_kicad_cli
     ko.find_kicad_cli = lambda warn=True: 'kicad-cli'
     try:
         for tag, after, want in (
-                ('clean', (Counter(), {}, Counter()), 1),
+                ('clean', (Counter(), {}, Counter(), {}), 1),
                 ('a new finding', (Counter({bad: 1}), {bad: {'B'}},
-                                   Counter()), 0),
-                ('a pour cut elsewhere', (Counter(), {}, Counter({'GND': 1})),
+                                   Counter(), {}), 0),
+                ('a pour cut elsewhere', (Counter(), {}, Counter({'GND': 1}), {}),
                  0),
-                ('A still open', (Counter(), {}, Counter({'A': 1})), 0),
+                ('A still open', (Counter(), {}, Counter({'A': 1}), {}), 0),
                 ('no verdict', None, 0)):
             route._shove_kicad_drc = lambda p, _f, _c, _a=after: (
                 _a if '.shove-' in p else none)
