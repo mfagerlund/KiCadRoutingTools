@@ -1303,7 +1303,8 @@ def _weld(bd, net):
                     best = (d, e, o)
             if best and best[1] > EPS:
                 o = best[2]
-                w = min(s.w, o.w)
+                # (new copper keeps the net's minimum beside a thinner track)
+                w = max(min(s.w, o.w), bd.rules.track(net))
                 for to in (_joint(x, y, o, w), _foot(x, y, o)):
                     if math.dist((x, y), to) <= EPS:
                         break

@@ -22,7 +22,9 @@ Rows:
      the exact check, so KiCad has nothing to refuse. Under fine and under
      hostile (coarse) rules; kicad-cli's DRC of the result is clean.
   8. _weld and _tie end on the END of a track where they meet it beside one:
-     a foot a hair short of the end leaves two ends that do not meet.
+     a foot a hair short of the end leaves two ends that do not meet. Beside
+     a track under the net's minimum width the joint has the minimum, and
+     there is none where only a thinner one fits.
 
     python3 tests/test_2244_shove_refused_copper.py [row ...]
 """
@@ -96,7 +98,9 @@ def row2_weld(_tmp):
         a = sh.Seg(1, 0.0, 0.0, 1.0, 0.0, 0.2, 0, False, orig)
         c = sh.Seg(1, 1.05, 0.08, 1.05, 2.0, 0.2, 0, False, object())
         bd = types.SimpleNamespace(segs=[a, c],
-                                   conflicts=lambda _t, _n=near: _n)
+                                   conflicts=lambda _t, _n=near: _n,
+                                   rules=types.SimpleNamespace(
+                                       track=lambda _n: 0.2))
         sh._weld(bd, 1)
         got = [(t.x1, t.y1, round(t.x2, 4), round(t.y2, 4), t.new)
                for t in bd.segs[2:]]
@@ -346,6 +350,14 @@ def row8_joint(_tmp):
         sh._weld(bd, 1)
         got = [(s.x2, s.y2) for s in bd.segs[2:]]
         check(got == want, f'weld, {tag}: {got}')
+    for tag, room, want in (('room', 9.0, [0.2]), ('no room', 0.1, [])):
+        a = sh.Seg(1, 1.935, 2.0, 1.935, 0.0, 0.2, 0, new=True)
+        o = sh.Seg(1, 0.0, 0.0, 2.0, 0.0, 0.1, 0, False, object())
+        bd = board([a, o])
+        bd.conflicts = lambda t, _r=room: t.w > _r
+        sh._weld(bd, 1)
+        got = [s.w for s in bd.segs[2:]]
+        check(got == want, f'weld to a track under the minimum, {tag}: {got}')
     for tag, x, bad, want in (
             ('by the end', 1.935, (), [(2.0, 0.0)]),
             ('the end is blocked', 1.935, ((2.0, 0.0),), [(1.935, 0.0)]),
