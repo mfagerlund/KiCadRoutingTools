@@ -4493,7 +4493,7 @@ def _install_rule_floors(config, rules, pcb_data) -> None:
 
 def hold_board_hole_rule(rules, pcb_data, board_path=None) -> None:
     """Under --escalation board, hold copper off every other net's plated hole
-    at the board's own hole clearance (`obstacle_map.graded_via_hole_clearance`).
+    at the board's own hole clearance (`obstacle_map.board_hole_minimum`).
 
     KiCad's Board Setup minimum binds a copper-to-hole pair that no
     `hole_clearance` rule of the .kicad_dru binds, and the last rule that does
@@ -4506,8 +4506,8 @@ def hold_board_hole_rule(rules, pcb_data, board_path=None) -> None:
             or any(r.board_setup for r in rules.rules)
             or rules.severity_of('hole_clearance') == 'ignore'):
         return
-    from obstacle_map import graded_via_hole_clearance
-    v = graded_via_hole_clearance(pcb_data, board_path)
+    from obstacle_map import board_hole_minimum
+    v = board_hole_minimum(pcb_data, board_path)
     if v > 0:
         rules.rules.insert(0, Rule(
             name='Board Setup minimum (--escalation board)', order=-1, board_setup=True,

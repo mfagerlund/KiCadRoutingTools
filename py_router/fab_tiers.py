@@ -334,15 +334,6 @@ def routes_to_graded_rules():
     return (not project_writeback()) or rules_are_promised()
 
 
-def holds_board_hole_rule():
-    """True when copper must stand off a via's or plated pad's HOLE at the
-    distance KiCad grades the input board at: where the run routes to the
-    graded rules, and under ``--escalation board``, whose floor is the
-    board's own minimum. Under the default the writeback may lower the
-    declared rule to the copper clearance instead."""
-    return routes_to_graded_rules() or _ESCALATION == 'board'
-
-
 def project_writeback():
     """True when this run's DRC-floor writeback will run (the default), False
     under ``--no-fix-drc-settings`` or the GUI's box unticked (#1775)."""
