@@ -4501,6 +4501,10 @@ def _install_rule_floors(config, rules, pcb_data) -> None:
         config.edge_floors = floors
 
 
+#: The name of Board Setup's own minimum held as a rule (`hold_board_hole_rule`)
+BOARD_HOLE_RULE = 'Board Setup minimum (--escalation board)'
+
+
 def hold_board_hole_rule(rules, pcb_data, board_path=None) -> None:
     """Under --escalation board, hold copper off every other net's plated hole
     at the board's own hole clearance (`obstacle_map.board_hole_minimum`).
@@ -4520,7 +4524,7 @@ def hold_board_hole_rule(rules, pcb_data, board_path=None) -> None:
     v = board_hole_minimum(pcb_data, board_path)
     if v > 0:
         rules.rules.insert(0, Rule(
-            name='Board Setup minimum (--escalation board)', order=-1, board_setup=True,
+            name=BOARD_HOLE_RULE, order=-1, board_setup=True,
             constraints={'hole_clearance': {'min': float(v)}}))
         rules._cache.clear()
 
