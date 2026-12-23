@@ -6113,8 +6113,7 @@ def graded_via_hole_clearance(pcb_data, input_file) -> float:
     """The copper-to-hole floor KiCad grades the INPUT board's vias at, when
     the run must route to it (fab_tiers.routes_to_graded_rules: no project
     written under --no-fix-drc-settings, or the rules promised under
-    --escalation off) or --escalation board holds it at its own minimum
-    (fab_tiers.holds_board_hole_rule): the board's declared ``min_hole_clearance``
+    --escalation off): the board's declared ``min_hole_clearance``
     (obstacle_map.declared_hole_clearance), else KiCad's factory 0.25 mm,
     which is what it loads for a rule the project leaves out. 0.0 otherwise:
     the writeback records the hole clearance the run routed to, so the
@@ -6122,11 +6121,25 @@ def graded_via_hole_clearance(pcb_data, input_file) -> float:
     can record). Both routing engines install it on
     their config (route.batch_route, route_diff.batch_route_diff_pairs)."""
     import fab_tiers
-    if not fab_tiers.holds_board_hole_rule():
+    if not fab_tiers.routes_to_graded_rules():
         return 0.0
     v, _src = declared_hole_clearance(pcb_data, input_file)
     if v and v > 0:
         return float(v)
+    from plane_fill_model import KICAD_FACTORY_HOLE_CLEARANCE
+    return float(KICAD_FACTORY_HOLE_CLEARANCE)
+
+
+def board_hole_minimum(pcb_data, input_file) -> float:
+    """Board Setup's copper-to-hole minimum as KiCad reads it from the INPUT
+    board: the declared value, 0.0 where the board declares zero, and KiCad's
+    factory 0.25 mm where it leaves the rule out."""
+    v, _src = declared_hole_clearance(pcb_data, input_file)
+    if v and v > 0:
+        return float(v)
+    path = input_file or getattr(pcb_data, 'source_path', '') or ''
+    if _live_hole_rule(pcb_data) is not None or (path and _file_hole_floor(path)[0] is not None):
+        return 0.0
     from plane_fill_model import KICAD_FACTORY_HOLE_CLEARANCE
     return float(KICAD_FACTORY_HOLE_CLEARANCE)
 

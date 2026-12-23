@@ -16,7 +16,10 @@ from the .kicad_dru to the project's min_hole_clearance (0.254 mm).
   2. each *_fits board: SIG routes under board, KiCad's DRC under the input's
      project is clean, and the report names Board Setup, not the .kicad_dru;
   3. a .kicad_dru rule replaces the minimum, a smaller value included;
-  4. nothing is added under another policy, for an ignored check, or twice.
+  4. nothing is added under another policy, for an ignored check, or twice;
+  5. a declared zero holds nothing, a missing rule is KiCad's factory 0.25;
+  6. no via clamp beside the table, so a smaller .kicad_dru rule or an
+     ignored check routes; a pad's clearance override stays at the minimum.
 """
 import json
 import os
@@ -35,13 +38,16 @@ from test_1853_route_hole_clearance import NO_RULES, ok, route  # noqa: E402
 RULE = 0.254
 
 
-def stage(td, name, dru=NO_RULES, severity=None):
+def stage(td, name, dru=NO_RULES, severity=None, rule=RULE):
     board = t.stage(td, name, dru=dru)
     pro = board[:-len('.kicad_pcb')] + '.kicad_pro'
     with open(pro, encoding='utf-8') as fh:
         doc = json.load(fh)
     ds = doc['board']['design_settings']
-    ds['rules']['min_hole_clearance'] = RULE
+    if rule is None:
+        ds['rules'].pop('min_hole_clearance', None)
+    else:
+        ds['rules']['min_hole_clearance'] = rule
     if severity:
         ds.setdefault('rule_severities', {})['hole_clearance'] = severity
     with open(pro, 'w', encoding='utf-8') as fh:
@@ -99,7 +105,9 @@ def routes(td, cli):
 def table(td):
     print("3-4. the rule table")
     import fab_tiers
+    from dataclasses import replace
     from design_rules import hold_board_hole_rule
+    from obstacle_map import graded_via_hole_clearance
     before = fab_tiers.get_escalation_policy()[0]
 
     def value(tag, policy, **kw):
@@ -109,7 +117,16 @@ def table(td):
         cfg = t.rules_of(board, pcb)
         hold_board_hole_rule(cfg.rules, pcb, board)
         n = sum(r.board_setup for r in cfg.rules.rules)
-        return n, cfg.hole_rules and cfg.hole_rules.via_value(pcb.vias[0], 'F.Cu')
+        hr = cfg.hole_rules
+        ok(graded_via_hole_clearance(pcb, board) == (RULE if policy == 'off' else 0.0),
+           f"{tag}: the via clamp is --escalation off's alone")
+        pad = next(p for ps in pcb.pads_by_net.values() for p in ps)
+        plain = hr and hr.pad_copper_value(pad)
+        want_floor = 0.25 if kw.get('rule', RULE) is None else RULE
+        over = replace(pad, local_clearance=0.05)
+        ok((hr and hr.pad_copper_value(over)) == (want_floor if n else plain),
+           f"{tag}: a pad's clearance override is held at the minimum")
+        return n, hr and hr.via_value(pcb.vias[0], 'F.Cu')
     low = '(version 1)\n(rule "low"\n  (constraint hole_clearance (min 0.12mm)))\n'
     try:
         for tag, policy, kw, want in (
@@ -117,6 +134,8 @@ def table(td):
                 ('fab', 'fab', {}, (0, None)),
                 ('off', 'off', {}, (0, None)),
                 ('ignored', 'board', {'severity': 'ignore'}, (0, None)),
+                ('zero', 'board', {'rule': 0.0}, (0, None)),
+                ('missing', 'board', {'rule': None}, (1, 0.25)),
                 ('dru', 'board', {'dru': low}, (1, 0.12))):
             got = value(tag, policy, **kw)
             ok(got == want, f"{tag}: {got}")

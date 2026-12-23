@@ -94,6 +94,9 @@ class RoutedHoleRules:
                 ast = (('unknown',) if str(r.unsupported or '').startswith('constraint')
                        else parse_condition_maybe(r.condition_src))
             self.walk.append((r, ast, float(spec.get('min') or 0.0)))
+        # KiCad floors a pad's own clearance override at the Board Setup
+        # minimum before it reads any rule, so no smaller rule relaxes it
+        self._override_floor = max([mn for r, _a, mn in self.walk if r.board_setup] or [0.0])
         self._index = index if self.positional else None
         # how far from a measured item's copper the copper a step lays beside
         # it may reach: the widest positional rule, and the widest copper
@@ -386,10 +389,18 @@ class RoutedHoleRules:
         over, _inside = self._index._of(geom, r + self._near_r, self.dr.copper_layers)
         return over
 
+    def _floored(self, pad, value):
+        """``value`` for ``pad``, at least the Board Setup minimum this table
+        holds where the pad carries a clearance override."""
+        if self._override_floor > 0 and (getattr(pad, 'local_clearance', 0.0) or 0.0) > 0:
+            return max(value or 0.0, self._override_floor)
+        return value
+
     def pad_value(self, pad, layer: str, kind: str = 'track') -> Optional[float]:
         _pad, it, vals = self._pad_entry(pad)
         if (layer, kind) not in vals:
-            vals[(layer, kind)] = self.value(it, getattr(pad, 'net_id', 0), layer, kind)
+            vals[(layer, kind)] = self._floored(
+                pad, self.value(it, getattr(pad, 'net_id', 0), layer, kind))
         return vals[(layer, kind)]
 
     def pad_copper_value(self, pad) -> Optional[float]:
@@ -399,8 +410,8 @@ class RoutedHoleRules:
             return None
         _pad, it, vals = self._pad_entry(pad)
         if 'copper' not in vals:
-            vals['copper'] = (self.copper_value(it, getattr(pad, 'net_id', 0), it.layers)
-                              if it.layers else None)
+            vals['copper'] = (self._floored(pad, self.copper_value(
+                it, getattr(pad, 'net_id', 0), it.layers)) if it.layers else None)
         return vals['copper']
 
 
