@@ -415,6 +415,9 @@ class Rule:
     # the condition ANDs in !AB.isCoupledDiffPair() (#1295): KiCad's "keep
     # pairs apart" rule, which binds everything EXCEPT a pair's own partner
     keep_apart: bool = False
+    # Board Setup's own minimum in the form of a rule (`hold_board_hole_rule`),
+    # not a rule of the .kicad_dru
+    board_setup: bool = False
 
     def layers_for(self, copper_layers: Sequence[str]) -> Optional[List[str]]:
         """Concrete copper layers this rule's (layer ...) clause names, or None
@@ -3136,8 +3139,10 @@ class DesignRules:
 
     def report_lines(self) -> List[str]:
         out = kicad_refusal_lines(self.kicad_refused)
+        setup = {r.name for r in self.rules if r.board_setup}
         for name, what in self.honoured_rules():
-            out.append(f".kicad_dru rule '{name}': {what}")
+            out.append(f"{name}: {what}" if name in setup
+                       else f".kicad_dru rule '{name}': {what}")
         for name, why in self.unsupported():
             out.append(f".kicad_dru rule '{name}': NOT honoured ({why})"
                        + ('' if _KICAD_REFUSES in why
@@ -3656,6 +3661,8 @@ def held_open_rows(config, pcb_data, net_ids, echo: bool = True) -> List[dict]:
                 rows.setdefault((c.min_rule, kind, round(v, 4)), []).append(names.get(nid, str(nid)))
         # #1853: the hole_clearance rules every via and track of the step held
         for r, _ast, mn in (getattr(getattr(config, 'hole_rules', None), 'walk', None) or ()):
+            if r.board_setup:
+                continue
             rows.setdefault((r.name, 'hole_clearance', round(mn, 4)), []).append(
                 names.get(nid, str(nid)))
     out = [{'rule': r, 'kind': k, 'min': v, 'nets': sorted(n)}
@@ -4494,6 +4501,30 @@ def _install_rule_floors(config, rules, pcb_data) -> None:
         config.edge_floors = floors
 
 
+def hold_board_hole_rule(rules, pcb_data, board_path=None) -> None:
+    """Under --escalation board, hold copper off every other net's plated hole
+    at the board's own hole clearance (`obstacle_map.graded_via_hole_clearance`).
+
+    KiCad's Board Setup minimum binds a copper-to-hole pair that no
+    `hole_clearance` rule of the .kicad_dru binds, and the last rule that does
+    bind replaces it, a smaller value included. An unconditional rule ahead of
+    the file's own says exactly that, and every reader of the rule table (the
+    base map, the generators' gates, the step's grade) then holds it. Nothing
+    is added under another policy, or where the project ignores the check."""
+    from fab_tiers import get_escalation_policy
+    if (get_escalation_policy()[0] != 'board' or pcb_data is None
+            or any(r.board_setup for r in rules.rules)
+            or rules.severity_of('hole_clearance') == 'ignore'):
+        return
+    from obstacle_map import graded_via_hole_clearance
+    v = graded_via_hole_clearance(pcb_data, board_path)
+    if v > 0:
+        rules.rules.insert(0, Rule(
+            name='Board Setup minimum (--escalation board)', order=-1, board_setup=True,
+            constraints={'hole_clearance': {'min': float(v)}}))
+        rules._cache.clear()
+
+
 def install_design_rules(config, input_file, pcb_data=None, *, fab_floor=None,
                          cli=None, board=None, net_keepouts=False, honour_areas=False):
     """Build the board's DesignRules and attach it as ``config.rules``. The
@@ -4519,6 +4550,10 @@ def install_design_rules(config, input_file, pcb_data=None, *, fab_floor=None,
         except Exception:                                      # noqa: BLE001
             pass
         return None
+    try:
+        hold_board_hole_rule(rules, pcb_data, path or None)
+    except Exception as e:                                     # noqa: BLE001
+        print(f"  ERROR: the board's hole clearance is not held at plated holes ({e})")
     # Net-filtered keep-outs (``net_keepouts``: the routing engines, which
     # stamp them): the `disallow` rules on a named rule area, derived against
     # this board before the report, which says which are honoured. Never
