@@ -4318,7 +4318,8 @@ def hole_rule_step_grade(pcb_data, dr, segments=(), vias=()):
 
 def hole_rule_grade_lines(grade):
     """One console line per rule of `hole_rule_step_grade`."""
-    return [f".kicad_dru rule '{g['rule']}' (hole_clearance min {g['min']:g} mm): "
+    return [('' if g['rule'].startswith('Board Setup') else '.kicad_dru rule ')
+            + f"'{g['rule']}' (hole_clearance min {g['min']:g} mm): "
             f"{g['rows']} row(s) of this step's copper stand inside it, the nearest "
             f"{g['worst_mm']:g} mm from a hole; nets {', '.join(g['nets'][:12])}"
             + (f" and {len(g['nets']) - 12} more" if len(g['nets']) > 12 else '')

@@ -2259,16 +2259,21 @@ def oracle_custom_rules(config, pcb, rules_src) -> bool:
     ``rules_src`` (the board the caller routed) for the board ``pcb`` just
     parsed, and its hole_clearance rules (hole_rule_routing.install): the
     floors every descent of the oracle's copper is held at. Without a rules
-    file nothing is installed and ``config`` is unchanged. True when
+    file nothing is installed and ``config`` is unchanged, except under
+    --escalation board, whose own hole clearance needs none
+    (design_rules.hold_board_hole_rule). True when
     installed. Never raises into the recheck."""
-    if not rules_src or not os.path.isfile(os.path.splitext(rules_src)[0] + '.kicad_dru'):
+    from fab_tiers import get_escalation_policy
+    if not rules_src or not (get_escalation_policy()[0] == 'board' or os.path.isfile(
+            os.path.splitext(rules_src)[0] + '.kicad_dru')):
         return False
     try:
-        from design_rules import DesignRules
+        from design_rules import DesignRules, hold_board_hole_rule
         from hole_rule_routing import install as install_hole_rules
         config.rules = DesignRules.from_project(
             pcb, rules_src,
             copper_layers=list(getattr(pcb.board_info, 'copper_layers', None) or ()) or None)
+        hold_board_hole_rule(config.rules, pcb, rules_src)
         install_hole_rules(config, pcb)
         return True
     except Exception as e:                                      # noqa: BLE001
