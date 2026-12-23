@@ -17,6 +17,12 @@ Rows:
      refused for the first time; that one is still laid round and closed.
   6. a long way along a clearance: the exact check of each step looks only at
      what is near, not at the whole board.
+  7. an unplated hole whose pad asks for more room than the board does (a
+     mounting hole's clearance override) is kept clear by the search and by
+     the exact check, so KiCad has nothing to refuse. Under fine and under
+     hostile (coarse) rules; kicad-cli's DRC of the result is clean.
+  8. _weld and _tie end on the END of a track where they meet it beside one:
+     a foot a hair short of the end leaves two ends that do not meet.
 
     python3 tests/test_2244_shove_refused_copper.py [row ...]
 """
@@ -278,9 +284,82 @@ def row6_near(tmp):
           f'({len(want)})')
 
 
+def row7_hole(tmp):
+    print('7. a hole with its own clearance')
+    import shove_escape as sh
+    real, board, bds = sh.changes, base._board, []
+
+    def holed(r, *a):                    # in the straight way of A
+        return board(r, *a).replace('  (gr_rect', """\
+  (footprint "synth:H" (layer "F.Cu") (uuid "synth-h1") (at 20 15)
+    (property "Reference" "H1" (at 0 -2 0) (layer "F.SilkS") (uuid "synth-h2")
+      (effects (font (size 0.5 0.5) (thickness 0.1))))
+    (pad "" np_thru_hole circle (at 0 0) (size 2 2) (drill 2)
+      (layers "*.Cu" "*.Mask") (clearance 1.3) (uuid "synth-h3"))
+  )
+  (gr_rect""", 1)
+
+    def spy(bd):
+        bds.append(bd)
+        return real(bd)
+    sh.changes, base._board = spy, holed
+    try:
+        for tag, r, dru in (('fine', base.FINE, None),
+                            ('coarse', base.COARSE, base.DRU)):
+            n, log, same, path = base._stage(tmp, r=r, dru=dru)
+            check(n == 1 and not same and 'again round' not in log,
+                  f'{tag}: closed {n} at the first try')
+            got = base._referee(path)
+            if got is None:
+                print(f'SKIP {tag}: no kicad-cli')
+            else:
+                check(got == (0, []),
+                      f'{tag}: kicad-cli DRC (open, errors) {got}')
+            bd = bds[-1]
+            net = next(i for i, n in bd.pcb.nets.items() if n.name == 'A')
+            w = 2 * r['track']
+            hit = [bool(bd.conflicts(sh.Seg(net, 18.0, y, 22.0, y, w, 0)))
+                   for y in (15 + 2.29 + w / 2, 15 + 2.31 + w / 2)]
+            check(hit == [True, False],
+                  f'{tag}: a track 1.29 / 1.31 mm from the hole: {hit}')
+    finally:
+        sh.changes, base._board = real, board
+
+
+def row8_joint(_tmp):
+    print('8. a joint beside an end')
+    import shove_escape as sh
+
+    def board(segs, bad=()):
+        return types.SimpleNamespace(
+            segs=segs, rules=types.SimpleNamespace(track=lambda _n: 0.2),
+            conflicts=lambda t: (t.x2, t.y2) in bad)
+    # the new end lies on the other track's centre line, 0.065 before its end
+    for tag, x, bad, want in (
+            ('on the line, by the end', 1.935, (), [(2.0, 0.0)]),
+            ('the end is blocked', 1.935, ((2.0, 0.0),), []),
+            ('on the end', 2.0, (), []),
+            ('mid track', 1.0, (), [])):
+        a = sh.Seg(1, x, 2.0, x, 0.0, 0.2, 0, new=True)
+        o = sh.Seg(1, 0.0, 0.0, 2.0, 0.0, 0.2, 0, False, object())
+        bd = board([a, o], bad)
+        sh._weld(bd, 1)
+        got = [(s.x2, s.y2) for s in bd.segs[2:]]
+        check(got == want, f'weld, {tag}: {got}')
+    for tag, x, bad, want in (
+            ('by the end', 1.935, (), [(2.0, 0.0)]),
+            ('the end is blocked', 1.935, ((2.0, 0.0),), [(1.935, 0.0)]),
+            ('mid track', 1.0, (), [(1.0, 0.0)])):
+        o = sh.Seg(1, 0.0, 0.0, 2.0, 0.0, 0.2, 0, False, object())
+        got = sh._tie(board([o], bad), 1, [('t', 0, [(x, 0.05), (x, 2.0)])],
+                      [{'pads': [], 'segs': [o], 'vias': []}])
+        check([(s.x2, round(s.y2, 6)) for s in got] == want,
+              f'tie, {tag}: {[(s.x2, s.y2) for s in got]}')
+
+
 def main():
     rows = (row1_corner, row2_weld, row3_tolerance, row4_round_it, row5_mixed,
-            row6_near)
+            row6_near, row7_hole, row8_joint)
     for n, row in enumerate(rows, 1):
         if not sys.argv[1:] or str(n) in sys.argv[1:]:
             base._in_tmp(row)

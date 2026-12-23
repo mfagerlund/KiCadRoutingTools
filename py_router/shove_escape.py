@@ -104,7 +104,7 @@ class Via:
 class PadCu:
     """A pad's copper as polygons grown by a radius, and its hole."""
     __slots__ = ('net', 'polys', 'r', 'layers', 'hole', 'plated', 'clear',
-                 'x', 'y', 'ref', 'box', 'slack')
+                 'x', 'y', 'ref', 'box', 'slack', 'hole_t', 'hole_v', 'near')
 
 
 def _pt_seg(px, py, x1, y1, x2, y2):
@@ -164,7 +164,8 @@ class Board:
         """`pour_islands`: {net id: [(layer, polygon), ...]} -- the part of
         each pour net's fill its pads count as connected to. `hold`: net ids
         whose copper must not move."""
-        from check_drc import _pad_copper_core
+        from check_drc import (_pad_copper_core, npth_track_clearance,
+                               npth_via_clearance)
         self.pcb, self.rules = pcb, rules
         self.layers = list(pcb.board_info.copper_layers)
         self.avoid = []           # Seg/Via a net may not be laid on again
@@ -206,12 +207,26 @@ class Board:
                               getattr(p, 'hole_y', None) or p.global_y,
                               dr / 2)
                 q.clear = getattr(p, 'local_clearance', None) or 0.0
+                # What the hole asks of a track and of a via's copper: a pad's
+                # clearance override binds at its hole too, as the DRC grades.
+                if q.plated:
+                    q.hole_t = q.hole_v = max(rules.hole_clearance, q.clear)
+                else:
+                    q.hole_t, q.hole_v = (
+                        f(q.clear, rules.clearance, rules.hole_clearance)
+                        for f in (npth_track_clearance, npth_via_clearance))
                 q.x, q.y, q.ref = p.global_x, p.global_y, \
                     f'{ref}.{p.pad_number}'
                 xs = [x for poly in q.polys for x, _ in poly] or [q.x]
                 ys = [y for poly in q.polys for _, y in poly] or [q.y]
                 q.box = (min(xs) - q.r, min(ys) - q.r,
                          max(xs) + q.r, max(ys) + q.r)
+                # The box a conflict can lie in: its hole may be wider than
+                # its copper, its own clearance wider than NEAR.
+                g = max(q.clear, q.hole_t, q.hole_v)
+                hx, hy, hr = q.hole or (q.x, q.y, 0.0)
+                q.near = (min(q.box[0], hx - hr) - g, min(q.box[1], hy - hr) - g,
+                          max(q.box[2], hx + hr) + g, max(q.box[3], hy + hr) + g)
                 # A drawn outline comes as a polygon; round ones have their
                 # chords inside the true curve, by at most this much.
                 n = max((len(poly) for poly in q.polys), default=0)
@@ -254,7 +269,7 @@ class Board:
                   if near(min(s.x1, s.x2), min(s.y1, s.y2),
                           max(s.x1, s.x2), max(s.y1, s.y2))]
         b.vias = [v for v in self.vias if near(v.x, v.y, v.x, v.y)]
-        b.pads = [p for p in self.pads if near(*p.box)]
+        b.pads = [p for p in self.pads if near(*p.near)]
         b.edges = [e for e in self.edges
                    if near(min(e[0], e[2]), min(e[1], e[3]),
                            max(e[0], e[2]), max(e[1], e[3]))]
@@ -312,7 +327,7 @@ class Board:
         if movable_only:
             return out
         for p in self.pads:
-            if not near(*p.box):
+            if not near(*p.near):
                 continue
             on = [l for l in layers if l in p.layers]
             if p.net != item.net or p.net == 0:
@@ -324,7 +339,7 @@ class Board:
                                             < R.hole_clearance - EPS):
                         out.append(None)
                 if p.hole and _pt_seg(p.hole[0], p.hole[1], *s) - p.hole[2] \
-                        - hw < R.hole_clearance - EPS:
+                        - hw < (p.hole_v if is_via else p.hole_t) - EPS:
                     out.append(None)
             elif is_via and on and not p.hole and \
                     _seg_polys(s, p.polys) - p.r < hw - EPS:
@@ -612,7 +627,7 @@ def _maps(bd: Board, net, win: _Win, walls):
                 v[d < max(c + vr, R.hole_clearance + dr) - S] = np.inf
         if p.hole:
             hx, hy, hr = p.hole
-            m = hr + max(R.hole_clearance + max(vr, hw), R.hole_to_hole + dr)
+            m = hr + max(p.hole_t + hw, p.hole_v + vr, R.hole_to_hole + dr)
             sl = win.slab(hx - m, hy - m, hx + m, hy + m)
             if sl is None:
                 continue
@@ -620,8 +635,8 @@ def _maps(bd: Board, net, win: _Win, walls):
             V[sl][d < dr + R.hole_to_hole - S] = np.inf
             if not same:
                 for l in range(nl):
-                    T[l][sl][d < R.hole_clearance + hw - S] = np.inf
-                V[sl][d < R.hole_clearance + vr - S] = np.inf
+                    T[l][sl][d < p.hole_t + hw - S] = np.inf
+                V[sl][d < p.hole_v + vr - S] = np.inf
     full = (slice(0, win.ny), slice(0, win.nx))
     if bd.outer:
         ok = np.zeros((win.ny, win.nx), bool)
@@ -935,11 +950,16 @@ def _tie(bd, net, path, groups):
                     continue
                 d = _pt_seg(x, y, s.x1, s.y1, s.x2, s.y2)
                 if d < s.w / 2 and (best is None or d < best[0]):
-                    best = (d, *_foot(x, y, s), s.layer)
+                    best = (d, *_foot(x, y, s), s.layer, s)
         if best and best[0] > 1e-4 and best[3] is not None:
-            t = Seg(net, x, y, best[1], best[2], w, best[3], new=True)
-            if not bd.conflicts(t):
-                new.append(t)
+            ends = [best[1:3]]
+            if len(best) > 4:
+                ends.insert(0, _joint(x, y, best[4], w))
+            for to in ends:
+                t = Seg(net, x, y, *to, w, best[3], new=True)
+                if not bd.conflicts(t):
+                    new.append(t)
+                    break
     bd.segs += new
     return new
 
@@ -960,6 +980,16 @@ def _foot(x, y, s):
     t = 0.0 if d2 == 0 else max(0.0, min(1.0, (
         (x - s.x1) * dx + (y - s.y1) * dy) / d2))
     return s.x1 + t * dx, s.y1 + t * dy
+
+
+def _joint(x, y, s, w):
+    """Where a track of width `w` ending at (x, y) joins `s`: its foot on the
+    centre line, or the end of `s` where that is within `w` of the foot --
+    beside an end it would leave two ends that overlap and do not meet."""
+    fx, fy = _foot(x, y, s)
+    d, ex, ey = min((math.hypot(fx - a, fy - b), a, b)
+                    for a, b in ((s.x1, s.y1), (s.x2, s.y2)))
+    return (ex, ey) if d < w else (fx, fy)
 
 
 def _cut(bd, item, hits):
@@ -1264,14 +1294,23 @@ def _weld(bd, net):
             for o in mine:
                 if o is s or o.layer != s.layer:
                     continue
-                fx, fy = _foot(x, y, o)
-                d = math.hypot(x - fx, y - fy)
-                if d < (s.w + o.w) / 2 and (best is None or d < best[0]):
-                    best = (d, fx, fy, min(s.w, o.w))
-            if best and best[0] > EPS:
-                t = Seg(net, x, y, *best[1:], s.layer, new=True)
-                if not bd.conflicts(t):
-                    bd.segs.append(t)
+                d = math.dist((x, y), _foot(x, y, o))
+                # (at the same distance the one it meets end to end)
+                e = min(math.dist((x, y), (o.x1, o.y1)),
+                        math.dist((x, y), (o.x2, o.y2)))
+                if d < (s.w + o.w) / 2 and (best is None
+                                            or (d, e) < best[:2]):
+                    best = (d, e, o)
+            if best and best[1] > EPS:
+                o = best[2]
+                w = min(s.w, o.w)
+                for to in (_joint(x, y, o, w), _foot(x, y, o)):
+                    if math.dist((x, y), to) <= EPS:
+                        break
+                    t = Seg(net, x, y, *to, w, s.layer, new=True)
+                    if not bd.conflicts(t):
+                        bd.segs.append(t)
+                        break
 
 
 def _widen(bd, widths):
