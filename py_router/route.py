@@ -1715,17 +1715,18 @@ def _shove_escape_stage(output_file, config, project_from=None,
             str(r.get(k)) for k in ('net1', 'net2') if r.get(k)))
             for r in rows)
 
-    def _join_all(order, avoid):
+    def _join_all(order, avoid, most=None):
         """(board, {job: nets it moved}, jobs with no way found, jobs the
-        budget left out) of the jobs joined one after the other."""
+        budget left out, the jobs that found none on the board as it was) of
+        the jobs joined one after the other; ends at `most` with no way."""
         bd = _sh.Board(pcb, rules, fills, hold)
         bd.avoid = avoid
-        won, lost = {}, []
+        won, lost, stuck = {}, [], set()
         for k, job in enumerate(order):
             if len(lost) >= defaults.SHOVE_NOT_CLOSED_BUDGET:
                 print(f"  Shove escape: {len(lost)} pads found no way, the "
                       f"budget -- the rest left as they are")
-                return bd, won, lost, order[k:]
+                return bd, won, lost, order[k:], stuck
             i, x, y = job
             pad = min((q for q in bd.pads if q.net == i), default=None,
                       key=lambda q: (q.x - x) ** 2 + (q.y - y) ** 2)
@@ -1737,7 +1738,11 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 won[job] = [i] + bd.moved
             else:
                 lost.append(job)
-        return bd, won, lost, []
+                if not won:
+                    stuck.add(job)
+                if len(lost) == most:
+                    break
+        return bd, won, lost, [], stuck
 
     def _clean_tmp():
         for f in _glob.glob(_glob.escape(tmp[:-len('.kicad_pcb')]) + '.*'):
@@ -1774,29 +1779,37 @@ def _shove_escape_stage(output_file, config, project_from=None,
         dropped, avoid, again = set(), [], set()
         for _pass in range(4):
             order = [j for j in jobs if j not in dropped]
-            bd, won, lost, rest = _join_all(order, avoid)
+            bd, won, lost, rest, stuck = _join_all(order, avoid)
             # The order decides who finds room: what an early join moves can
             # stand in the only exit of a later pad. Again from the board as
             # it was, the pads the last order left without a way first, then
             # those of the orders before it; the order that leaves fewest
-            # open is taken (the earliest of equals).
+            # open is taken (the earliest of equals). A pad with no way on
+            # the board as it was is not one an order can help: it goes last,
+            # and with only such pads open the orders end. An order is left
+            # as soon as it cannot beat the best.
             tried, last = [order], lost + rest
             for _round in range(defaults.SHOVE_ORDER_ROUNDS):
-                if not last or not won:
+                best = len(lost) + len(rest)
+                if not won or best <= len(stuck):
                     break
-                order = last + [j for j in order if j not in last]
+                front = [j for j in last if j not in stuck]
+                order = (front + [j for j in order
+                                  if j not in front and j not in stuck]
+                         + [j for j in order if j in stuck])
                 if order in tried:
                     break
                 tried.append(order)
-                print(f"  Shove escape: again with the {len(last)} pad(s) "
+                print(f"  Shove escape: again with the {len(front)} pad(s) "
                       f"left open first")
-                alt = _join_all(order, avoid)
+                alt = _join_all(order, avoid, best)
+                stuck |= alt[4]
                 last = alt[2] + alt[3]
-                if len(last) < len(lost) + len(rest):
-                    bd, won, lost, rest = alt
+                if len(last) < best:
+                    bd, won, lost, rest = alt[:4]
                 else:
-                    print(f"  Shove escape: that order leaves {len(last)} "
-                          f"open, not taken")
+                    print(f"  Shove escape: that order leaves {len(last)} or "
+                          f"more open, not taken")
             dropped |= set(lost)
             if not won:
                 return []

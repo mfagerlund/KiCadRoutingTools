@@ -415,7 +415,7 @@ def row11_order(tmp):
             # C E A closes all three
             sh.close = stub({'E': 'A', 'C': 'AE'})
             n, log, same, path = _stage(tmp, r=r, twice=2)
-            check(n == 3 and not same and 'leaves 1 open, not taken' in log
+            check(n == 3 and not same and 'leaves 1 or more open' in log
                   and log.count('left open first') == 2 and not _left(tmp),
                   f'{tag}: the pads of both orders first, all three closed '
                   f'({n}, {log.strip()[-160:]})')
@@ -425,11 +425,21 @@ def row11_order(tmp):
                       f'{tag}: three, kicad-cli DRC (open, errors) {got}')
         sh.close = stub({'C': 'A', 'A': 'C'})
         n, log, same, _p = _stage(tmp, twice=True)
-        check(n == 1 and not same and 'leaves 1 open, not taken' in log
+        check(n == 1 and not same and 'leaves 1 or more open' in log
               and 'Net' not in log.split('kept --')[-1],
               f'no better order: the first stays ({n}, {log.strip()[-160:]})')
         nets = {s[0] for s in _copper(_p)[0]}
         check('A' in nets and 'C' not in nets, f'A joined, C open {sorted(nets)}')
+        # C has no way on any board: tried first once, nothing after it
+        calls, none = [], stub({'C': ''})
+
+        def counted(bd, net, *a, **kw):
+            calls.append(net)
+            return none(bd, net, *a, **kw)
+        sh.close = counted
+        n, log, same, _p = _stage(tmp, twice=2)
+        check(n == 2 and not same and len(calls) == 4,
+              f'a pad no order helps costs one more try ({n}, {len(calls)})')
     finally:
         sh.close = real
 
