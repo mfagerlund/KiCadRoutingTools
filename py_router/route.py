@@ -1561,6 +1561,52 @@ def _shove_kicad_drc(path, project_from, cli):
     return found, nets, opens, where
 
 
+#: KiCad's findings between two items that depend on those two alone.
+_PAIR_FINDINGS = frozenset((
+    'clearance', 'hole_clearance', 'hole_to_hole', 'copper_edge_clearance',
+    'shorting_items', 'tracks_crossing'))
+
+
+def _shove_old_items(path, pcb_after, gone_s, gone_v):
+    """The uuids, on the changed board, of what stood on the board `path`
+    before in the same place: every item of that file the change left alone,
+    and the pieces left of a track it cut (`gone_s`/`gone_v`: the tracks and
+    vias taken out). Not in it: pours, which are filled again, and pads and
+    vias without copper on layers nothing connects to, which a new track may
+    give a ring."""
+    import re
+    import shove_escape as _sh
+    with open(path, encoding='utf-8') as fh:
+        text = fh.read()
+    uid = r'\(uuid\s+"?([^")\s]+)'
+    old = set(re.findall(uid, text))
+    for head in (r'\(zone\b', r'\(remove_unused_layers(?:\s+yes)?\s*\)'):
+        for m in re.finditer(head, text):
+            u = re.search(uid, text[m.end():m.end() + 20000])
+            old.discard(u.group(1) if u else None)
+    old -= {str(z.uuid) for z in pcb_after.zones}
+    tol = 2e-6                                    # (KiCad's file: 1 nm)
+    by_net = {}
+    for g in gone_s:
+        by_net.setdefault((g.net_id, g.layer), []).append(g)
+    for s in pcb_after.segments:
+        if s.uuid not in old and any(
+                s.width <= g.width + tol
+                and all(_sh._pt_seg(x, y, g.start_x, g.start_y, g.end_x,
+                                    g.end_y) <= tol
+                        for x, y in ((s.start_x, s.start_y),
+                                     (s.end_x, s.end_y)))
+                for g in by_net.get((s.net_id, s.layer), ())):
+            old.add(s.uuid)
+    for v in pcb_after.vias:
+        if v.uuid not in old and any(
+                v.net_id == g.net_id and v.size <= g.size + tol
+                and v.drill <= g.drill + tol and abs(v.x - g.x) <= tol
+                and abs(v.y - g.y) <= tol for g in gone_v):
+            old.add(v.uuid)
+    return old
+
+
 def _shove_settle(closed, singles, multipoint):
     """Take the nets `closed` (ids) out of the run's failure lists, in place:
     `singles` = [(names, ids), ...] parallel lists, `multipoint` = the
@@ -1777,7 +1823,15 @@ def _shove_escape_stage(output_file, config, project_from=None,
                           "kicad-cli); board unchanged")
                     return []
                 hit = set()
+                # KiCad names one clearance error of a via or track and is
+                # silent on its others: with the named one gone the next
+                # shows. Between two items that both stood there before it
+                # is no finding of this change.
+                old = _shove_old_items(output_file, pcb_a, gone_s, gone_v)
                 for key, n in (kafter[0] - kbefore[0]).items():
+                    if key[0] in _PAIR_FINDINGS and len(key) == 3 \
+                            and set(key[1:]) <= old:
+                        continue
                     hit |= kafter[1][key]
                     off += [o for nm, x, y in kafter[3].get(key, ())
                             for o in new_s + new_v if names.get(o.net) == nm
