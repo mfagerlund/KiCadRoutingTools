@@ -25,7 +25,10 @@ Rows:
   9. the user's files named like the stage's own stay; a failing last step
      leaves the board as it was.
  10. the run's failure lists and count after a closed net.
-  In rows 2 and 3 kicad-cli's own DRC under the board's project finds nothing
+ 11. the order: a pad that finds no way behind an earlier join is joined first
+     in a second round, under fine and coarse rules; an order that leaves no
+     fewer pads open is not taken.
+  In rows 2, 3 and 11 kicad-cli's own DRC under the board's project finds nothing
   open and nothing wrong (skipped, said so, where there is no kicad-cli).
 
     python3 tests/test_shove_escape.py
@@ -64,13 +67,23 @@ DRU = '(version 1)\n(rule wide (condition "A.NetName == \'A\'") ' \
       '(constraint track_width (min 0.5mm)))\n'
 
 
-def _board(r, wall_far=False, vias=False):
+def _board(r, wall_far=False, vias=False, twice=False):
     """Two layers. HOLD: a held rectangle (x 10..30, y 5..25) on both. A: pads
     at (20, 8) and (20, 22). B: a track right under A's top pad and round it,
     on both layers, so that A has no exit without moving B. With `vias` B runs
     on F.Cu only and A's pads stand so near the rectangle that nothing passes
-    behind them: one of the two nets has to change layer."""
-    b = RoutingBoard(w=40, h=30)
+    behind them: one of the two nets has to change layer. `twice`: the same
+    again beside it, with C for A and D for B."""
+    b = RoutingBoard(w=80 if twice else 40, h=30)
+    if twice:
+        b.pad('U5', 60.0, 8.0, 'C')
+        b.pad('U6', 60.0, 22.0, 'C')
+        b.pad('U7', 52.0, 10.0, 'D', tht=True, sx=1.6, sy=1.6)
+        b.pad('U8', 68.0, 10.0, 'D', tht=True, sx=1.6, sy=1.6)
+        for l in ('F.Cu', 'B.Cu'):
+            b.seg(52.0, 10.0, 68.0, 10.0, 'D', w=r['track'], layer=l)
+            b.ring([(50.0, 5.0), (70.0, 5.0), (70.0, 25.0), (50.0, 25.0)],
+                   'HOLD2_' + l, w=0.5, layer=l, locked=True)
     b.pad('U1', 20.0, 6.0 if vias else 8.0, 'A')
     b.pad('U2', 20.0, 24.0 if vias else 22.0, 'A')
     b.pad('U3', 12.0, 10.0, 'B', tht=True, sx=1.6, sy=1.6)
@@ -104,7 +117,7 @@ def _project(r):
 
 
 def _stage(tmp, r=FINE, pol='board', dru=None, wall_far=False,
-           vias=False, negated=()):
+           vias=False, negated=(), twice=False):
     """(nets closed, log, file unchanged, path) of the stage on the board."""
     import route
     from design_rules import install_design_rules
@@ -112,7 +125,7 @@ def _stage(tmp, r=FINE, pol='board', dru=None, wall_far=False,
     from routing_config import GridRouteConfig
     path = os.path.join(tmp, 'b.kicad_pcb')
     with open(path, 'w', encoding='utf-8') as fh:
-        fh.write(_board(r, wall_far, vias))
+        fh.write(_board(r, wall_far, vias, twice))
     with open(path[:-4] + '_pro', 'w', encoding='utf-8') as fh:
         json.dump(_project(r), fh)
     if dru:
@@ -370,10 +383,46 @@ def row10_settle(_tmp):
           'not count')
 
 
+def row11_order(tmp):
+    print('11. the order')
+    import shove_escape as sh
+    real = sh.close
+
+    def stub(stuck):
+        def close(bd, net, pads, name=str, **kw):
+            # `net` has no way once the other net has a track
+            if any(name(s.net) == stuck.get(name(net)) for s in bd.segs):
+                return False
+            return real(bd, net, pads, name, **kw)
+        return close
+    try:
+        for tag, r in (('fine', FINE), ('coarse', COARSE)):
+            sh.close = stub({'C': 'A'})
+            n, log, same, path = _stage(tmp, r=r, twice=True)
+            check(n == 2 and not same and 'again with the 1 pad(s)' in log
+                  and '2 pad(s) joined' in log and not _left(tmp),
+                  f'{tag}: C first, both closed ({n}, {log.strip()[-160:]})')
+            got = _referee(path)
+            if got is None:
+                print(f'SKIP {tag}: no kicad-cli')
+            else:
+                check(got == (0, []),
+                      f'{tag}: kicad-cli DRC (open, errors) {got}')
+        sh.close = stub({'C': 'A', 'A': 'C'})
+        n, log, same, _p = _stage(tmp, twice=True)
+        check(n == 1 and not same and 'leaves 1 open, not taken' in log
+              and 'Net' not in log.split('kept --')[-1],
+              f'no better order: the first stays ({n}, {log.strip()[-160:]})')
+        nets = {s[0] for s in _copper(_p)[0]}
+        check('A' in nets and 'C' not in nets, f'A joined, C open {sorted(nets)}')
+    finally:
+        sh.close = real
+
+
 def main():
     for row in (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
-                row9_files, row10_settle):
+                row9_files, row10_settle, row11_order):
         _in_tmp(row)
     print(f'\n{len(FAILS)} failure(s)')
     return 1 if FAILS else 0

@@ -146,7 +146,17 @@ def test_chain():
         proj['board']['design_settings']['rules']['min_clearance'] = 0.1
         with open(pro, 'w', encoding='utf-8') as f:
             json.dump(proj, f)
-        check('a hand-set 0.1 is the board floor (the record no longer matches)',
+        default = next(c for c in proj['net_settings']['classes']
+                       if c['name'] == 'Default')
+        check('a hand-set rule of 0.1 alone: the floor stays at the Default '
+              'class, which KiCad grades',
+              near(board_floor(s1), default['clearance']),
+              (board_floor(s1), default['clearance']))
+        default['clearance'] = 0.1
+        with open(pro, 'w', encoding='utf-8') as f:
+            json.dump(proj, f)
+        check('...with the class at 0.1 too it is the board floor (the record '
+              'no longer matches)',
               near(board_floor(s1), 0.1), board_floor(s1))
 
 

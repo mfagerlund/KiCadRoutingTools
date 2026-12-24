@@ -1715,6 +1715,30 @@ def _shove_escape_stage(output_file, config, project_from=None,
             str(r.get(k)) for k in ('net1', 'net2') if r.get(k)))
             for r in rows)
 
+    def _join_all(order, avoid):
+        """(board, {job: nets it moved}, jobs with no way found, jobs the
+        budget left out) of the jobs joined one after the other."""
+        bd = _sh.Board(pcb, rules, fills, hold)
+        bd.avoid = avoid
+        won, lost = {}, []
+        for k, job in enumerate(order):
+            if len(lost) >= defaults.SHOVE_NOT_CLOSED_BUDGET:
+                print(f"  Shove escape: {len(lost)} pads found no way, the "
+                      f"budget -- the rest left as they are")
+                return bd, won, lost, order[k:]
+            i, x, y = job
+            pad = min((q for q in bd.pads if q.net == i), default=None,
+                      key=lambda q: (q.x - x) ** 2 + (q.y - y) ** 2)
+            if pad is None:
+                continue
+            if _sh._joined(bd, i, [pad]):   # an earlier join took it in
+                continue
+            if _sh.close(bd, i, [pad], lambda n: names.get(n, str(n))):
+                won[job] = [i] + bd.moved
+            else:
+                lost.append(job)
+        return bd, won, lost, []
+
     def _clean_tmp():
         for f in _glob.glob(_glob.escape(tmp[:-len('.kicad_pcb')]) + '.*'):
             try:
@@ -1749,28 +1773,26 @@ def _shove_escape_stage(output_file, config, project_from=None,
         before = kbefore = None
         dropped, avoid, again = set(), [], set()
         for _pass in range(4):
-            bd = _sh.Board(pcb, rules, fills, hold)
-            bd.avoid = avoid
-            won, spent = {}, 0
-            for job in jobs:
-                if job in dropped:
-                    continue
-                if spent >= defaults.SHOVE_NOT_CLOSED_BUDGET:
-                    print(f"  Shove escape: {spent} pads found no way, the "
-                          f"budget -- the rest left as they are")
+            bd, won, lost, rest = _join_all(
+                [j for j in jobs if j not in dropped], avoid)
+            # The order decides who finds room: what an early join moves can
+            # stand in the only exit of a later pad. Once more from the
+            # board as it was, the pads without a way first, as long as that
+            # leaves fewer of them open.
+            for _round in range(defaults.SHOVE_ORDER_ROUNDS):
+                if not lost or not won:
                     break
-                i, x, y = job
-                pad = min((q for q in bd.pads if q.net == i), default=None,
-                          key=lambda q: (q.x - x) ** 2 + (q.y - y) ** 2)
-                if pad is None:
-                    continue
-                if _sh._joined(bd, i, [pad]):   # an earlier join took it in
-                    continue
-                if _sh.close(bd, i, [pad], lambda n: names.get(n, str(n))):
-                    won[job] = [i] + bd.moved
-                else:
-                    spent += 1
-                    dropped.add(job)
+                first = lost + rest
+                print(f"  Shove escape: again with the {len(first)} pad(s) "
+                      f"left open first")
+                alt = _join_all(first + [j for j in jobs if j not in dropped
+                                         and j not in first], avoid)
+                if len(alt[2]) + len(alt[3]) >= len(first):
+                    print(f"  Shove escape: that order leaves "
+                          f"{len(alt[2]) + len(alt[3])} open, not taken")
+                    break
+                bd, won, lost, rest = alt
+            dropped |= set(lost)
             if not won:
                 return []
             gone_s, gone_v, new_s, new_v = _sh.changes(bd)
