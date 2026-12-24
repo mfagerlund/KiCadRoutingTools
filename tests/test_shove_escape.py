@@ -27,7 +27,7 @@ Rows:
  10. the run's failure lists and count after a closed net.
  11. the order: a pad that finds no way behind an earlier join is joined first
      in a second round, under fine and coarse rules; an order that leaves no
-     fewer pads open is not taken.
+     fewer pads open is not taken, but the pads it left go first in the next.
   In rows 2, 3 and 11 kicad-cli's own DRC under the board's project finds nothing
   open and nothing wrong (skipped, said so, where there is no kicad-cli).
 
@@ -73,17 +73,20 @@ def _board(r, wall_far=False, vias=False, twice=False):
     on both layers, so that A has no exit without moving B. With `vias` B runs
     on F.Cu only and A's pads stand so near the rectangle that nothing passes
     behind them: one of the two nets has to change layer. `twice`: the same
-    again beside it, with C for A and D for B."""
-    b = RoutingBoard(w=80 if twice else 40, h=30)
-    if twice:
-        b.pad('U5', 60.0, 8.0, 'C')
-        b.pad('U6', 60.0, 22.0, 'C')
-        b.pad('U7', 52.0, 10.0, 'D', tht=True, sx=1.6, sy=1.6)
-        b.pad('U8', 68.0, 10.0, 'D', tht=True, sx=1.6, sy=1.6)
+    again beside it, with C for A and D for B (2: and once more, E and F)."""
+    more = int(twice)
+    b = RoutingBoard(w=40 + 40 * more, h=30)
+    for k in range(more):
+        x, n, m = 40.0 * (k + 1), 'CE'[k], 'DF'[k]
+        b.pad(f'U{4 * k + 5}', x + 20.0, 8.0, n)
+        b.pad(f'U{4 * k + 6}', x + 20.0, 22.0, n)
+        b.pad(f'U{4 * k + 7}', x + 12.0, 10.0, m, tht=True, sx=1.6, sy=1.6)
+        b.pad(f'U{4 * k + 8}', x + 28.0, 10.0, m, tht=True, sx=1.6, sy=1.6)
         for l in ('F.Cu', 'B.Cu'):
-            b.seg(52.0, 10.0, 68.0, 10.0, 'D', w=r['track'], layer=l)
-            b.ring([(50.0, 5.0), (70.0, 5.0), (70.0, 25.0), (50.0, 25.0)],
-                   'HOLD2_' + l, w=0.5, layer=l, locked=True)
+            b.seg(x + 12.0, 10.0, x + 28.0, 10.0, m, w=r['track'], layer=l)
+            b.ring([(x + 10.0, 5.0), (x + 30.0, 5.0), (x + 30.0, 25.0),
+                    (x + 10.0, 25.0)], f'HOLD{k + 2}_{l}', w=0.5, layer=l,
+                   locked=True)
     b.pad('U1', 20.0, 6.0 if vias else 8.0, 'A')
     b.pad('U2', 20.0, 24.0 if vias else 22.0, 'A')
     b.pad('U3', 12.0, 10.0, 'B', tht=True, sx=1.6, sy=1.6)
@@ -390,8 +393,8 @@ def row11_order(tmp):
 
     def stub(stuck):
         def close(bd, net, pads, name=str, **kw):
-            # `net` has no way once the other net has a track
-            if any(name(s.net) == stuck.get(name(net)) for s in bd.segs):
+            # `net` has no way once all the nets it is stuck behind have one
+            if set(stuck.get(name(net), '-')) <= {name(s.net) for s in bd.segs}:
                 return False
             return real(bd, net, pads, name, **kw)
         return close
@@ -408,6 +411,18 @@ def row11_order(tmp):
             else:
                 check(got == (0, []),
                       f'{tag}: kicad-cli DRC (open, errors) {got}')
+            # E behind A, C behind A and E: A C E leaves E, E A C leaves C,
+            # C E A closes all three
+            sh.close = stub({'E': 'A', 'C': 'AE'})
+            n, log, same, path = _stage(tmp, r=r, twice=2)
+            check(n == 3 and not same and 'leaves 1 open, not taken' in log
+                  and log.count('left open first') == 2 and not _left(tmp),
+                  f'{tag}: the pads of both orders first, all three closed '
+                  f'({n}, {log.strip()[-160:]})')
+            got = _referee(path)
+            if got is not None:
+                check(got == (0, []),
+                      f'{tag}: three, kicad-cli DRC (open, errors) {got}')
         sh.close = stub({'C': 'A', 'A': 'C'})
         n, log, same, _p = _stage(tmp, twice=True)
         check(n == 1 and not same and 'leaves 1 open, not taken' in log
