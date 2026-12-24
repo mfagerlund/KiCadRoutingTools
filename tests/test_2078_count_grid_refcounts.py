@@ -8,7 +8,8 @@ GridObstacleMap and to a plain Python dict model. After every phase:
   1. is_blocked / is_via_blocked agree with "refcount > 0" on every touched
      cell and a ring around it;
   2. get_stats counts (blocked cells, vias, small-rung vias) match the model;
-  3. blocked_via_cells_at_rung exports the model's cell set, sorted;
+  3. blocked_via_cells_at_rung exports the model's cell set, sorted,
+     and blocked_via_cells_at_rung_array the same rows as an int32 array;
   4. clone_fresh and merge_blocked_from preserve and add counts;
   5. removing everything that was added leaves an empty map;
   6. subtract_counts takes a second map's stamps (cells, vias, via rungs) back
@@ -108,6 +109,10 @@ def check(m, model, touched, tag):
     assert st[7] == len(model.rungs[1]), (tag, st)
     assert list(m.blocked_via_cells_at_rung(0)) == sorted(model.rungs[0]), tag
     assert list(m.blocked_via_cells_at_rung(1)) == sorted(model.rungs[1]), tag
+    for r in range(3):   # the array export: the list's rows, its order
+        arr = m.blocked_via_cells_at_rung_array(r)
+        assert arr.dtype == np.int32 and arr.ndim == 2 and arr.shape[1] == 2, tag
+        assert [tuple(c) for c in arr.tolist()] == list(m.blocked_via_cells_at_rung(r)), tag
 
 
 def test_count_grid_refcounts():

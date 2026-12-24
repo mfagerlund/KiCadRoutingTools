@@ -92,6 +92,17 @@ class _StaticViaRecord:
         return out
 
 
+def _via_cells_at_rung(obstacles, rung) -> np.ndarray:
+    """The via cells `obstacles` blocks at `rung`, sorted, as (N, 2) int32 --
+    straight from the router where it has the array export (an older binary
+    hands a list of tuples: the same rows, one Python object each)."""
+    export = getattr(obstacles, 'blocked_via_cells_at_rung_array', None)
+    if export is not None:
+        return export(rung)
+    return np.asarray(obstacles.blocked_via_cells_at_rung(rung),
+                      dtype=np.int32).reshape(-1, 2)
+
+
 def _builds_rung_passes(config, pcb_data) -> bool:
     """True when ``build_base_obstacle_map`` will run at least one #530 rung
     sub-build for this config -- the only reader of a ``_StaticViaRecord``, so
@@ -1230,8 +1241,7 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
                     static_base=False, _rung_pass=True, stamp_pads=stamp_pads,
                     _rung_parent_static=_parent_static,
                     _rung_proxy_out=_proxy_out, via_exact=via_exact)
-                _cells = np.asarray(_sub.blocked_via_cells_at_rung(0),
-                                    dtype=np.int32).reshape(-1, 2)
+                _cells = _via_cells_at_rung(_sub, 0)
                 del _sub
                 if _parent_static is not None:
                     _offered = len(_cells) or (_proxy_out[0].offered[0]

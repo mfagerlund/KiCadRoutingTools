@@ -1,7 +1,7 @@
 //! Grid-based obstacle map for PCB routing.
 
 use pyo3::prelude::*;
-use numpy::PyReadonlyArray2;
+use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::types::{pack_xy, unpack_xy};
@@ -764,6 +764,22 @@ impl GridObstacleMap {
         }
         rows.sort_unstable();
         rows
+    }
+
+    /// `blocked_via_cells_at_rung` as an (N, 2) int32 numpy array: the same
+    /// rows in the same order. A rung sub-build reads its whole via map back
+    /// (#530), and as a list that is one Python tuple and two ints per cell.
+    pub fn blocked_via_cells_at_rung_array<'py>(&self, py: Python<'py>, rung: usize)
+                                                -> PyResult<Bound<'py, PyArray2<i32>>> {
+        let rows = self.blocked_via_cells_at_rung(rung);
+        let mut flat: Vec<i32> = Vec::with_capacity(rows.len() * 2);
+        for (gx, gy) in &rows {
+            flat.push(*gx);
+            flat.push(*gy);
+        }
+        let arr = numpy::ndarray::Array2::from_shape_vec((rows.len(), 2), flat)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        Ok(arr.into_pyarray(py))
     }
 
     /// #568 / #530: rung-aware via legality. rung 0 = the configured via
