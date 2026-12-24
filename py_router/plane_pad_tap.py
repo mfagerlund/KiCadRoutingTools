@@ -726,7 +726,27 @@ _SCALARS = (int, float, str, bool, type(None))
 # any edit, a nested in-place one included (a polygon point, an appended
 # keep-out). Equal content can fingerprint differently (set order); that only
 # costs one more repr.
-_KEEPOUTS_REPR: tuple = (b'', '[]')
+# A keep-out's frozensets (the net names it binds, up to every net of the
+# board) go in by identity: marshal sorts a set's elements on every call, and
+# a frozenset cannot be edited in place. The memo holds them, so an id is not
+# reused while it is compared against.
+_KEEPOUTS_REPR: tuple = (None, '[]', ())
+
+
+def _keepouts_fingerprint(ko):
+    """(fingerprint, the frozensets it names by id) of a keep-out list."""
+    rest, ids, held = [], [], []
+    for i, k in enumerate(ko):
+        if type(k) is dict:
+            fz = [(n, v) for n, v in k.items() if type(v) is frozenset]
+            if fz:
+                k = dict(k)
+                for n, v in fz:
+                    k[n] = None
+                    ids.append((i, n, id(v)))
+                    held.append(v)
+        rest.append(k)
+    return (type(ko), marshal.dumps((rest, ids), 2)), held
 
 
 def _keepouts_repr(ko) -> str:
@@ -734,13 +754,15 @@ def _keepouts_repr(ko) -> str:
     if not ko:
         return repr(ko)
     try:
-        fp = marshal.dumps(ko, 2)
+        fp, sets = _keepouts_fingerprint(ko)
+        if _KEEPOUTS_REPR[0] == fp:
+            return _KEEPOUTS_REPR[1]
+        # Only values marshal can take are known not to change inside a set.
+        marshal.dumps(sets, 2)
     except ValueError:              # a value marshal cannot take: no memo
         return repr(ko)
-    held, r = _KEEPOUTS_REPR
-    if held != fp:
-        r = repr(ko)
-        _KEEPOUTS_REPR = (fp, r)
+    r = repr(ko)
+    _KEEPOUTS_REPR = (fp, r, sets)
     return r
 
 
