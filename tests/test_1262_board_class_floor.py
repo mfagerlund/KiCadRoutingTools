@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""--escalation board with the DRC-settings writeback OFF floors clearance
-descents at the clearance KiCad grades the unchanged project at (#1262).
+"""--escalation board floors clearance descents at the clearance KiCad grades
+the INPUT project's Default nets at (#1262), DRC-settings writeback on or off.
 
-With the writeback, a descent below the Default class lowers the OUTPUT
-project's Default class to the clearance used (#1160's ratchet) and the board
-grades clean against the project it ships with. With --no-fix-drc-settings
-(or the GUI's "Fix DRC settings after routing" unticked) the input project
-ships unchanged, so the same descent is a KiCad violation. Measured on the
+A descent below the Default class is a KiCad violation under the rules the
+board came with. The writeback used to hide it by lowering the OUTPUT
+project's Default class to the clearance used (#1160's ratchet; emberone:
+three rescued nets at 0.167-0.178 mm under a 0.2 class). Measured on the
 board below (min_clearance 0.2, Default class 0.25): the per-net rescue laid
 FB along U2's pad tips at its 0.2125 rung; against the input project check_drc
 found 42 violations and kicad-cli flagged the same copper at 0.215-0.240 mm.
@@ -19,15 +18,18 @@ keep-out over the box takes the other layer away.
 
 Checks:
   A. the floor rule itself (fab_tiers.board_policy_floors and friends): the
-     writeback on is unchanged; off raises the clearance floor to the
-     graded class, capped at the run's own clearance, never dropped to the
-     fab floor; other policies pass through
+     clearance floor is the graded class, capped at the run's own
+     clearance, never dropped to the fab floor, writeback on or off; other
+     policies pass through
   B. both fronts set it: set_policy_from_args reads --no-fix-drc-settings,
      set_fab_tier_from_config reads fix_drc_settings + default_class_clearance
   C. END TO END, writeback off: check_drc at the input project's Default
      class finds nothing, and the run records no clearance descent
-  D. END TO END, writeback on (control): the 0.2125 rescue still happens, is
-     a design_rules row, and the output project's Default class is lowered
+  D. END TO END, writeback on: the same, and the output project's Default
+     class stays; kicad-cli finds no new error under the input project, at
+     the board's fine rules and at hostile (coarse) ones
+  E. control, --escalation fab: the descent below the class still happens, is a
+     design_rules row, and the output project's Default class is lowered
 
     python3 tests/test_1262_board_class_floor.py
 """
@@ -37,8 +39,10 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
+from collections import Counter
 from types import SimpleNamespace as NS
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -47,6 +51,7 @@ sys.path.insert(0, os.path.join(ROOT, 'py_router'))
 sys.path.insert(0, TESTS_DIR)
 
 import fab_tiers                                       # noqa: E402
+import kicad_oracle as ko                              # noqa: E402
 from run_utils import check as run_check, evidence     # noqa: E402
 
 FAILS = []
@@ -178,6 +183,25 @@ def clearance_rows(summ):
             if r.get('kind') == 'clearance']
 
 
+def kicad_errors(board, pro):
+    """Counter of kicad-cli's error kinds on ``board`` under project ``pro``
+    (unconnected items are a separate list and not counted)."""
+    d = tempfile.mkdtemp(prefix='k1262_')
+    try:
+        shutil.copy(board, os.path.join(d, 'b.kicad_pcb'))
+        shutil.copy(pro, os.path.join(d, 'b.kicad_pro'))
+        rep = os.path.join(d, 'b.json')
+        subprocess.run([ko.find_kicad_cli(), 'pcb', 'drc', '--format', 'json',
+                        '--severity-error', '-o', rep,
+                        os.path.join(d, 'b.kicad_pcb')], capture_output=True)
+        with open(rep, encoding='utf-8') as f:
+            return Counter(v['type'] for v in json.load(f)['violations'])
+    except (OSError, ValueError, TypeError):
+        return None
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def quiet(fn, *a, **kw):
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -196,8 +220,10 @@ def t_rule():
     req = {'clearance': 0.25, 'track_width': 0.25, 'via_size': 0.6}
     f, _ = quiet(fab_tiers.board_policy_floors, 'board', declared, req, graded,
                  writeback=True)
-    check('writeback on: unchanged, the declared min_clearance bounds descents',
-          f == declared, str(f))
+    check('writeback on: the clearance floor is the graded Default class, the '
+          'board minimum is kept for rule-set clearances, the rest unchanged',
+          f == dict(declared, clearance=CLASS_CLR,
+                    **{fab_tiers.RULE_CLEARANCE_KEY: MIN_CLR}), str(f))
     f, said = quiet(fab_tiers.board_policy_floors, 'board', declared, req, graded,
                     writeback=False)
     check('writeback off: the clearance floor is the graded Default class',
@@ -213,8 +239,8 @@ def t_rule():
           'never dropped to the fab floor', f.get('clearance') == 0.15, str(f))
     f, said = quiet(fab_tiers.board_policy_floors, 'board', declared,
                     dict(req, clearance=0.15), graded, writeback=True)
-    check('control: writeback on, the same request marks min_clearance stale',
-          'clearance' not in f and 'stale' in said, str(f))
+    check('writeback on, the same request: the same floor',
+          f.get('clearance') == 0.15, str(f))
     f, _ = quiet(fab_tiers.board_policy_floors, 'board', declared,
                  dict(req, clearance=0.3), graded, writeback=False)
     check('writeback off, a request above the class: descents down to the class',
@@ -240,11 +266,11 @@ def t_fronts(tmp):
               str(fab_tiers.get_escalation_policy()[1]))
         quiet(fab_tiers.set_policy_from_args,
               NS(escalation='board', clearance=0.25, no_fix_drc_settings=False), pcb)
-        check('CLI, writeback on: the ladder still reaches min_clearance',
-              abs(fab_floor_clearance_track(bi)[0] - MIN_CLR) < 1e-9)
+        check('CLI, writeback on: the same floor',
+              abs(fab_floor_clearance_track(bi)[0] - CLASS_CLR) < 1e-9)
         quiet(fab_tiers.set_policy_from_args, NS(escalation='board', clearance=0.25), pcb)
-        check('CLI, a caller without the flag keeps the writeback-on floors',
-              abs(fab_floor_clearance_track(bi)[0] - MIN_CLR) < 1e-9)
+        check('CLI, a caller without the flag: the same floor',
+              abs(fab_floor_clearance_track(bi)[0] - CLASS_CLR) < 1e-9)
         gui = {'escalation': 'board', 'clearance': 0.25, 'track_width': 0.25,
                'board_floors': {'clearance': MIN_CLR, 'track_width': 0.2},
                'default_class_clearance': CLASS_CLR}
@@ -253,8 +279,8 @@ def t_fronts(tmp):
               abs(fab_floor_clearance_track(bi)[0] - CLASS_CLR) < 1e-9,
               str(fab_tiers.get_escalation_policy()[1]))
         quiet(fab_tiers.set_fab_tier_from_config, dict(gui, fix_drc_settings=True))
-        check('GUI, ticked: unchanged',
-              abs(fab_floor_clearance_track(bi)[0] - MIN_CLR) < 1e-9)
+        check('GUI, ticked: the same floor',
+              abs(fab_floor_clearance_track(bi)[0] - CLASS_CLR) < 1e-9)
     finally:
         fab_tiers.set_escalation_policy(*prev)
 
@@ -281,22 +307,46 @@ def t_route(tmp):
     check('no clearance descent recorded', not rows, str(rows))
     check('the run says why', '#1262' in log)
 
-    print('D. writeback on (control)')
-    out2 = os.path.join(tmp, 'on.kicad_pcb')
-    log2, summ2 = route(inp, out2, [])
-    evidence(out2, 'routed board (writeback on)')
+    print('D. writeback on, end to end')
+    for label, cls, mn in (('fine', CLASS_CLR, MIN_CLR), ('hostile', 0.3, 0.28)):
+        src = stage(tmp, 'd_' + label)
+        pro = os.path.splitext(src)[0] + '.kicad_pro'
+        with open(pro, encoding='utf-8') as f:
+            p = json.load(f)
+        p['net_settings']['classes'][0]['clearance'] = cls
+        p['board']['design_settings']['rules']['min_clearance'] = mn
+        with open(pro, 'w', encoding='utf-8') as f:
+            json.dump(p, f, indent=2)
+        o = os.path.join(tmp, 'd_' + label + '_out.kicad_pcb')
+        _log, sm = route(src, o, ['--clearance', str(cls)])
+        check(f'{label}: no clearance descent recorded', not clearance_rows(sm),
+              str(clearance_rows(sm)))
+        with open(os.path.splitext(o)[0] + '.kicad_pro', encoding='utf-8') as f:
+            got = fab_tiers.project_default_class_clearance(json.load(f))
+        check(f'{label}: the output project keeps its Default class', got == cls, str(got))
+        before = kicad_errors(src, pro)
+        after = kicad_errors(o, pro)
+        check(f'{label}: kicad-cli finds no new error under the input project',
+              after is not None and before is not None and not after - before,
+              f'{after}' if after is None else str(dict(after - before)))
+
+    print('E. --escalation fab (control)')
+    out2 = os.path.join(tmp, 'fab.kicad_pcb')
+    log2, summ2 = route(inp, out2, ['--escalation', 'fab'])
+    evidence(out2, 'routed board (--escalation fab)')
     rows2 = clearance_rows(summ2)
-    check('the rescue still descends to 0.2125, recorded',
-          any(r['delivered'] == 0.2125 and r['site'] == 'net rescue'
-              and r.get('net_name') == '/FB' for r in rows2), str(rows2))
+    low = min([r['delivered'] for r in rows2 if r['site'] == 'net rescue'
+               and r.get('net_name') == '/FB'], default=None)
+    check('the rescue still descends below the class, recorded',
+          low is not None and low < CLASS_CLR, str(rows2))
     with open(os.path.splitext(out2)[0] + '.kicad_pro', encoding='utf-8') as f:
         p2 = json.load(f)
     check('the output project Default class is lowered to it',
-          fab_tiers.project_default_class_clearance(p2) == 0.2125,
+          fab_tiers.project_default_class_clearance(p2) == low,
           str(fab_tiers.project_default_class_clearance(p2)))
     n2, grading2, _ = drc(out2)
     check('...and the board grades clean against the project it ships with',
-          n2 == 0 and '0.2125' in grading2, f'{n2} {grading2}')
+          n2 == 0 and str(low) in grading2, f'{n2} {grading2}')
 
 
 def main():

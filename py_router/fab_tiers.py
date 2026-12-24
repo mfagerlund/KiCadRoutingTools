@@ -40,27 +40,23 @@ orthogonal to the tier and bounds every descent site in the engine:
   - ``board``  a failing net may be retried narrower / with a smaller
                via / tighter clearance, down to the BOARD'S OWN declared floors
                (Board Setup ``rules.min_*``). A key the board leaves unset
-               falls back to the fab tier floor for that key, except clearance,
-               which falls back to the Default class (#1160). Non-Default nets
+               falls back to the fab tier floor for that key. Clearance stops
+               at what KiCad grades the INPUT project's Default nets at: the
+               Default class, floored at ``rules.min_clearance`` (#1262,
+               :func:`floor_board_clearance_at_class`). Non-Default nets
                never descend below their own class (``GridRouteConfig.
-               rule_floors``). What KiCad then accepts depends on the project
-               writeback:
-                 * WITH it (the default), a clearance descent below the
-                   Default class lowers the OUTPUT project's Default class to
-                   the clearance used, so the descended copper is DRC-clean
-                   against the project it ships with -- not against the input
-                   project when ``rules.min_clearance`` sits below the Default
-                   class.
+               rule_floors``). For the other keys, what KiCad then
+               accepts depends on the project writeback:
+                 * WITH it (the default), a declared minimum the run's own
+                   request is already below is stale and does not bind
+                   (:func:`drop_stale_board_floors`).
                  * WITHOUT it (``--no-fix-drc-settings``, or the GUI's "Fix DRC
                    settings after routing" unticked) the project is left as it
                    was, so every floor is what KiCad grades the INPUT project
                    at. A rule the project leaves out is graded at KiCad's
                    factory value (``KICAD_FACTORY_RULES``: track 0.2, via
                    0.5 / drill 0.3, hole-to-hole 0.25, copper-to-edge 0.5;
-                   #1287, :func:`graded_board_floors`), and the clearance
-                   floor is the Default class, floored at
-                   ``rules.min_clearance`` (#1262,
-                   :func:`floor_board_clearance_at_class`). A run whose own
+                   #1287, :func:`graded_board_floors`). A run whose own
                    request is already below one of these (an explicit
                    ``--clearance`` / ``--clearance-ceiling``, a
                    ``--track-width`` under the floor) keeps the request as
@@ -390,9 +386,9 @@ def board_floors_from_rules(rules, default_class_clearance=None):
     Board Setup's minimum at 0 still grades every Default net at its class,
     so ``--escalation board`` must not descend below it. interf_u
     (min_clearance 0, class 0.254) rescued 9 gaps down to 0.127 under board.
-    A DECLARED min_clearance below the class still wins here; when the
-    project writeback will not run, :func:`board_policy_floors` raises the
-    clearance floor to the class as well (#1262)."""
+    A DECLARED min_clearance below the class still wins here;
+    :func:`board_policy_floors` raises the clearance floor to the class
+    (#1262)."""
     out = {}
     for rk, fk in BOARD_RULE_TO_FLOOR_KEY.items():
         v = (rules or {}).get(rk)
@@ -455,16 +451,17 @@ def graded_default_clearance(min_clearance, default_class_clearance):
 
 def floor_board_clearance_at_class(floors, graded_clearance,
                                    requested_clearance=None, announce=True):
-    """``--escalation board`` when the project writeback will NOT run (#1262).
+    """``--escalation board``: no clearance descent below the board's own
+    Default class (#1262).
 
-    With the writeback, a clearance descent below the Default class is
-    recorded and the output project's Default class is lowered to it
-    (#1160's ratchet), so the board grades clean against the project it ships
-    with. Without it (``--no-fix-drc-settings``, the GUI's "Fix DRC settings
-    after routing" unticked) the input project ships unchanged and KiCad
-    grades every Default net at ``graded_clearance``
-    (:func:`graded_default_clearance`), so a descent below it is a KiCad
-    violation the run's own ledger called legal. Measured on a SOT-23-6 strip
+    KiCad grades every Default net at ``graded_clearance``
+    (:func:`graded_default_clearance`), not at Board Setup's minimum, so a
+    descent below it is a KiCad violation the run's own ledger called legal.
+    The project writeback only hides it: it lowers the output project's
+    Default class to the descent (#1160's ratchet), and the same copper fails
+    under the rules the board came with (emberone, min_clearance 0.1651,
+    Default class 0.2: three rescued nets at 0.167-0.178 mm). Measured with
+    the writeback off on a SOT-23-6 strip
     board (min_clearance 0.2, Default class 0.25): the rescue laid FB at its
     0.2125 rung, check_drc at the input class found 42 violations and
     kicad-cli flagged the same copper at 0.215-0.240 mm.
@@ -503,15 +500,15 @@ def floor_board_clearance_at_class(floors, graded_clearance,
     out[RULE_CLEARANCE_KEY] = float(prev) if prev is not None else 0.0
     if announce:
         if below:
-            print(f"  --escalation board, project writeback off: the run's "
+            print(f"  --escalation board: the run's "
                   f"clearance {target:g} mm is already below the "
-                  f"{float(graded_clearance):g} mm KiCad grades the unchanged "
+                  f"{float(graded_clearance):g} mm KiCad grades the input "
                   f"project's Default nets at; no clearance descent this run "
                   f"(#1262)")
         else:
-            print(f"  --escalation board, project writeback off: clearance "
+            print(f"  --escalation board: clearance "
                   f"descents stop at {target:g} mm, the clearance KiCad grades "
-                  f"the unchanged project's Default nets at (was "
+                  f"the input project's Default nets at (was "
                   f"{'unset' if prev is None else f'{prev:g} mm'}; #1262)")
     return out
 
@@ -1156,9 +1153,8 @@ def rule_fab_floors(copper_layer_count, tier=None, overrides=None):
     -- the fab floor ``DesignRules`` (step 5) and the scoped channel raise
     such a value to (#1630).
 
-    The same dict, except under ``--escalation board`` with the writeback off,
-    where #1262 raises the clearance floor to the Default class: that floor is
-    the clearance BASE's, and KiCad grades a rule or another class at the
+    The same dict, except under ``--escalation board``, where #1262 raises
+    the clearance floor to the Default class: that floor is the clearance BASE's, and KiCad grades a rule or another class at the
     board minimum instead. A pair rule at 0.11 under a 0.15 Default class was
     built and logged at 0.15 while KiCad grades 0.11 clean."""
     if _ESCALATION != 'board' or _BOARD_RULE_CLEARANCE is None:
@@ -2391,16 +2387,22 @@ def board_policy_floors(policy, floors, requested, graded_clearance,
     rule the project leaves out at KiCad's factory value, #1287), or
     ``floors`` when the caller's floors already are that (the GUI's live
     design settings). A request below one of them is that key's floor
-    (:func:`floor_board_rules_at_graded`). The clearance floor is the
-    clearance KiCad grades the project's Default nets at,
-    ``graded_clearance`` (:func:`floor_board_clearance_at_class`, #1262)."""
+    (:func:`floor_board_rules_at_graded`). With the writeback on or off, the
+    clearance floor is the clearance KiCad grades the INPUT project's Default
+    nets at, ``graded_clearance`` (:func:`floor_board_clearance_at_class`,
+    #1262): lowering the output project's class to a descent makes the copper
+    legal in that file only, not under the rules the board came with."""
     if policy != 'board':
         return dict(floors or {})
     if writeback:
-        return drop_stale_board_floors(floors, requested, announce=announce)
-    out = floor_board_rules_at_graded(
-        floors if graded_floors is None else graded_floors, requested,
-        announce=announce)
+        # The clearance is floored below, not dropped as stale here.
+        out = drop_stale_board_floors(
+            floors, {k: v for k, v in (requested or {}).items()
+                     if k != 'clearance'}, announce=announce)
+    else:
+        out = floor_board_rules_at_graded(
+            floors if graded_floors is None else graded_floors, requested,
+            announce=announce)
     return floor_board_clearance_at_class(
         out, graded_clearance, (requested or {}).get('clearance'),
         announce=announce)
