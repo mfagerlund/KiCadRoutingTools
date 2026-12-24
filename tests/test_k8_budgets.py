@@ -20,6 +20,9 @@ Rows:
      reset, the same board's unit runs and its not-kept spends one.
   5. hostile (coarse) rules: the lap under large width and clearance spends
      the budget the same way -- the count is of units kept, never of rules.
+  6. exchange, nets the way crosses: past EXCHANGE_MAX_MOVED the crossed nets
+     are not joined again (board as it was, one budget unit spent by pockets,
+     none by the box); at the limit they are, and off board mode always.
 
     python3 tests/test_k8_budgets.py
 """
@@ -202,11 +205,60 @@ def row5_hostile_rules():
           f'coarse rules: spent once per unit not kept ({px.budget_spent("lap")}, {len(calls)} sub-run(s))')
 
 
+def _crossing(n_nets, boxes):
+    """-> (result, rejoins asked, log, board unchanged) of net 1's gap whose way crosses `n_nets` nets."""
+    others = [seg(0.2 + 0.2 * i, -0.5, 0.2 + 0.2 * i, 0.5, net=10 + i) for i in range(n_nets)]
+    pcb = NS(segments=list(others), vias=[], zones=[],
+             nets={1: NS(name='A'), **{10 + i: NS(name=f'N{i}') for i in range(n_nets)}})
+    st = NS(pcb_data=pcb, config=NS(via_size=0.45, clearance=0.15, track_width=0.1),
+            routed_results={10 + i: {'new_segments': [s], 'new_vias': []} for i, s in enumerate(others)})
+    way = {'new_segments': [seg(0.0, 0.0, 4.0, 0.0, net=1)], 'new_vias': []}
+    names = ('_attempt_edge', '_rejoin_parts', '_net_component_info')
+    saved = {n: getattr(net_rescue, n) for n in names}
+    refusal, sweep = protected_nets.exchange_refusal, rip_restore._conflict_sweep
+    rejoins = []
+    try:
+        protected_nets.exchange_refusal = lambda _p, _n: None
+        rip_restore._conflict_sweep = lambda _w, _c, _x, s, v: list(s) + list(v)
+        net_rescue._attempt_edge = lambda *_a, **_k: (way, None)
+        net_rescue._net_component_info = lambda *_a, **_k: (1, None)
+        net_rescue._rejoin_parts = lambda _p, n, *_a, **_k: (rejoins.append(n), 2)[1]   # (never joins)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            out = net_rescue._exchange_gap(st, 1, GAP, None, {}, boxes=boxes)
+        return out, rejoins, buf.getvalue(), pcb.segments == others
+    finally:
+        for n in names:
+            setattr(net_rescue, n, saved[n])
+        protected_nets.exchange_refusal, rip_restore._conflict_sweep = refusal, sweep
+
+
+def row6_nets_crossed():
+    print('6. exchange: nets the way crosses')
+    k = defaults.EXCHANGE_MAX_MOVED
+    check(k == 10, 'exchange: at most 10 nets moved')
+    for boxes, spent in ((BOX, 0), (POCKETS, 1)):
+        px.budget_reset()
+        out, rejoins, log, same = _crossing(k + 1, boxes)
+        check(out is None and not rejoins and same and f'across {k + 1} net(s), over {k}' in log,
+              f'{k + 1} nets: none joined again, board as it was ({log.strip()})')
+        check(px.budget_spent('exchange') == spent, f'spends {spent}')
+    out, rejoins, log, same = _crossing(k, BOX)
+    check(out is None and len(rejoins) == 1 and same, f'{k} nets: the moved nets are asked ({log.strip()})')
+    px.opt_in_reset(None)
+    try:
+        out, rejoins, log, same = _crossing(k + 1, BOX)
+        check(len(rejoins) == 1 and same, f'default path, {k + 1} nets: asked as ever')
+    finally:
+        px.opt_in_reset('board')
+
+
 if __name__ == '__main__':
     row1_constants()
     row2_nets_lifted()
     row3_not_kept()
     row4_lap_spent()
     row5_hostile_rules()
+    row6_nets_crossed()
     print('FAILED: %d' % len(FAILS) if FAILS else 'ALL PASS')
     sys.exit(1 if FAILS else 0)

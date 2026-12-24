@@ -2524,6 +2524,13 @@ def _exchange_gap(state, net_id, gap, island_points, net_clearances, boxes=None,
     take = [o for o in lift_s if _conflict_sweep(way, config, set(), [o], [])]
     take += [o for o in lift_v if _conflict_sweep(way, config, set(), [], [o])]
     moved = sorted({owner[id(o)] for o in take})
+    if k8 and 0 <= defaults.EXCHANGE_MAX_MOVED < len(moved):
+        _nl = len({owner[id(o)] for o in lift_s + lift_v})
+        print(f"    exchange ({_what}): {len(lift_s) + len(lift_v)} piece(s) of {_nl} net(s) lifted, a way "
+              f"across {len(moved)} net(s), over {defaults.EXCHANGE_MAX_MOVED}: not tried, not kept")
+        if extra:
+            _spend_exchange()
+        return None
     before = {n: _net_component_info(pcb_data, n)[0] for n in moved}
     num0 = _net_component_info(pcb_data, net_id)[0]
     try:

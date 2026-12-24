@@ -375,6 +375,10 @@ EXCHANGE_NOT_KEPT_BUDGET = 8      # rescue exchange: pocket asks not kept, then
 EXCHANGE_MAX_NETS = 8             # rescue exchange: ask pockets only when no end of
                                   # the gap is boxed by more nets (two track channels;
                                   # imx8mp K8 needs 8: its last gap end is boxed by 8)
+EXCHANGE_MAX_MOVED = 10           # rescue exchange, --escalation board: a way across
+                                  # more nets' routes than this is not tried (each
+                                  # must join again in free space; none of 1,552
+                                  # exchanges kept over 276 board runs moved more)
 RESCUE_MAX_ITERATIONS = 1_000_000  # per-rung A* backstop. Deliberately generous:
                                    # hopeless rungs exhaust the small fenced window
                                    # in far fewer iterations no matter the budget
