@@ -27,7 +27,7 @@ from connectivity import get_multipoint_net_pads, get_copper_connected_terminal_
 from blocking_analysis import analyze_frontier_blocking, print_blocking_analysis, filter_rippable_blockers, invalidate_obstacle_cache, record_frontier_blocking
 from protected_nets import rip_refusal
 from rip_up_reroute import rip_up_net, restore_net
-from leg_rip import LEG_RIP_ENABLED, select_blocking_branch  # #510
+from leg_rip import phase3_rips_leg, select_blocking_branch  # #510
 from polarity_swap import get_canonical_net_id
 from pcb_modification import add_route_to_pcb_data
 from plane_fragility import fragility_on_copper_change
@@ -1089,7 +1089,8 @@ def try_phase3_ripup(
         _lr_cells = (last_retry_blocked_cells if (N > 1 and last_retry_blocked_cells)
                      else [c for _cells, _t in _edge_entries for c in _cells])
         _only = None
-        if LEG_RIP_ENABLED and blocker.net_id not in diff_pair_by_net_id:
+        if (blocker.net_id not in diff_pair_by_net_id
+                and phase3_rips_leg(pcb_data, blocker.net_id)):
             _only = select_blocking_branch(pcb_data, blocker.net_id, _lr_cells,
                                            config, verbose=True)
         saved_result, ripped_ids, was_in_results = rip_up_net(
@@ -1291,16 +1292,22 @@ def try_phase3_ripup(
                     for item in reroute_items:
                         vic_id = item[0]
                         if vic_id in routed_results:
+                            _rip, _only = _fresh_copper(vic_id, routed_results)
+                            if not _rip:
+                                continue
                             _saved, re_ripped, _wir = rip_up_net(
                                 vic_id, pcb_data, routed_net_ids, routed_net_paths,
                                 routed_results, diff_pair_by_net_id, remaining_net_ids,
                                 results, config, track_proximity_cache,
                                 state.working_obstacles, state.net_obstacles_cache,
                                 state.ripped_route_layer_costs, state.ripped_route_via_positions,
-                                layer_map
+                                layer_map, only_segments=_only
                             )
                             if _saved is not None:
                                 _sink_record(child_sinks, re_ripped, _saved)
+                    # A branch victim left standing above needs no re-route.
+                    reroute_items = [it for it in reroute_items
+                                     if it[0] not in routed_results]
                     existing_ids = {it[0] for it in reroute_items}
                     # Issue #354: re-rip EVERY net ripped anywhere in the nested
                     # cascade beneath this frame (the full rip TREE), not just the
@@ -1316,13 +1323,16 @@ def try_phase3_ripup(
                         if (cid in existing_ids or cid in exclude_ids
                                 or cid not in routed_results):
                             continue
+                        c_rip, c_only = _fresh_copper(cid, routed_results)
+                        if not c_rip:
+                            continue
                         c_saved, c_ripped, c_was_in = rip_up_net(
                             cid, pcb_data, routed_net_ids, routed_net_paths,
                             routed_results, diff_pair_by_net_id, remaining_net_ids,
                             results, config, track_proximity_cache,
                             state.working_obstacles, state.net_obstacles_cache,
                             state.ripped_route_layer_costs, state.ripped_route_via_positions,
-                            layer_map
+                            layer_map, only_segments=c_only
                         )
                         if c_saved is not None:
                             print(f"    {net_name}: re-routing {pcb_data.nets[cid].name if cid in pcb_data.nets else f'net_{cid}'} "
@@ -1551,7 +1561,8 @@ def _retry_victim_main_with_ripup(
               f"(N={N}) to retry...")
         # #510: rip only the blocking branch (phase3 main re-route blocker).
         _only = None
-        if LEG_RIP_ENABLED and blocker.net_id not in diff_pair_by_net_id:
+        if (blocker.net_id not in diff_pair_by_net_id
+                and phase3_rips_leg(pcb_data, blocker.net_id)):
             _only = select_blocking_branch(
                 pcb_data, blocker.net_id, last_blocked, config, verbose=True)
         saved_result, ripped_ids, was_in_results = rip_up_net(
@@ -1642,6 +1653,66 @@ def _retry_victim_main_with_ripup(
             )
         _sink_unrecord(nested_first_writes, routed_results)
     return None, []
+
+
+def _settle_leg_victim(net_id, partial, pcb_data, config, state, routed_net_ids,
+                       remaining_net_ids, routed_net_paths, routed_results,
+                       diff_pair_by_net_id, results, track_proximity_cache,
+                       layer_map):
+    """After the re-route of a victim that lost only a branch (#510): give the
+    net ONE result again. Left as two, a later rip shrinks only the newest and
+    the other ships copper that is off the board.
+
+    Re-routed: the owner of the surviving copper absorbs what the re-route
+    laid. Not re-routed: the branch goes back if its ground is still free,
+    else the net stands on its surviving copper; the rest of it was never
+    ripped, so that is a lost tap and not a stranded net.
+
+    The owner keeps its identity (`partial` and the caller's rip items point
+    at it) and lists in '_leg_laid' the copper its re-routes laid."""
+    owner = partial['_owner_result']
+    if not any(r is owner for r in results):
+        return                           # ripped whole meanwhile
+    cur = routed_results.get(net_id)
+    if cur is owner:
+        return
+    if cur is None:
+        if net_id in state.pending_multipoint_nets:
+            return                       # phase 3 still routes it (#348)
+        restore_net(net_id, partial, [net_id], False,
+                    pcb_data, routed_net_ids, routed_net_paths, routed_results,
+                    diff_pair_by_net_id, remaining_net_ids, results, config,
+                    track_proximity_cache, layer_map,
+                    state.working_obstacles, state.net_obstacles_cache,
+                    state.ripped_route_layer_costs,
+                    state.ripped_route_via_positions)
+        owner.setdefault('_leg_laid', [])
+        if routed_results.get(net_id) is None:
+            routed_results[net_id] = owner
+            if net_id not in routed_net_ids:
+                routed_net_ids.append(net_id)
+            if net_id in remaining_net_ids:
+                remaining_net_ids.remove(net_id)
+        return
+    laid = list(cur.get('new_segments') or [])
+    segs = list(owner.get('new_segments') or []) + laid
+    vias = list(owner.get('new_vias') or []) + list(cur.get('new_vias') or [])
+    owner.update({k: v for k, v in cur.items() if k != 'leg_results'})
+    owner['new_segments'], owner['new_vias'] = segs, vias
+    owner['_leg_laid'] = list(owner.get('_leg_laid') or []) + laid
+    results[:] = [r for r in results if r is not cur]
+    routed_results[net_id] = owner
+    if state.pending_multipoint_nets.get(net_id) is cur:
+        state.pending_multipoint_nets[net_id] = owner
+
+
+def _fresh_copper(net_id, routed_results):
+    """What an abandoned tap rips of a victim it re-routed: (rip, segments).
+    A victim that lost only a branch gives up what its re-routes laid, and
+    nothing when its old branch came back; any other gives up the whole net
+    (segments None)."""
+    laid = routed_results[net_id].get('_leg_laid')
+    return (True, None) if laid is None else (bool(laid), laid)
 
 
 def _reroute_phase3_ripped_nets(
@@ -1915,6 +1986,13 @@ def _reroute_phase3_ripped_nets(
             # no longer in pcb_data), leading to duplicate/stale segments in the output.
             if ripped_net_id in state.pending_multipoint_nets:
                 del state.pending_multipoint_nets[ripped_net_id]
+
+        if saved_result and saved_result.get('partial_leg_rip'):
+            _settle_leg_victim(
+                ripped_net_id, saved_result, pcb_data, config, state,
+                routed_net_ids, remaining_net_ids, routed_net_paths,
+                routed_results, diff_pair_by_net_id, results,
+                track_proximity_cache, layer_map)
 
         # Did re-routing leave the victim with NO route at all? That total
         # strand is the issue #85 pathology: a previously-routed net wiped out

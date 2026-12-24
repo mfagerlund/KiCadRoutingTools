@@ -37,6 +37,8 @@ circuits with "All pads already connected by existing copper". A partially
 ripped net re-queued for routing therefore reconnects just the missing leg.
 
 Gated by KICAD_LEG_RIP=1; default OFF, so the whole-net path is unchanged.
+Under `--escalation board`, phase 3 also rips by the branch for a net of many
+pads (`phase3_rips_leg`): one tap's rip used to route a whole GND net again.
 """
 import os
 from collections import defaultdict
@@ -58,6 +60,18 @@ LEG_RIP_ENABLED = os.environ.get('KICAD_LEG_RIP') == '1'
 #     the reconnect does not recover them all;
 #   * it was pathologically SLOW -- 1204ms inside ONE call vs 327ms worst case,
 #     because tripling r makes the (2r+1)^2 dilation ~8x bigger.
+
+def phase3_rips_leg(pcb_data, net_id: int) -> bool:
+    """True when a phase-3 rip of `net_id` takes only the blocking branch:
+    KICAD_LEG_RIP=1, or an `--escalation board` run and a net of at least
+    PHASE3_LEG_RIP_MIN_PADS pads."""
+    if LEG_RIP_ENABLED:
+        return True
+    from pair_exchange import opt_in
+    import routing_defaults as defaults
+    return (opt_in() and 0 <= defaults.PHASE3_LEG_RIP_MIN_PADS
+            <= len(pcb_data.pads_by_net.get(net_id, [])))
+
 
 _PT = 4          # decimals for endpoint identity (nm-grid pad coords round clean)
 
