@@ -1660,7 +1660,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
     tmp = (output_file[:-len('.kicad_pcb')]
            + f'.shove-{_uuid.uuid4().hex}.kicad_pcb')
     t0 = _time.time()
-    closed = []
+    closed, state = [], 'unchanged'
 
     def _open(path):
         """(pcb, {net id: [(x, y)] open pads}, {pour id: [(layer, poly)] of
@@ -1776,53 +1776,24 @@ def _shove_escape_stage(output_file, config, project_from=None,
               f"{len({j[0] for j in jobs})} net(s): "
               f"{', '.join(sorted({names[j[0]] for j in jobs}))}")
         before = kbefore = None
-        dropped, avoid, again = set(), [], set()
-        for _pass in range(4):
-            order = [j for j in jobs if j not in dropped]
-            bd, won, lost, rest, stuck = _join_all(order, avoid)
-            # The order decides who finds room: what an early join moves can
-            # stand in the only exit of a later pad. Again from the board as
-            # it was, the pads the last order left without a way first, then
-            # those of the orders before it; the order that leaves fewest
-            # open is taken (the earliest of equals). A pad with no way on
-            # the board as it was is not one an order can help: it goes last,
-            # and with only such pads open the orders end. An order is left
-            # as soon as it cannot beat the best.
-            tried, last = [order], lost + rest
-            for _round in range(defaults.SHOVE_ORDER_ROUNDS):
-                best = len(lost) + len(rest)
-                if not won or best <= len(stuck):
-                    break
-                front = [j for j in last if j not in stuck]
-                order = (front + [j for j in order
-                                  if j not in front and j not in stuck]
-                         + [j for j in order if j in stuck])
-                if order in tried:
-                    break
-                tried.append(order)
-                print(f"  Shove escape: again with the {len(front)} pad(s) "
-                      f"left open first")
-                alt = _join_all(order, avoid, best)
-                stuck |= alt[4]
-                last = alt[2] + alt[3]
-                if len(last) < best:
-                    bd, won, lost, rest = alt[:4]
-                else:
-                    print(f"  Shove escape: that order leaves {len(last)} or "
-                          f"more open, not taken")
-            dropped |= set(lost)
-            if not won:
-                return []
+        src = output_file        # the board as it was
+
+        def _judge(bd, won):
+            """(why not, nets to blame, new copper KiCad refuses, nets
+            closed, the line of a kept board) of bd written to tmp, against
+            the board as it was; None: no verdict."""
+            nonlocal before, kbefore
             gone_s, gone_v, new_s, new_v = _sh.changes(bd)
-            _stage_lap_board(output_file, tmp)
+            _stage_lap_board(src, tmp)
             loose = []
             n_s, n_v = _strip_written_copper(tmp, gone_s, gone_v, names,
                                              unmatched_out=loose)
             if loose or (n_s, n_v) != (len(gone_s), len(gone_v)):
                 print(f"  Shove escape: not kept (the file has {n_s}/"
                       f"{len(gone_s)} of the tracks and {n_v}/{len(gone_v)} "
-                      f"of the vias to take out); board unchanged")
-                return []
+                      f"of the vias to take out); board "
+                      f"{state}")
+                return None
             add_tracks_and_vias_to_pcb(
                 tmp, tmp,
                 [dict(start=(s.x1, s.y1), end=(s.x2, s.y2), width=s.w,
@@ -1831,13 +1802,14 @@ def _shove_escape_stage(output_file, config, project_from=None,
                       layers=['F.Cu', 'B.Cu'], net_id=v.net) for v in new_v],
                 net_id_to_name=names)
             if before is None:
-                before = _drc(output_file, pcb, rules)
+                before = _drc(src, pcb, rules)
             pcb_a, bad_a, fills_a = _open(tmp)
             blame, why, off = set(), [], []
             if set(fills_a) != set(fills):
                 print("  Shove escape: not kept (no exact fill of the "
-                      "result); board unchanged")
-                return []
+                      "result); board "
+                      f"{state}")
+                return None
             for i, pads in bad_a.items():
                 # (a pour: by pad, or one joined would hide another lost)
                 if (set(pads) - set(bad.get(i, ())) if i in fills
@@ -1855,19 +1827,20 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 with ThreadPoolExecutor(2) as ex:
                     ka = ex.submit(_shove_kicad_drc, tmp, project_from, cli)
                     if kbefore is None:
-                        kbefore = _shove_kicad_drc(output_file, project_from,
+                        kbefore = _shove_kicad_drc(src, project_from,
                                                    cli)
                     kafter = ka.result()
                 if kbefore is None or kafter is None:
                     print("  Shove escape: not kept (no verdict from "
-                          "kicad-cli); board unchanged")
-                    return []
+                          "kicad-cli); board "
+                      f"{state}")
+                    return None
                 hit = set()
                 # KiCad names one clearance error of a via or track and is
                 # silent on its others: with the named one gone the next
                 # shows. Between two items that both stood there before it
                 # is no finding of this change.
-                old = _shove_old_items(output_file, pcb_a, gone_s, gone_v)
+                old = _shove_old_items(src, pcb_a, gone_s, gone_v)
                 for key, n in (kafter[0] - kbefore[0]).items():
                     if key[0] in _PAIR_FINDINGS and len(key) == 3 \
                             and set(key[1:]) <= old:
@@ -1889,16 +1862,71 @@ def _shove_escape_stage(output_file, config, project_from=None,
                         why.append(f"KiCad: {nm} open {was} -> "
                                    f"{kafter[2][nm]}")
                 blame |= {i for i, nm in names.items() if nm in hit}
+            shut = [i for i in bad if i not in bad_a]
+            return why, blame, off, shut, (
+                f"{len(won)} pad(s) joined, {len(shut)} net(s) closed, open "
+                f"pads {sum(map(len, bad.values()))} -> "
+                f"{sum(map(len, bad_a.values()))}, no new DRC finding; "
+                f"{len(gone_s)} track(s)/{len(gone_v)} via(s) out, "
+                f"{len(new_s)}/{len(new_v)} in")
+
+        dropped, avoid, again = set(), [], set()
+        for _pass in range(4):
+            order = [j for j in jobs if j not in dropped]
+            bd, won, lost, rest, stuck = _join_all(order, avoid)
+            dropped |= set(lost)
+            if not won:
+                return []
+            got = _judge(bd, won)
+            if got is None:
+                return []
+            why, blame, off, shut, line = got
             if not why:
+                if len(lost + rest) > len(stuck):      # other orders below
+                    src = tmp[:-len('.kicad_pcb')] + '.was.kicad_pcb'
+                    _stage_lap_board(output_file, src)
                 # (one step: a full disk or a crash leaves the old board)
                 os.replace(tmp, output_file)
-                closed = [i for i in bad if i not in bad_a]
-                print(f"  Shove escape: kept -- {len(won)} pad(s) joined, "
-                      f"{len(closed)} net(s) closed, open pads "
-                      f"{sum(map(len, bad.values()))} -> "
-                      f"{sum(map(len, bad_a.values()))}, no new DRC finding; "
-                      f"{len(gone_s)} track(s)/{len(gone_v)} via(s) out, "
-                      f"{len(new_s)}/{len(new_v)} in, "
+                closed, state = shut, 'as kept'
+                # The order decides who finds room: what an early join moves
+                # can stand in the only exit of a later pad. Again from the
+                # board as it was, the pads the last order left without a way
+                # first, then those of the orders before it; an order that
+                # leaves fewer open and passes the same checks is taken
+                # instead. A pad with no way on the board as it was is not
+                # one an order can help: it goes last, and with only such
+                # pads open the orders end. An order is left as soon as it
+                # cannot beat the best.
+                tried, last, best = [order], lost + rest, len(lost + rest)
+                for _round in range(defaults.SHOVE_ORDER_ROUNDS):
+                    if best <= len(stuck):
+                        break
+                    front = [j for j in last if j not in stuck]
+                    order = (front + [j for j in order
+                                      if j not in front and j not in stuck]
+                             + [j for j in order if j in stuck])
+                    if order in tried:
+                        break
+                    tried.append(order)
+                    print(f"  Shove escape: {best} pad(s) left open; again "
+                          f"with {len(front)} of them first")
+                    bd, won, lost, rest, none = _join_all(order, avoid, best)
+                    stuck |= none
+                    last = lost + rest
+                    if len(last) >= best:
+                        print(f"  Shove escape: that order leaves {best} or "
+                              f"more open, not taken")
+                        continue
+                    got = _judge(bd, won)
+                    if got is None:
+                        break
+                    if got[0]:
+                        print(f"  Shove escape: that order not taken "
+                              f"({'; '.join(got[0][:6])})")
+                        continue
+                    os.replace(tmp, output_file)
+                    closed, line, best = got[3], got[4], len(last)
+                print(f"  Shove escape: kept -- {line}, "
                       f"{_time.time() - t0:.1f} s")
                 return closed
             out = {job for job, nets in won.items() if blame & set(nets)}
@@ -1926,7 +1954,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
         return []
     except Exception as e:  # the stage is optional; the board stays
         print(f"  Shove escape: stopped ({type(e).__name__}: {e}); board "
-              f"{'already replaced' if closed else 'unchanged'}")
+              f"{state}")
         return closed
     finally:
         _clean_tmp()

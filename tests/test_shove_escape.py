@@ -388,6 +388,7 @@ def row10_settle(_tmp):
 
 def row11_order(tmp):
     print('11. the order')
+    import route
     import shove_escape as sh
     real = sh.close
 
@@ -402,7 +403,7 @@ def row11_order(tmp):
         for tag, r in (('fine', FINE), ('coarse', COARSE)):
             sh.close = stub({'C': 'A'})
             n, log, same, path = _stage(tmp, r=r, twice=True)
-            check(n == 2 and not same and 'again with the 1 pad(s)' in log
+            check(n == 2 and not same and 'again with 1 of them first' in log
                   and '2 pad(s) joined' in log and not _left(tmp),
                   f'{tag}: C first, both closed ({n}, {log.strip()[-160:]})')
             got = _referee(path)
@@ -416,7 +417,7 @@ def row11_order(tmp):
             sh.close = stub({'E': 'A', 'C': 'AE'})
             n, log, same, path = _stage(tmp, r=r, twice=2)
             check(n == 3 and not same and 'leaves 1 or more open' in log
-                  and log.count('left open first') == 2 and not _left(tmp),
+                  and log.count('of them first') == 2 and not _left(tmp),
                   f'{tag}: the pads of both orders first, all three closed '
                   f'({n}, {log.strip()[-160:]})')
             got = _referee(path)
@@ -430,6 +431,43 @@ def row11_order(tmp):
               f'no better order: the first stays ({n}, {log.strip()[-160:]})')
         nets = {s[0] for s in _copper(_p)[0]}
         check('A' in nets and 'C' not in nets, f'A joined, C open {sorted(nets)}')
+        # The other orders come after a kept result, and only replace it
+        # with one that passes the same checks.
+        import kicad_oracle as ko
+        from collections import Counter
+        kd, find = route._shove_kicad_drc, ko.find_kicad_cli
+        fine = (Counter(), {}, Counter(), {})
+        bad = ('t', 'u1', 'u2')
+        new = (Counter({bad: 1}), {bad: {'A', 'C'}}, Counter(), {})
+        ko.find_kicad_cli = lambda warn=True: 'kicad-cli'
+        sh.close = stub({'C': 'A'})
+        try:
+            for tag, verdicts, want, rounds in (
+                    ('first result refused: no other order', [new], 0, 0),
+                    ('better order refused: the first stays', [fine, new],
+                     1, 1),
+                    ('better order fails: the first stays', [fine, OSError],
+                     1, 1),
+                    ('better order passes: taken', [fine, fine], 2, 1)):
+                left = list(verdicts)
+
+                def drc(p, _f, _c):
+                    if '.shove-' not in p:
+                        return fine
+                    got = left.pop(0)
+                    if got is OSError:
+                        raise OSError('no space left')
+                    return got
+                route._shove_kicad_drc = drc
+                n, log, same, _p = _stage(tmp, twice=True)
+                nets = {s[0] for s in _copper(_p)[0]}
+                check(n == want and same == (not want) and not left
+                      and log.count('of them first') == rounds
+                      and ('A' in nets, 'C' in nets) == (want > 0, want > 1)
+                      and not _left(tmp),
+                      f'{tag} ({n}, {log.strip()[-160:]})')
+        finally:
+            route._shove_kicad_drc, ko.find_kicad_cli = kd, find
         # C has no way on any board: tried first once, nothing after it
         calls, none = [], stub({'C': ''})
 
