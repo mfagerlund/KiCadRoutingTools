@@ -379,9 +379,6 @@ EXCHANGE_MAX_MOVED = 10           # rescue exchange, --escalation board: a way a
                                   # more nets' routes than this is not tried (each
                                   # must join again in free space; none of 1,552
                                   # exchanges kept over 276 board runs moved more)
-PHASE3_LEG_RIP_MIN_PADS = 100     # --escalation board: a phase-3 rip of a net with this
-                                  # many pads takes only the branch in the way, not the
-                                  # whole net (leg_rip.phase3_rips_leg); below 0 = never
 RESCUE_MAX_ITERATIONS = 1_000_000  # per-rung A* backstop. Deliberately generous:
                                    # hopeless rungs exhaust the small fenced window
                                    # in far fewer iterations no matter the budget
