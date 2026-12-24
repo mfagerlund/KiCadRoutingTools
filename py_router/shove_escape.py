@@ -696,10 +696,11 @@ def _copper_cells(bd, win, group, T, layer_ok=None):
     return M & np.isfinite(T)
 
 
-def _search(bd, net, src, dst, box, walls, pour=False):
+def _search(bd, net, src, dst, box, walls, pour=False, at=None):
     """The cheapest path from group `src` to any of the groups `dst` (or,
     `pour`, to a new via on the net's pour) as [('t', layer, [(x, y), ...]),
-    ('v', x, y), ...], or None."""
+    ('v', x, y), ...], or None. The raster runs through the centre of the pad
+    `at` (default: the first of `src`)."""
     from scipy.sparse import csr_matrix
     from scipy.sparse.csgraph import dijkstra
     nl = len(bd.layers)
@@ -708,7 +709,7 @@ def _search(bd, net, src, dst, box, walls, pour=False):
     while (box[2] - box[0]) * (box[3] - box[1]) / step ** 2 * (nl + 1) \
             > MAX_NODES:
         step *= 2
-    a = src['pads'][0] if src['pads'] else None
+    a = at or (src['pads'][0] if src['pads'] else None)
     win = _Win(box, step, a.x if a else 0.0, a.y if a else 0.0)
     T, V = _maps(bd, net, win, walls)
     A = _copper_cells(bd, win, src, T)
@@ -1101,6 +1102,17 @@ def _join(bd, net, walls, before=None, pads=None, log=None):
             path = _search(bd, net, a, rest, box, walls, pour)
             if path:
                 break
+            # A pad of a fine row is left along its centre line or not at
+            # all, and the raster need not run through one at the far end.
+            far = [] if pour or not pads else [
+                p for g in rest for p in g['pads']
+                if box[0] <= p.x <= box[2] and box[1] <= p.y <= box[3]]
+            if far:
+                n = a['pads'][0]
+                path = _search(bd, net, a, rest, box, walls, at=min(
+                    far, key=lambda p: math.hypot(p.x - n.x, p.y - n.y)))
+                if path:
+                    break
         if not path:
             return None
         laid += _lay(bd, net, path) + _tie(bd, net, path, [a] + rest)

@@ -25,15 +25,27 @@ Rows:
      a foot a hair short of the end leaves two ends that do not meet. Beside
      a track under the net's minimum width the joint has the minimum, and
      there is none where only a thinner one fits.
+  9. KiCad names one clearance error of a via and is silent on its others.
+     When the named one goes, another between copper that stood there before
+     shows: no reason to refuse the change. The same finding on copper the
+     change laid is one. Under fine and under hostile (coarse) rules.
+ 10. what counts as copper that stood there before: the untouched items and
+     the pieces left of a cut track, not a longer, wider or moved one.
+ 11. a pad of a fine row, left along its centre line or not at all, is
+     reached from a pad whose raster misses that line. Under fine and under
+     hostile (coarse) rules; kicad-cli's DRC of the result is clean.
 
     python3 tests/test_2244_shove_refused_copper.py [row ...]
 """
 import contextlib
 import io
+import json
 import math
 import os
+import re
 import sys
 import types
+import uuid
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -369,9 +381,169 @@ def row8_joint(_tmp):
               f'tie, {tag}: {[(s.x2, s.y2) for s in got]}')
 
 
+def _drc(path):
+    """kicad-cli's errors of the board as [(type, item uuids)], sorted."""
+    base._referee(path)
+    with open(path + '.drc.json', encoding='utf-8') as fh:
+        return sorted((v['type'],) + tuple(sorted(i['uuid'] for i in v['items']))
+                      for v in json.load(fh)['violations'])
+
+
+def _uuid(name):
+    return str(uuid.uuid5(uuid.NAMESPACE_OID, name))
+
+
+def row9_masked(tmp):
+    print('9. an old finding that shows when another goes')
+    import kicad_oracle as ko
+    import route
+    if not ko.find_kicad_cli(warn=False):
+        print('SKIP: no kicad-cli')
+        return
+    real, board = route._shove_kicad_drc, base._board
+
+    def crowded(r, *_a):
+        """B's track, a held via and a held pad, each too near the next. KiCad
+        names one clearance error of the via: when B has moved, the other."""
+        c, t, v = r['clearance'] - 0.03, r['track'], r['via'] + 0.2
+        text = board(r)
+        x, y = 18.9, 10.0 + t / 2 + c + v / 2
+        extra = RoutingBoard()
+        extra.via(x, y, 'V', size=v, drill=r['drill'], locked=True, uid='old-v')
+        extra.pad('U9', x - v / 2 - c - 0.4, y + 0.3, 'P')
+        body = '\n'.join(extra.items).replace('synth-', 'extra-')
+        for n, name in ((1, 'V'), (2, 'P')):     # nets of their own
+            body = body.replace(f'(net {n} "{name}")', f'(net {90 + n} "{name}")')
+            body = body.replace(f'(net {n}) ', f'(net {90 + n}) ')
+            text = text.replace('  (net 0 "")',
+                                f'  (net 0 "")\n  (net {90 + n} "{name}")')
+        text = text.replace('  (gr_rect', body + '\n  (gr_rect', 1)
+        return re.sub(r'\(uuid "([^"]+)"\)',     # KiCad re-draws an id that is none
+                      lambda m: '(uuid "%s")' % _uuid(m.group(1)), text)
+
+    old_v = _uuid('old-v')
+    for tag, r, dru in (('fine', base.FINE, None),
+                        ('coarse', base.COARSE, base.DRU)):
+        seen = []
+
+        def judge(path, project, cli):
+            got = real(path, project, cli)
+            if '.shove-' not in path:    # which one it names is chance
+                pad = [k for k in got[0] if old_v in k and 'P' in got[1][k]]
+                got = (Counter({k: n for k, n in got[0].items()
+                                if k not in pad}),) + got[1:]
+            seen.append(('.shove-' in path, got[0]))
+            return got
+        route._shove_kicad_drc, base._board = judge, crowded
+        try:
+            n, log, same, path = base._stage(tmp, r=r, dru=dru)
+        finally:
+            route._shove_kicad_drc, base._board = real, board
+        new = [k for a, f in seen if a for k in f
+               if not any(k in g for b, g in seen if not b)]
+        check(new and all(old_v in k for k in new),
+              f'{tag}: KiCad shows a finding it had not named: {new}')
+        check(n == 1 and not same, f'{tag}: closed {n} ({log.strip()[-160:]})')
+        got = _drc(path)
+        was = crowded(r)
+        check(got and all(g[0] == 'clearance' and old_v in g
+                          and all(u in was for u in g[1:]) for g in got),
+              f'{tag}: kicad-cli DRC names old copper only: {got}')
+
+        # the same kind of finding on an item the change laid is refused
+        def laid(path, project, cli):
+            got = real(path, project, cli)
+            if '.shove-' not in path:
+                return got
+            from kicad_parser import parse_kicad_pcb
+            with contextlib.redirect_stdout(io.StringIO()):
+                pcb = parse_kicad_pcb(path)
+            s = next(s for s in pcb.segments
+                     if pcb.nets[s.net_id].name == 'A')
+            key = ('clearance',) + tuple(sorted((s.uuid, old_v)))
+            return (got[0] + Counter({key: 1}), {**got[1], key: {'A'}},
+                    got[2], {**got[3], key: [('A', s.start_x, s.start_y)]})
+        route._shove_kicad_drc, base._board = laid, crowded
+        try:
+            n, _log, same, _p = base._stage(tmp, r=r, dru=dru)
+        finally:
+            route._shove_kicad_drc, base._board = real, board
+        check(n == 0 and same, f'{tag}: a finding on new copper is refused')
+
+
+def row10_old_items(tmp):
+    print('10. what stood there before')
+    import route
+    from kicad_parser import parse_kicad_pcb
+
+    def write(name, pieces, extra=''):
+        b = RoutingBoard()
+        b.pad('U1', 5.0, 5.0, 'A')
+        for x1, x2, w, layer, net, uid in pieces:
+            b.seg(x1, 9.0, x2, 9.0, net, w=w, layer=layer, uid=uid)
+        path = os.path.join(tmp, name)
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.write(b.text().replace('  (gr_rect', extra + '  (gr_rect', 1))
+        with contextlib.redirect_stdout(io.StringIO()):
+            return path, parse_kicad_pcb(path)
+    via = ('  (via (at 20 20) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu")%s '
+           '(net 1) (uuid "%s"))\n')
+    bare = ' (remove_unused_layers yes) (keep_end_layers yes)'
+    path, was = write('was.kicad_pcb', [(2.0, 12.0, 0.2, 'F.Cu', 'A', 'cut'),
+                                        (14.0, 16.0, 0.2, 'F.Cu', 'A', 'stay')],
+                      via % ('', 'v-full') + via % (bare, 'v-bare'))
+    _p, now = write('now.kicad_pcb', [
+        (14.0, 16.0, 0.2, 'F.Cu', 'A', 'stay'),
+        (2.0, 5.0, 0.2, 'F.Cu', 'A', 'left'),       # what the cut left
+        (8.0, 12.5, 0.2, 'F.Cu', 'A', 'longer'),
+        (8.0, 11.0, 0.3, 'F.Cu', 'A', 'wider'),
+        (8.0, 11.0, 0.2, 'B.Cu', 'A', 'layer'),
+        (8.0, 11.0, 0.2, 'F.Cu', 'B', 'net')], via % ('', 'v-full'))
+    old = route._shove_old_items(
+        path, now, [s for s in was.segments if s.uuid == 'cut'], [])
+    got = {u for u in ('stay', 'left', 'longer', 'wider', 'layer', 'net',
+                       'v-full', 'v-bare') if u in old}
+    check(got == {'stay', 'left', 'v-full'}, f'old: {sorted(got)}')
+
+
+def row11_fine_row(tmp):
+    print('11. a pad of a fine row, off the raster of the other end')
+    board = base._board
+    # The search starts at the open pad the file names first: either end.
+    for tag, r, dru, w, first in (
+            ('fine', base.FINE, None, base.FINE['track'], 1),
+            ('fine, turned', base.FINE, None, base.FINE['track'], 0),
+            ('coarse', base.COARSE, base.DRU, 0.5, 1),
+            ('coarse, turned', base.COARSE, base.DRU, 0.5, 0)):
+        def row(_r, *_a, _c=r['clearance'], _w=w, _first=first):
+            """Between its neighbours a track of A fits on the centre line of
+            its pad only, 1 um of room at each side."""
+            b = RoutingBoard()
+            x, pitch = 20.0237, 0.1 + _c + _w / 2 + 0.001
+            ends = [('U1', 20.0, 8.0, 'A'), ('U2', x, 22.0, 'A', 0.2, 0.8)]
+            for e in ends if _first else ends[::-1]:
+                b.pad(*e)
+            for k, s in enumerate((-1, 1)):
+                b.pad(f'U{3 + k}', x + s * pitch, 22.0, f'HOLD_{k}', sx=0.2,
+                      sy=3.0)
+            return b.text()
+        base._board = row
+        try:
+            n, log, same, path = base._stage(tmp, r=r, dru=dru)
+        finally:
+            base._board = board
+        check(n == 1 and not same, f'{tag}: closed {n} ({log.strip()[-160:]})')
+        got = base._referee(path)
+        if got is None:
+            print(f'SKIP {tag}: no kicad-cli')
+        else:
+            check(got == (0, []), f'{tag}: kicad-cli DRC (open, errors) {got}')
+
+
 def main():
     rows = (row1_corner, row2_weld, row3_tolerance, row4_round_it, row5_mixed,
-            row6_near, row7_hole, row8_joint)
+            row6_near, row7_hole, row8_joint, row9_masked,
+            row10_old_items, row11_fine_row)
     for n, row in enumerate(rows, 1):
         if not sys.argv[1:] or str(n) in sys.argv[1:]:
             base._in_tmp(row)
