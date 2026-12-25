@@ -183,6 +183,15 @@ class _StaticStampProxy:
         return getattr(self._real, name)
 
 
+_NO_SPANS = np.empty((0, 3), dtype=np.int32)
+
+
+def _drops_tracks(obstacles) -> bool:
+    """True for a map that throws its track rows away, so a stamp need not
+    work them out."""
+    return isinstance(obstacles, (_RungPassStampProxy, _RungViaSink))
+
+
 class _RungPassStampProxy:
     """#1226: the map of a #530 rung sub-build. The sub-build's DYNAMIC via
     cells are what get copied into rung r, but the board edge, cutout and
@@ -717,6 +726,7 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
 
     # Add segments as obstacles (excluding nets we'll route - their stubs added per-net)
     # Use actual segment width for obstacle, and layer-specific width for routing track
+    _tracks_dropped = _drops_tracks(obstacles)
     _seg_cell_batch: Dict[int, list] = {}
     _seg_via_batch: list = []
     # #908: rows that the own-pad lift may later REMOVE must be stamped into
@@ -853,10 +863,11 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
         # (memoized, read-only) cell arrays and stamp once per build below --
         # concatenation preserves the exact row multiset and order, and the
         # batch inserts process rows identically whether split or joined.
-        cells_arr = segment_blocked_spans(
-            seg.start_x, seg.start_y, seg.end_x, seg.end_y,
-            expansion_mm, coord.grid_step)
-        if via_exact is True:
+        cells_arr = (_NO_SPANS if _tracks_dropped and not _lift_nets
+                     else segment_blocked_spans(
+                         seg.start_x, seg.start_y, seg.end_x, seg.end_y,
+                         expansion_mm, coord.grid_step))
+        if via_exact is True and not _tracks_dropped:
             # the map of a search that takes an axis step on its two ends
             # alone (the module's `via_exact`): an end cap off the grid closes
             # both ends of a step that passes inside it, as the via's does
@@ -2517,8 +2528,10 @@ def add_board_edge_obstacles(obstacles: GridObstacleMap, pcb_data: PCBData,
     # self-net-scoped: a foreign net on those cells would short the pad, so it
     # cannot ride the hole, and no edge-parallel corridor is exposed (the reach-
     # exemption disk that let chocofi's row0 hug the edge is gone).
-    layer_exempt = _edge_band_pad_layer_exemption(
-        pcb_data, coord, edge_clearance, layer_list, board_outlines, board_bounds)
+    # (A map that drops its track rows has nothing to exempt.)
+    layer_exempt = ({} if _drops_tracks(obstacles) else _edge_band_pad_layer_exemption(
+        pcb_data, coord, edge_clearance, layer_list, board_outlines, board_bounds,
+        grid_margin=max(track_expand, via_expand) + 5))
 
     if board_outlines:
         # Use polygon-based blocking for non-rectangular boards
@@ -2598,7 +2611,8 @@ def track_edge_point_test(pcb_data: PCBData, config: GridRouteConfig,
 
 
 def _edge_band_pad_layer_exemption(pcb_data, coord: GridCoord, edge_clearance: float,
-                                   layer_list, board_outlines, bounds):
+                                   layer_list, board_outlines, bounds,
+                                   grid_margin: Optional[int] = None):
     """Per-layer cells of an in-band pad's OWN copper that lie ON the board --
     exempt from the board-edge TRACK keep-out (#441). A pad whose copper reaches
     into the edge-clearance band (an edge connector / edge-mounted part) must stay
@@ -2606,7 +2620,12 @@ def _edge_band_pad_layer_exemption(pcb_data, coord: GridCoord, edge_clearance: f
     cell past the actual board edge -- so a foreign net cannot ride the hole (it
     would short the pad) and no edge-parallel corridor is exposed. Returns
     ``{layer_idx: set(packed gx<<32 | gy&0xFFFFFFFF)}``; ``{}`` when no pad reaches
-    the band (the common edge-honoring board)."""
+    the band (the common edge-honoring board).
+
+    ``grid_margin``: how many cells past ``bounds`` the caller stamps. A cell
+    outside that is never looked up, so a pad wholly outside it is skipped: a
+    rescue window's board keeps every footprint of the whole board, and nearly
+    all of them lie past the window's bounds."""
     min_x, min_y, max_x, max_y = bounds
     layer_index = {name: i for i, name in enumerate(layer_list)}
     step = coord.grid_step
@@ -2620,6 +2639,12 @@ def _edge_band_pad_layer_exemption(pcb_data, coord: GridCoord, edge_clearance: f
                 continue
             hx, hy = pad.size_x / 2.0, pad.size_y / 2.0
             half = max(hx, hy)
+            if grid_margin is not None:
+                # any rotation of the copper box, plus the grid rounding
+                reach = math.hypot(hx, hy) + (grid_margin + 2) * step
+                if (pad.global_x + reach < min_x or pad.global_x - reach > max_x or
+                        pad.global_y + reach < min_y or pad.global_y - reach > max_y):
+                    continue
             # Coarse pre-filter: only pads whose copper can reach the band matter.
             if not (pad.global_x - half < min_x + edge_clearance or
                     pad.global_x + half > max_x - edge_clearance or
@@ -3000,6 +3025,45 @@ def _add_polygon_edge_obstacles(obstacles: GridObstacleMap, polygons,
                 obstacles.add_static_blocked_vias_batch(np.column_stack([via_gx, via_gy]))
 
 
+_DRILL_DISC_CACHE: Dict[tuple, np.ndarray] = {}
+_DRILL_DISC_CACHE_MAX = 20000
+
+
+def _drill_disc_cells(hx: float, hy: float, required_dist: float,
+                      grid_step: float) -> np.ndarray:
+    """The cells whose centre lies nearer than ``required_dist`` to the drill
+    centre, (N, 2) int32, read-only and remembered: a rescue rebuilds its map
+    around the same holes for every net and rung.
+
+    Boundary cells resolve OPEN (GRID_TIE_EPS): required_dist is often an exact
+    multiple of grid_step (drill 0.4 + via 0.2 + clearance 0.3 = 0.6 = 6 x a
+    0.1 grid), which put cell centres exactly on the disc edge and made the
+    blocked set depend on the hole's board position (measured: 8 different
+    sets for one hole)."""
+    key = (hx, hy, required_dist, grid_step)
+    cells = _DRILL_DISC_CACHE.get(key)
+    if cells is not None:
+        return cells
+    coord = GridCoord(grid_step)
+    req_sq = (required_dist - GRID_TIE_EPS) ** 2
+    gx, gy = coord.to_grid(hx, hy)
+    expand = coord.to_grid_dist_safe(required_dist) + 1  # ceil + 1-cell bbox margin
+    # #546: vectorized disc (was a Python double loop per drill). Same
+    # cell-center-in-mm test, same per-drill cell multiset.
+    exs = np.arange(gx - expand, gx + expand + 1, dtype=np.int64)
+    eys = np.arange(gy - expand, gy + expand + 1, dtype=np.int64)
+    dx = exs.astype(np.float64) * grid_step - hx
+    dy = eys.astype(np.float64) * grid_step - hy
+    mask = (dx * dx)[:, np.newaxis] + (dy * dy)[np.newaxis, :] < req_sq
+    ii, jj = np.nonzero(mask)
+    cells = np.column_stack([exs[ii], eys[jj]]).astype(np.int32)
+    cells.setflags(write=False)
+    if len(_DRILL_DISC_CACHE) >= _DRILL_DISC_CACHE_MAX:
+        _DRILL_DISC_CACHE.clear()
+    _DRILL_DISC_CACHE[key] = cells
+    return cells
+
+
 def block_via_cells_near_drills(obstacles: GridObstacleMap,
                                  drill_holes, via_drill: float,
                                  hole_to_hole_clearance: float, grid_step: float):
@@ -3026,29 +3090,13 @@ def block_via_cells_near_drills(obstacles: GridObstacleMap,
     """
     if hole_to_hole_clearance <= 0:
         return
-    coord = GridCoord(grid_step)
     chunks = []
     for hx, hy, drill_dia in drill_holes:
         # Required center-to-center distance = drill/2 + via_drill/2 + clearance.
         required_dist = drill_dia / 2.0 + via_drill / 2.0 + hole_to_hole_clearance
-        # Boundary cells resolve OPEN (GRID_TIE_EPS): required_dist is often an
-        # exact multiple of grid_step (drill 0.4 + via 0.2 + clearance 0.3 = 0.6
-        # = 6 x a 0.1 grid), which put cell centres exactly on the disc edge and
-        # made the blocked set depend on the hole's board position (measured: 8
-        # different sets for one hole).
-        req_sq = (required_dist - GRID_TIE_EPS) ** 2
-        gx, gy = coord.to_grid(hx, hy)
-        expand = coord.to_grid_dist_safe(required_dist) + 1  # ceil + 1-cell bbox margin
-        # #546: vectorized disc (was a Python double loop per drill). Same
-        # cell-center-in-mm test, same per-drill cell multiset.
-        exs = np.arange(gx - expand, gx + expand + 1, dtype=np.int64)
-        eys = np.arange(gy - expand, gy + expand + 1, dtype=np.int64)
-        dx = exs.astype(np.float64) * grid_step - hx
-        dy = eys.astype(np.float64) * grid_step - hy
-        mask = (dx * dx)[:, np.newaxis] + (dy * dy)[np.newaxis, :] < req_sq
-        ii, jj = np.nonzero(mask)
-        if ii.size:
-            chunks.append(np.column_stack([exs[ii], eys[jj]]).astype(np.int32))
+        cells = _drill_disc_cells(hx, hy, required_dist, grid_step)
+        if len(cells):
+            chunks.append(cells)
     if chunks:
         obstacles.add_blocked_vias_batch(np.vstack(chunks))
 
@@ -3084,26 +3132,15 @@ def block_track_cells_near_drills(obstacles: GridObstacleMap, drill_holes,
     a hole off the grid also closes both ends of an axis step that passes inside
     its disc (routing_utils.capsule_axis_gap_cells).
     """
-    if clearance < 0 or not layer_idxs:
+    if clearance < 0 or not layer_idxs or _drops_tracks(obstacles):
         return
-    coord = GridCoord(grid_step)
     chunks = []
     for hx, hy, drill_dia in drill_holes:
         # A track centerline must stay this far from the real drill centre.
         required_dist = drill_dia / 2.0 + track_width / 2.0 + clearance
-        req_sq = (required_dist - GRID_TIE_EPS) ** 2   # tie -> OPEN, see above
-        gx, gy = coord.to_grid(hx, hy)
-        expand = coord.to_grid_dist_safe(required_dist) + 1  # ceil + 1-cell bbox margin
-        # #546: vectorized disc (was a Python double loop per drill). Same
-        # cell-center-in-mm test, same per-drill cell multiset.
-        exs = np.arange(gx - expand, gx + expand + 1, dtype=np.int64)
-        eys = np.arange(gy - expand, gy + expand + 1, dtype=np.int64)
-        dx = exs.astype(np.float64) * grid_step - hx
-        dy = eys.astype(np.float64) * grid_step - hy
-        mask = (dx * dx)[:, np.newaxis] + (dy * dy)[np.newaxis, :] < req_sq
-        ii, jj = np.nonzero(mask)
-        if ii.size:
-            chunks.append(np.column_stack([exs[ii], eys[jj]]).astype(np.int32))
+        cells = _drill_disc_cells(hx, hy, required_dist, grid_step)
+        if len(cells):
+            chunks.append(cells)
         if axis_steps:
             _gap = capsule_axis_gap_cells(hx, hy, hx, hy, required_dist, grid_step)
             if len(_gap):
@@ -6064,7 +6101,7 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
                             blocked_cells[li].update(zip(gxs.tolist(), gys.tolist()))
 
         for poly in pad_polys:
-            for (g_clr, g_ex), g_idxs in (() if isinstance(obstacles, _RungViaSink)   # #1226
+            for (g_clr, g_ex), g_idxs in (() if _drops_tracks(obstacles)   # #1226
                                           else clr_groups.items()):
                 _emit(poly, g_clr + g_ex,
                       via_pass=False, layer_idxs=g_idxs)
@@ -6096,7 +6133,7 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
     # exact cell set of iter_pad_blocked_cells (verified bit-identical). The
     # rare skip_cell path (per-cell Python predicate, used for connector
     # exemptions) filters the array with the same predicate.
-    for (g_clr, g_ex), g_idxs in (() if isinstance(obstacles, _RungViaSink)   # #1226: vias only
+    for (g_clr, g_ex), g_idxs in (() if _drops_tracks(obstacles)   # #1226: vias only
                                   else _clr_groups(expanded_layers).items()):
         cells = pad_blocked_cells_array(gx, gy, half_width, half_height,
                                         g_clr + g_ex,

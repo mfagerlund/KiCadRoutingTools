@@ -268,7 +268,10 @@ def iter_pad_blocked_cells(
 # Relative-offset memo for the pad rasterizer (see docstring below).
 _PAD_OFFSETS_CACHE: Dict[Tuple, "np.ndarray"] = {}
 _PAD_OFFSETS_ROWS = 0
-_PAD_OFFSETS_ROW_CAP = 2_000_000
+# (128 MB. At 2M rows a rescue on a fine grid cleared the whole memo every few
+# window maps and drew the same pads again: 5 draws per distinct pad on
+# rp2350-pico2-bb48.)
+_PAD_OFFSETS_ROW_CAP = 16_000_000
 
 
 def pad_blocked_cells_array(
