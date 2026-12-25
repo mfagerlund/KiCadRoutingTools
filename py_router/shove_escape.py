@@ -1566,6 +1566,18 @@ def _widen(bd, widths):
         o.new = False
 
 
+def nearest_nets(items, net, points):
+    """The nets of those `items` (Seg / Via, not of `net`) that lie nearest to
+    each of `points`."""
+    def gap(o, x, y):
+        if isinstance(o, Via):
+            return math.hypot(o.x - x, o.y - y) - o.size / 2
+        return _pt_seg(x, y, o.x1, o.y1, o.x2, o.y2) - o.w / 2
+    other = [o for o in items if o.net != net]
+    return {min(other, key=lambda o: gap(o, x, y)).net
+            for x, y in points} if other else set()
+
+
 def changes(bd: Board):
     """(removed Segments, removed Vias, new Seg, new Via) against the parsed
     board."""

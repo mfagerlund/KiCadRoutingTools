@@ -1818,6 +1818,11 @@ def _shove_escape_stage(output_file, config, project_from=None,
                         else len(pads) > len(bad.get(i, ()))):
                     blame.add(i)
                     why.append(f"{names.get(i)} worse")
+                    # A pour nobody moved, cut by what the joins laid: theirs
+                    # is the new copper next to each pad it lost.
+                    if i in fills and not any(i in n for n in won.values()):
+                        blame |= _sh.nearest_nets(
+                            new_s + new_v, i, set(pads) - set(bad.get(i, ())))
             for job in won:
                 if job[1:] in bad_a.get(job[0], ()):
                     blame.add(job[0])

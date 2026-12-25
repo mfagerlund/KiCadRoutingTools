@@ -32,7 +32,10 @@ Rows:
     neighbour's only exit until the neighbour goes first and that exit costs;
     clean under fine and coarse rules, and under the coarse ones not closed
     without that round.
-  In rows 2, 3, 11 and 12 kicad-cli's own DRC under the board's project finds nothing
+ 13. past a wide track whose axis is far away, under fine and coarse rules.
+ 14. a pour one join cuts in two: that join is given up, the other one kept,
+     under fine and coarse rules.
+  In rows 2, 3 and 11 to 14 kicad-cli's own DRC under the board's project finds nothing
   open and nothing wrong (skipped, said so, where there is no kicad-cli).
 
     python3 tests/test_shove_escape.py
@@ -71,14 +74,16 @@ DRU = '(version 1)\n(rule wide (condition "A.NetName == \'A\'") ' \
       '(constraint track_width (min 0.5mm)))\n'
 
 
-def _board(r, wall_far=False, vias=False, twice=False, bar=0.0):
+def _board(r, wall_far=False, vias=False, twice=False, bar=0.0,
+           gnd=False):
     """Two layers. HOLD: a held rectangle (x 10..30, y 5..25) on both. A: pads
     at (20, 8) and (20, 22). B: a track right under A's top pad and round it,
     on both layers, so that A has no exit without moving B. With `vias` B runs
     on F.Cu only and A's pads stand so near the rectangle that nothing passes
     behind them: one of the two nets has to change layer. `twice`: the same
     again beside it, with C for A and D for B (2: and once more, E and F).
-    `bar`: held tracks this wide across A's way, on both layers."""
+    `bar`: held tracks this wide across A's way, on both layers. `gnd`: two
+    pads joined by a pour across A's way, on F.Cu."""
     more = int(twice)
     b = RoutingBoard(w=40 + 40 * more, h=30)
     for k in range(more):
@@ -107,6 +112,16 @@ def _board(r, wall_far=False, vias=False, twice=False, bar=0.0):
         if bar:
             b.seg(16.0, 15.0, 19.0, 15.0, 'HOLD_BAR_' + l, w=bar, layer=l,
                   locked=True)
+    if gnd:
+        b.pad('U21', 14.0, 16.0, 'GND', tht=True, sx=1.6, sy=1.6)
+        b.pad('U22', 26.0, 16.0, 'GND', tht=True, sx=1.6, sy=1.6)
+        b.items.append(
+            f'  (zone (net {b.net("GND")}) (net_name "GND") (layer "F.Cu") '
+            f'(uuid "{b._uid()}") (hatch edge 0.5) '
+            f'(connect_pads yes (clearance {r["clearance"]})) '
+            f'(min_thickness 0.25) (fill yes (thermal_gap 0.3) '
+            f'(thermal_bridge_width 0.3)) (polygon (pts (xy 12 13) '
+            f'(xy 28 13) (xy 28 19) (xy 12 19))))')
     return b.text()
 
 
@@ -214,7 +229,7 @@ def _referee(path):
     if not cli:
         return None
     out = path + '.drc.json'
-    subprocess.run([cli, 'pcb', 'drc', '--format', 'json', '--severity-error',
+    subprocess.run([cli, 'pcb', 'drc', '--format', 'json', '--severity-error', '--refill-zones',
                     '-o', out, path], capture_output=True, timeout=120,
                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     with open(out, encoding='utf-8') as fh:
@@ -568,11 +583,39 @@ def row13_wide_track(tmp):
             check(got == (0, []), f'{tag}: kicad-cli DRC (open, errors) {got}')
 
 
+def row14_cut_pour(tmp):
+    """A's way down cuts the pour that joins two GND pads, which nothing else
+    joins; C's way beside it cuts nothing."""
+    print('14. a pour cut by one join')
+    import shove_escape as sh
+    real = sh.nearest_nets
+    for tag, r in (('fine', FINE), ('coarse', COARSE)):
+        b = _board(r, twice=True, gnd=True)
+        sh.nearest_nets = lambda *a: set()             # only the pour to blame
+        try:
+            n, log, same, _p = _stage(tmp, r=r, text=b)
+        finally:
+            sh.nearest_nets = real
+        check(n == 0 and same and 'GND worse' in log and 'board unchanged' in log,
+              f'{tag}: all thrown away with only the pour to blame ({n}, '
+              f'{log.strip()[-160:]})')
+        n, log, same, path = _stage(tmp, r=r, text=b)
+        nets = {s[0] for s in _copper(path)[0]}
+        check(n == 1 and not same and 'again without 1 of 2 pad(s)' in log
+              and 'C' in nets and 'A' not in nets and not _left(tmp),
+              f'{tag}: C kept without A ({n}, {log.strip()[-160:]})')
+        got = _referee(path)
+        if got is None:
+            print(f'SKIP {tag}: no kicad-cli')
+        else:
+            check(got == (1, []), f'{tag}: kicad-cli DRC (open, errors) {got}')
+
+
 def main():
     for row in (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
                 row9_files, row10_settle, row11_order,
-                row12_exit_lane, row13_wide_track):
+                row12_exit_lane, row13_wide_track, row14_cut_pour):
         _in_tmp(row)
     print(f'\n{len(FAILS)} failure(s)')
     return 1 if FAILS else 0
