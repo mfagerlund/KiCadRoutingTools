@@ -2948,11 +2948,12 @@ to make, and runs each step as its own process in `<output>.autoroute/`:
    split, the dominant rail the layer's sheet): a via under each ball joins
    it, where tracks would need ways out of both arrays and across the field
    between them, the room the signals between the arrays need. Signals are kept off
-   the ground planes until the route step's later passes, off the supplies' layer until
+   the ground planes until the route step's second pass, off the supplies' layer until
    the route step (`--plane-layer-cost`, 6.). GND on B.Cu on 2-layer
-   boards, where the pour is an outer layer the signals share. Rails are the nets
-   `list_nets.find_power_nets` names, and nets carrying power pins
-   (`power_in`/`power_out`) of two or more parts that are not a diff pair.
+   boards, where the pour is an outer layer the signals share. A rail poured
+   here is a supply the board file declares, by its name or by power pins of two
+   parts ([what a net is](#what-a-net-is-a-ground-a-supply-a-reference)); one
+   that only its parts tell gets its pour on the finished board (7.).
 2a. **Buses (experimental, with `--bus-step`)**: the default is
    `routing_defaults.BUS_STEP`, which main ships off and the Autorouter tab's
    *Bus step* box reads too. Off, every array is fanned out as in step 3. On,
@@ -2991,12 +2992,10 @@ to make, and runs each step as its own process in `<output>.autoroute/`:
    bus row says so, with the `pip install` line, and the chain runs without
    the step. A board where it finds no bus plans no bus step. Once the step is
    kept, every step after it runs with the bus chain's settings
-   (`awx_settings.CHAIN_ENV`, said as the `bus_chain` decision): the route
-   step plans a run's signal nets together with the vias of the supply pads
-   its routes would strand, the route passes after a rung's first may rip any
-   copper the earlier passes laid from a 3,000,000-iteration budget, and the
-   rescue gives a net in k parts 2(k-1) gap tries -- each an opt-in of the
-   shared router, the settings the bus step's chain is developed and judged
+   (`awx_settings.CHAIN_ENV`, said as the `bus_chain` decision): beside the plan
+   every chain has (6.), a rung's second route pass may rip any
+   copper the first laid, from a 3,000,000-iteration budget -- the
+   settings the bus step's chain is developed and judged
    under (`awx/chain_after_bus.py` runs that same chain on a board a bus step
    already routed). The bus step itself runs without them, and a setting the
    environment already gives is kept as it is.
@@ -3088,34 +3087,42 @@ to make, and runs each step as its own process in `<output>.autoroute/`:
    every other net. Laid first, one at a time, such a member ran along an edge
    connector's finger row just past the fingers' inner ends and sealed their
    only exits.
-6. **Route**: `route.py` over every net, with the poured nets and rails as
-   power nets, each asked the widest width the board asks of it (a recorded
+6. **Route**: `route.py` over every net, **all of them planned together before one
+   is laid** (`awx_settings.CHAIN_PLAN`;
+   [Planning the nets together](configuration.md#planning-the-nets-together)). Laid one after the
+   other, each net takes the way that is best for itself, and the last quarter of
+   them has to change layer at every net that lies across its way; one left open
+   mostly lacks the way another took, and could have it only if several moved at
+   once. Planned, every net has a way beside all the others' before the first is
+   laid: the supplies' first, at their width, then the signals' round them, each
+   found again while it stands on another's ground.
+
+   The grounds and every supply are power nets, each asked the widest width the
+   board asks of it (a recorded
    request, its non-Default class's width, a traced current through the
-   analyze-power-nets table) and at least 0.3 mm (`autoroute.rail_widths`),
-   a finer grid around fine-pitch parts and deeper rip-up on
+   analyze-power-nets table) and at least 0.3 mm (`autoroute.rail_widths`); a finer
+   grid serves fine-pitch parts, deeper rip-up
    congested boards; the members of any pair `route_diff.py` could not couple
    are rippable, so the stubs it left do not block their partners. The first
-   pass keeps signals off the ground planes; up to two further passes on the result
+   pass keeps signals off the ground planes, which take the vias of the grounds' own
+   pads in the same plan; while nets stay open, a second one on
+   its result
    may cross them at 3.0 (`autoroute.PLANE_FALLBACK_COST`), so a plane carries
    only what could not route without it. An inner layer whose pours are supplies'
-   alone is open to these passes at 2.5 (`autoroute.SUPPLY_LAYER_COST`): a track
+   alone is open to both passes at 2.5 (`autoroute.SUPPLY_LAYER_COST`): a track
    cuts that pour, and what it parts from it is joined again by the pass that laid
    it. Shut, it left the signals of a four-layer board its two faces; at that price
    they have a twelfth fewer vias, with as much of their track inside as on the
-   typical designer's board. The fanouts and the pairs step keep off it still. The
-   signals fill that layer, and a net left open may need it empty, for what stands in
-   the net's way to move to: so while nets stay open the step is routed again from the
-   board it started on with that layer a plane as the ground's is (`route_shut`, with
-   passes of its own), and the better board ships (`autoroute.route_rungs`): no board
-   ends with more open nets for the price. After a kept bus step every step
+   typical designer's board. The fanouts and the pairs step keep off it still. After a
+   kept bus step every step
    prices the planes at 3.0, the first pass too (`autoroute.costs_after_bus`):
    the bus step's lanes cross the planes, and it hands on balls whose only way
    out does. The route passes then have the ground planes at 6.0
-   (`autoroute.GROUND_AFTER_BUS_COST`), but for those of `route_shut` and of the
+   (`autoroute.GROUND_AFTER_BUS_COST`), but for those of the
    narrower sizes. While nets stay open, the whole step
    is routed again from the board it started on at each narrower size rung
-   (`route_floor`, with passes of its own), the skill's
-   congestion escalation; a narrower rung ships only when it ranks above the
+   (`route_floor`, two passes again, all layers of planes forbidden to its first), the
+   skill's congestion escalation; a narrower rung ships only when it ranks above the
    best board so far. A rung that would route exactly as the one before it
    is not run (`autoroute.rung_repeats`): with the same track, the rungs
    differ only in their ceiling, which route.py reads as min(class, ceiling),
@@ -3123,7 +3130,13 @@ to make, and runs each step as its own process in `<output>.autoroute/`:
    included, is already at or under both rungs' clearance the narrower rung
    would lay the same copper; its passes are skipped and say why. It repeats
    only when its passes run with the arguments the rung before ran with, but
-   the ceiling. When the board's `.kicad_dru` keeps groups of nets
+   the ceiling. Before another pass, on whichever sizes, the nets still open are
+   asked whether they have a way at all (`ways_on.no_way`, a second or so): on the
+   board the step started from, past only what no pass moves -- pads, keep-outs,
+   the board's edge, locked copper, that of pairs and of nets with a pour -- at
+   the finest sizes any pass runs at. Where none has, no order of routing closes
+   the board, and the passes end; each such net is named with why (`R1.1 at (4.50, 5.00)
+   stands in the no-tracks area of U3`). When the board's `.kicad_dru` keeps groups of nets
    apart (`list_nets.py --route-groups`), each pass is one `route.py` call
    per group, each from the board the one before laid (`route`, `route_g2`,
    ... under the pass's row), its router iterations summed for the effort
@@ -3140,7 +3153,21 @@ to make, and runs each step as its own process in `<output>.autoroute/`:
    poured before with them, nothing else touched (`--max-ripup 0`). The board is
    kept where neither its open nets nor its violations grow. It takes more vias
    than tracks did, as a designer's supplies do.
-8. **The switch nodes** (`autoroute.patch_switch_nodes`, `switch_patches.py`): the
+8. **The stairs taken out** (`autoroute.pull_straight`, `pull_straight.py`): a lane
+   that goes along and aside is drawn in small steps wherever others lie beside
+   it, for it was laid in the room there was and stepped where its neighbour
+   stepped. A straight run and a diagonal are as long, and with every net laid
+   none needs the room any more. The route step's smoothing asks the tracks that
+   step laid, each once; this step asks every signal track, the bus step's lanes
+   among them, again and again until none moves: the outermost lane of a bus has
+   room first, then the next. A way changes for one that is shorter, or as long
+   with fewer corners, clear of all that the router keeps clear of, and never
+   where it would part a pour from a pad of its net. Vias and joints stay, and so
+   does the copper whose shape was asked for: tracks of the board the run was
+   given (`--given`), pairs, matched groups, nets of a declared impedance, nets
+   that keep to a length or skew rule of the board now, nets with a pour. The
+   board is kept where neither its open nets nor its violations grow.
+9. **The switch nodes** (`autoroute.patch_switch_nodes`, `switch_patches.py`): the
    net between a converter and its coil carries the converter's whole current
    and no supply's name. The board has to prove a net to be one
    (`placement.emc_roles.power_switch_nodes`): the chip calls the pin SW, LX, PH
@@ -3162,11 +3189,11 @@ to make, and runs each step as its own process in `<output>.autoroute/`:
    is parted from a pad by it, or left hanging on a thread (read on KiCad's fill of
    the board: without KiCad, no vias). The run names each patch, and each node left
    with the reason.
-9. **The finishing step**, on the board to ship: `route.py --rails-only` draws
+10. **The finishing step**, on the board to ship: `route.py --rails-only` draws
    the power tracks as wide as they fit, and those of the switch nodes and of the
    nets behind their coils, named to it (`--power-nets`). Its grade is on the patches too: where
    the board with both grades worse, the step runs again without them.
-10. **Ground on the other layers** (`autoroute.pour_ground`, `pour_last.py`): a
+11. **Ground on the other layers** (`autoroute.pour_ground`, `pour_last.py`): a
    pour of the ground net on every copper layer that has none, the size of the
    board, beneath the pours there. A pour that stands while a board is routed is
    filled again by every step that asks what it joins; laid when the last track
@@ -3179,6 +3206,10 @@ to make, and runs each step as its own process in `<output>.autoroute/`:
    radio module without a rule area from any other part's free end: draw one
    there. A board poured already
    (`--finish`) keeps its pours as they are.
+
+The bus step locks its lanes, so that no step after it moves them. The board that
+ships has those locks taken off again (`autoroute.unlock_lanes`); a track, via or
+part that was locked on the board the run was given stays locked.
 
 A step that fails is skipped and the chain continues from the last good board.
 
@@ -3213,6 +3244,43 @@ count says `N DRC at relaxed rules (Default 0.2 -> 0.15)`. A `.kicad_dru` rule
 it: the grade carries `ungraded_rules` (how many) and `ungraded_rule_names`,
 and the lines add `; 2 .kicad_dru rule(s) NOT GRADED (...)`. The run's last
 prose line, `AUTOROUTE: shipped <step>: N open, ...`, says both.
+
+### What a net is: a ground, a supply, a reference
+
+One function says it, `list_nets.net_roles` (`{net: (role, why)}`), and every
+step asks it: the plan its power nets and rails, the supplies' step what it
+pours (`poured_supplies.py`), the bus step and the return-via and
+reference-plane checks what no signal is (`list_nets.power_net_evidence`, which
+adds a net the board draws a pour for), and the last lines of a run which
+supply ended narrow. `AUTOROUTE_ANALYSIS` lists each supply with what told it
+(`supplies`).
+
+- **A ground**, by its name (`GND`, `AGND`, `VSS`). On a board that names no net
+  a ground (`Earth`, a cell's minus) it is the net the ground pins of the most
+  parts stand on, by the function each part gives its pins, two parts at least.
+- **A supply**, by its name (`+3V3`, `VDD_CORE`; not `VBUS_EN`), by power pins
+  (`power_in`/`power_out`) of two or more parts, or by its parts: from 6 pads
+  on, a capacitor to a ground and one sign more. The sign is a supply pin, by
+  its type or its function; three more capacitors, or one more where no pin is
+  a signal's; a coil or a ferrite bead to another net; or as many pads as
+  designers pour a supply from (17 on four layers, 10 on six, 6 on eight),
+  below ten of them three on one part. A net with a signal's name of its own is
+  none (`CORE_EN`; `Net-(U1-EN)` is a name KiCad makes of a pin), nor is a leg
+  of a differential pair.
+- **A reference** (`VREF`), by its parts, never by its name: a divider feeds it
+  (a resistor to a ground, one to a net with a capacitor, no other and no
+  coil), or half its pins on chips are reference pins by their function. It
+  carries no current: it is no power net and gets neither a pour nor a supply's
+  width.
+
+At the end a supply that lies in tracks alone and narrower than the chain asked
+of it is named, with its millimetres, for more than a pad neck's length in all
+(the neck at a pad itself is not counted): the finishing step found no room
+there.
+
+```
+AUTOROUTE: supplies with no pour in tracks narrower than asked of them: VCC_AUX 12.5 of 88.7 mm under 0.3 mm
+```
 
 ### Usage
 
@@ -3298,7 +3366,7 @@ follow it (the plugin's Autorouter sub-tab reads nothing else):
 | `AUTOROUTE_PLAN` | after the analysis | the design rules and `rules_why`, planes, parts, pairs, power nets, and `steps`: one `{tag, tool, what, why, optional}` row per step it means to run; an optional row runs only if what comes before calls for it (a later route pass, or the fanout of an array the bus step serves). On a board with a ball array, `bus`: `buses` and `not_taken` (`{src, dest, nets, why}` each), the `arrays` the step serves, its `via`/`drill`, and `missing` (what it lacks, with the install line) or `error` when it cannot run |
 | `AUTOROUTE_STEP` | each step start and end | `state` `running`, then `done` or `failed` (one of each per step run), or `skipped` with its `reason` for a planned step that never ran. An ending carries `seconds`, `rc`, a one-line `result`, the step's own `summary` (each bus's exit, lanes, vias, copper and walled balls, escapes, caps moved, pairs routed, routed/failed/vias), the `cmd` and `log`, a route pass's `grade` (open nets, real DRC) and whether it was `kept`, and on failure `error_tail`, the last lines of its log. A step the plan did not list (a fanout's next rung, a re-fan, the pair re-route) names its planned row as `parent` |
 | `AUTOROUTE_DECISION` | when the chain chooses | `{tag, kept, why}`: the bus step kept or not (with the arrays it `served` and the nets it handed on `protected`), the fanout rung kept, a re-fan or a route pass kept or not, the pair nets ripped or re-routed |
-| `AUTOROUTE_SUMMARY` | last | the shipped step (`final_step`, `final_tag`), `output`, `open`, `open_nets`, `drc`, `drc_items`, what the `drc` count is not (`relaxed_rules`, `ungraded_rules`, `ungraded_rule_names`, #2060), `seconds`; with `error` when nothing shipped |
+| `AUTOROUTE_SUMMARY` | last | the shipped step (`final_step`, `final_tag`), `output`, `open`, `open_nets`, `no_way` (of those, `{net: why}` where no order of routing closes the net), `drc`, `drc_items`, what the `drc` count is not (`relaxed_rules`, `ungraded_rules`, `ungraded_rule_names`, #2060), the tracks at an odd angle (`odd_angle_tracks`), the supplies in tracks narrower than asked of them (`thin_supplies`: `{net: {asked_mm, under_mm, length_mm, narrowest_mm}}`), `seconds`; with `error` when nothing shipped |
 
 `KRT_AUTOROUTE_FAIL_STEPS` (step tags, comma separated) makes those steps run
 a stand-in that exits 3, so a test can drive the failure path on a real board.
@@ -3829,8 +3897,8 @@ python3 py_tools/check_return_vias.py routed.kicad_pcb [--nets GLOB ...] \
   does; default each via's own ground domain (#489).
 
 A signal via is a via on a net that is neither ground (every ground domain) nor
-power (`list_nets.power_net_evidence`: a rail name, power pins on two or more
-parts, or a pour the board draws for the net). The test is
+power (`list_nets.power_net_evidence`: a supply by its name, its pins or its
+parts, `list_nets.net_roles`, or a net the board draws a pour for). The test is
 `return_vias.ReturnViaModel`, the one `route_planes.py --add-gnd-vias` and the
 Planes tab skip a covered via with, so the check and the step cannot disagree.
 The JSON carries `signal_vias`, `uncovered`, `power_vias` (left out),
