@@ -28,7 +28,11 @@ Rows:
  11. the order: a pad that finds no way behind an earlier join is joined first
      in a second round, under fine and coarse rules; an order that leaves no
      fewer pads open is not taken, but the pads it left go first in the next.
-  In rows 2, 3 and 11 kicad-cli's own DRC under the board's project finds nothing
+ 12. a fine row shut in on three sides: the net moved first lies across its
+    neighbour's only exit until the neighbour goes first and that exit costs;
+    clean under fine and coarse rules, and under the coarse ones not closed
+    without that round.
+  In rows 2, 3, 11 and 12 kicad-cli's own DRC under the board's project finds nothing
   open and nothing wrong (skipped, said so, where there is no kicad-cli).
 
     python3 tests/test_shove_escape.py
@@ -102,6 +106,34 @@ def _board(r, wall_far=False, vias=False, twice=False):
     return b.text()
 
 
+def _row_board(r):
+    """A row of three long pads P, Q, A side by side in a held U open at the
+    top, held copper on B.Cu above it, so that each has to run straight up
+    before it can change layer. The tracks of P and Q run to the right over
+    A's way up to its far pad."""
+    k = r['track'] / 0.2                       # everything grows with the rules
+    b = RoutingBoard(w=16 * k, h=16 * k)
+
+    def at(x, y):
+        return (6 + x) * k, (12 + y) * k
+    for i, n in enumerate('PQA'):
+        b.pad(f'U{i + 1}', *at(0.5 * i, 0), n, sx=0.25 * k, sy=1.5 * k)
+    b.pad('U4', *at(6.5, -1.5), 'P', sx=0.6 * k, sy=0.6 * k)
+    b.pad('U5', *at(5, -0.6), 'Q', sx=0.6 * k, sy=0.6 * k)
+    b.pad('U6', *at(1, -8), 'A', sx=0.6 * k, sy=0.6 * k)
+    for n, pts in (('P', [(0, 0), (0, -1.5), (6.5, -1.5)]),
+                   ('Q', [(0.5, 0), (0.5, -1.1), (5, -1.1), (5, -0.6)])):
+        for p, q in zip(pts, pts[1:]):
+            b.seg(*at(*p), *at(*q), n, w=r['track'])
+    for l in ('F.Cu', 'B.Cu'):
+        u = [at(-0.5, -0.7), at(-0.5, 1.2), at(1.5, 1.2), at(1.5, -0.6)]
+        for p, q in zip(u, u[1:]):
+            b.seg(*p, *q, 'HOLD_' + l, w=0.2 * k, layer=l, locked=True)
+    b.seg(*at(-0.5, -1.4), *at(2, -1.4), 'HOLD_B.Cu', w=2 * k, layer='B.Cu',
+          locked=True)
+    return b.text()
+
+
 def _project(r):
     return {'board': {'design_settings': {
         'rules': {'min_clearance': r['clearance'], 'min_track_width': r['track'],
@@ -120,7 +152,7 @@ def _project(r):
 
 
 def _stage(tmp, r=FINE, pol='board', dru=None, wall_far=False,
-           vias=False, negated=(), twice=False):
+           vias=False, negated=(), twice=False, text=None):
     """(nets closed, log, file unchanged, path) of the stage on the board."""
     import route
     from design_rules import install_design_rules
@@ -128,7 +160,7 @@ def _stage(tmp, r=FINE, pol='board', dru=None, wall_far=False,
     from routing_config import GridRouteConfig
     path = os.path.join(tmp, 'b.kicad_pcb')
     with open(path, 'w', encoding='utf-8') as fh:
-        fh.write(_board(r, wall_far, vias, twice))
+        fh.write(text or _board(r, wall_far, vias, twice))
     with open(path[:-4] + '_pro', 'w', encoding='utf-8') as fh:
         json.dump(_project(r), fh)
     if dru:
@@ -482,10 +514,34 @@ def row11_order(tmp):
         sh.close = real
 
 
+def row12_exit_lane(tmp):
+    print('12. the way out of a fine row')
+    import shove_escape as sh
+    real = sh._close
+    sh._close = lambda *a: (real(*a)[0], False)          # the first round only
+    try:
+        n, log, same, _p = _stage(tmp, r=COARSE, text=_row_board(COARSE))
+    finally:
+        sh._close = real
+    check(n == 0 and same and 'Q no path after cuts of P, Q' in log,
+          f'coarse: no way in the order of the cuts ({n}, {log.strip()[-160:]})')
+    for tag, r in (('fine', FINE), ('coarse', COARSE)):
+        n, log, same, path = _stage(tmp, r=r, text=_row_board(r))
+        check(n == 1 and not same and not _left(tmp)
+              and (r is FINE or 'order changed' in log),
+              f'{tag}: closed ({n}, {log.strip()[-160:]})')
+        got = _referee(path)
+        if got is None:
+            print(f'SKIP {tag}: no kicad-cli')
+        else:
+            check(got == (0, []), f'{tag}: kicad-cli DRC (open, errors) {got}')
+
+
 def main():
     for row in (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
-                row9_files, row10_settle, row11_order):
+                row9_files, row10_settle, row11_order,
+                row12_exit_lane):
         _in_tmp(row)
     print(f'\n{len(FAILS)} failure(s)')
     return 1 if FAILS else 0

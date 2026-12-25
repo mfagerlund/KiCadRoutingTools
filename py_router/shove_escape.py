@@ -40,6 +40,7 @@ VIA_MOVE_COST = 40.0       # extra cost per mm over a foreign via
 VIA_HIT_COST = 2.0         # mm per track a new via would push away
 CUT_REACH = 1.2            # mm of a cut net removed each side of a conflict
 KEEP_PIECE = 3.0           # mm, a cut-off middle piece at least this long stays
+LANE_COST = 25.0           # extra cost per mm across a shut-in pad's way out
 MAX_JOINS = 14             # joins in one attempt (the target and its victims)
 MAX_TRIES = 8              # attempts for one open connection
 MARGIN = 4.0               # mm round the two ends that is searched
@@ -171,6 +172,8 @@ class Board:
         self.pcb, self.rules = pcb, rules
         self.layers = list(pcb.board_info.copper_layers)
         self.avoid = []           # Seg/Via a net may not be laid on again
+        self.lanes = []           # ways out of pads others pay to cross (_lane)
+        self.stuck = []           # the pads of the last join without a way
         self.li = {n: i for i, n in enumerate(self.layers)}
         self.pours = pour_islands or {}
         hold = hold or set()
@@ -632,6 +635,18 @@ def _maps(bd: Board, net, win: _Win, walls):
                 t[d < o.size / 2] += VIA_MOVE_COST
             v[d < max(nv, nh)] += 2 * VIA_HIT_COST
             v[d < o.size / 2 + vr] += 3 * VIA_HIT_COST
+    for n, x1, y1, x2, y2, on in bd.lanes:   # the way out of a shut-in pad
+        if n == net:
+            continue
+        for l in on:
+            nt = R.track(n) / 2 + R.clear(net, n, l)
+            sl = win.slab(min(x1, x2) - nt - vr, min(y1, y2) - nt - vr,
+                          max(x1, x2) + nt + vr, max(y1, y2) + nt + vr)
+            if sl is None:
+                continue
+            d = win.dist_seg(sl, x1, y1, x2, y2)
+            T[l][sl][d < nt + hw - S] += LANE_COST
+            V[sl][d < nt + vr - S] += LANE_COST * vr
     shut_t, shut_v = _fixed_map(bd, net, win, hw, vr, dr, S)
     T[shut_t] = np.inf
     V[shut_v] = np.inf
@@ -793,8 +808,9 @@ def _search_key(bd, net, src, dst, box, walls, pour, at):
     shy = [(o.x, o.y, o.size) if isinstance(o, Via)
            else (o.x1, o.y1, o.x2, o.y2, o.w, o.layer)
            for o in bd.avoid if o.net == net]
+    lanes = [k for k in bd.lanes if k[0] != net]
     h = hashlib.sha1(repr((net, *map(float, box), pour, a and (a.x, a.y),
-                           len(segs), len(vias), pads, shy)).encode())
+                           len(segs), len(vias), pads, shy, lanes)).encode())
     h.update(np.array(segs, float).tobytes())
     h.update(np.array(vias, float).tobytes())
     return h.digest()
@@ -1145,6 +1161,31 @@ def _cut(bd, item, hits):
     return nets
 
 
+def _lane(p):
+    """The way straight out of the pad `p`, both ways along its long side, as
+    (net, x1, y1, x2, y2, layers), or None for a pad about as wide as long."""
+    q = np.array([v for poly in p.polys for v in poly], float)
+    c = q - (p.x, p.y)
+    if len(q) < 3:
+        ax = q[-1] - q[0]
+    else:
+        ax = max((np.subtract(poly[(i + 1) % len(poly)], poly[i])
+                  for poly in p.polys for i in range(len(poly))),
+                 key=lambda e: math.hypot(*e))
+    n = math.hypot(*ax)
+    if n < EPS:
+        return None
+    ax = ax / n
+    along = float(np.abs(c @ ax).max()) + p.r
+    across = float(np.abs(c @ (-ax[1], ax[0])).max()) + p.r
+    if along < 1.5 * across:
+        return None
+    k = along + CUT_REACH
+    return (p.net, *(round(float(v), 6) for v in (
+        p.x - k * ax[0], p.y - k * ax[1], p.x + k * ax[0], p.y + k * ax[1])),
+        tuple(sorted(p.layers)))
+
+
 def _useful(g):
     """A group worth joining: it holds a pad, or enough track to keep."""
     return bool(g['pads']) or sum(s.length() for s in g['segs']) >= KEEP_PIECE
@@ -1227,6 +1268,7 @@ def _join(bd, net, walls, before=None, pads=None, log=None):
                 if path:
                     break
         if not path:
+            bd.stuck = list(a['pads'])
             return None
         laid += _lay(bd, net, path) + _tie(bd, net, path, [a] + rest)
         if pads is not None and not pour and len(live) <= 2:
@@ -1236,7 +1278,36 @@ def _join(bd, net, walls, before=None, pads=None, log=None):
 
 def close(bd: Board, net, pads, name=str, log=print, max_tries=MAX_TRIES):
     """Close the open connection of `net` at `pads` (PadCu objects). True =
-    the board list holds the change; False = it is as it was."""
+    the board list holds the change; False = it is as it was.
+
+    The nets moved out of the way are joined again in the order they were cut,
+    a wall keeping the next try's copper off the place where one found no way.
+    When that ends without a way, the tries start over with the net that found
+    none joined ahead of the others and the way straight out of its pad dear
+    to them (`_lane`): in a fine row the first net back may lie straight across
+    its neighbour's only exit."""
+    for lead in (None, []):
+        try:
+            ok, order = _close(bd, net, pads, name, log, max_tries, lead)
+        finally:
+            bd.lanes = []
+        if ok:
+            return True
+        if not order:
+            break
+    log(f"  Shove escape: {name(net)} at {', '.join(p.ref for p in pads)}: "
+        f"no way found; board unchanged")
+    return False
+
+
+def _close(bd: Board, net, pads, name, log, max_tries, lead):
+    """One round of tries of `close`. `lead`: None = the moved nets are joined
+    in the order they were cut; a list = the nets in it go first, and one that
+    finds no way is put at its head, and the way out of its pad marked, before
+    a wall is tried. (closed, True when
+    a moved net found no way behind another one: the order may matter)."""
+    order = False
+    tried = set()
     start = bd.snapshot()
     walls: List[Tuple[int, float, float, float]] = []
     for attempt in range(max_tries):
@@ -1247,7 +1318,9 @@ def close(bd: Board, net, pads, name=str, log=print, max_tries=MAX_TRIES):
         cut_at: Dict[int, Tuple[float, float]] = {}
         first: Dict[int, dict] = {}      # what held together before any cut
         while queue and fail is None:
-            m, before = queue.pop(0)
+            m, before = queue.pop(min(
+                range(len(queue)), key=lambda i: lead.index(queue[i][0])
+                if queue[i][0] in lead else len(lead)) if lead else 0)
             joins += 1
             if joins > MAX_JOINS:
                 fail = (m, 'too many nets to move')
@@ -1306,8 +1379,9 @@ def close(bd: Board, net, pads, name=str, log=print, max_tries=MAX_TRIES):
             log(f"  Shove escape: {name(net)} closed at "
                 f"{', '.join(p.ref for p in pads)}, moving "
                 f"{', '.join(name(v) for v in moved) or 'nothing'} "
-                f"(attempt {attempt + 1})")
-            return True
+                f"(attempt {attempt + 1}"
+                f"{', order changed' if lead else ''})")
+            return True, order
         bd.restore(start)
         who = fail[0]
         log(f"    shove try {attempt + 1}: {name(who)} {fail[1]}"
@@ -1315,10 +1389,19 @@ def close(bd: Board, net, pads, name=str, log=print, max_tries=MAX_TRIES):
                if moved else ''))
         if who == net or who not in cut_at:
             break
+        if fail[1] == 'no path' and len(moved) > 1:
+            order = True
+            if lead is not None:
+                lead = [who] + [v for v in lead if v != who]
+                for k in map(_lane, bd.stuck):
+                    if k and k not in bd.lanes:
+                        bd.lanes.append(k)
+                state = tuple(lead), len(bd.lanes)
+                if state not in tried:
+                    tried.add(state)
+                    continue
         walls.append((who, *cut_at[who], 0.4 + 0.2 * attempt))
-    log(f"  Shove escape: {name(net)} at {', '.join(p.ref for p in pads)}: "
-        f"no way found; board unchanged")
-    return False
+    return False, order
 
 
 def _family(bd, net):
