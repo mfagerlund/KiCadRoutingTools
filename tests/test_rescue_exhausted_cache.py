@@ -18,6 +18,9 @@ Rows:
      ask is skipped the same way -- the key is the search, never the rules.
   6. the price of lifted routes (_price_lifted, the layer's region cost) is
      part of the search: a map priced differently has another digest.
+  7. a key stays small however long the config's text is (it is kept for the
+     rest of the run: the text itself is 13 MB and up on a board with many
+     keep-outs), and two long configs one character apart still differ.
 
     python3 tests/test_rescue_exhausted_cache.py
 """
@@ -157,6 +160,16 @@ def main():
     priced.append(m.content_digest())
     print('6. the same map with a cell priced 0, 500, 900 and on the other layer')
     check(len(set(priced)) == 4, 'each price and layer has its own digest')
+
+    def key(text):
+        cfg = _cfg()
+        cfg.note = text              # (any attribute is part of the key)
+        return net_rescue._exhausted_key(1, cfg, [(0, 0, 0)], [(1, 0, 0)], None)
+    k1, k2, k3 = key('x' * 2_000_000), key('x' * 2_000_000), key('x' * 1_999_999 + 'y')
+    size = len(repr(k1))
+    print(f'7. a config of 2 MB of text: key {size} characters')
+    check(size < 2000, 'the key does not hold the config text')
+    check(k1 == k2 and k1 != k3, 'equal configs share a key, one character apart do not')
 
     print('ALL PASS' if not FAILS else f'{len(FAILS)} FAIL(S)')
     return 1 if FAILS else 0

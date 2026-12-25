@@ -54,6 +54,7 @@ Design constraints (#331/#371 review):
 
 import env_knobs
 import contextlib
+import hashlib
 import math
 import os
 import collections as _c
@@ -1157,7 +1158,11 @@ def _exhausted_key(net_id, cfg, src, tgt, bounds):
         # (opt-in, #2244: the cache is part of the --escalation board passes)
         return None
     try:
-        c = repr(sorted(vars(cfg).items(), key=lambda kv: kv[0]))
+        # (a digest, not the text: the key is kept for the rest of the run, and
+        # the text runs to tens of MB on a board with many keep-outs)
+        c = hashlib.sha256(
+            repr(sorted(vars(cfg).items(), key=lambda kv: kv[0]))
+            .encode('utf-8', 'surrogatepass')).digest()
         # the escalation policy steers necks and via shrinks inside the
         # search; a lap sub-run turns it off, so it belongs in the key
         import fab_tiers
