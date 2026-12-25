@@ -1721,6 +1721,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
         the jobs joined one after the other; ends at `most` with no way."""
         bd = _sh.Board(pcb, rules, fills, hold)
         bd.avoid = avoid
+        bd.paths, bd.fixed_maps, bd.reach = known
         won, lost, stuck = {}, [], set()
         for k, job in enumerate(order):
             if len(lost) >= defaults.SHOVE_NOT_CLOSED_BUDGET:
@@ -1776,6 +1777,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
               f"{len({j[0] for j in jobs})} net(s): "
               f"{', '.join(sorted({names[j[0]] for j in jobs}))}")
         before = kbefore = None
+        known = {}, {}, {}      # what the searches found, for all passes
         src = output_file        # the board as it was
 
         def _judge(bd, won):

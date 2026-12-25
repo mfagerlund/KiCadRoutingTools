@@ -19,6 +19,7 @@ route.py under `--escalation board` only (#2244).
 """
 
 import copy
+import hashlib
 import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -252,6 +253,8 @@ class Board:
                                  and k.get('vias_allowed', True))]
         self._boxes()
         self.fixed_maps = {}      # what _fixed_map worked out, by window
+        self.reach = {}           # net -> how far a search looks (_reach)
+        self.paths = {}           # what _search found, by all it read
 
     def _boxes(self):
         """The boxes of the items no search moves, as arrays."""
@@ -738,7 +741,75 @@ def _copper_cells(bd, win, group, T, layer_ok=None):
     return M & np.isfinite(T)
 
 
+def _reach(bd, net):
+    """How far outside its window a search of `net` can meet an item, from
+    the item's copper."""
+    if net not in bd.reach:
+        R = bd.rules
+        bd.reach[net] = 2 * EPS + max(R.track(net), *R.via(net)) + max(
+            [NEAR, R.hole_clearance, R.hole_to_hole]
+            + [R.clear(net, *k) for k in {(o.net, l) for o in bd.segs + bd.vias
+                                          for l in range(len(bd.layers))}])
+    return bd.reach[net]
+
+
+def _search_key(bd, net, src, dst, box, walls, pour, at):
+    """All a search reads that is not fixed for the board, as a digest: the
+    window and its raster, the copper within reach of it in the order the
+    costs are added up, what of it a wall holds, the groups' own copper, and
+    where the net's copper was refused before."""
+    m = _reach(bd, net)
+    x0, y0, x1, y1 = box[0] - m, box[1] - m, box[2] + m, box[3] + m
+    a = at or (src['pads'][0] if src['pads'] else None)
+    side = {id(o): k for k, gs in ((1, dst), (2, [src])) for g in gs
+            for o in g['segs'] + g['vias']}
+    held = defaultdict(list)
+    for n, wx, wy, wr in walls:
+        held[n].append((wx, wy, wr))
+    segs, vias = [], []
+    for o in bd.segs:
+        h = o.w / 2
+        if (o.x1 + h < x0 and o.x2 + h < x0) or \
+                (o.x1 - h > x1 and o.x2 - h > x1) or \
+                (o.y1 + h < y0 and o.y2 + h < y0) or \
+                (o.y1 - h > y1 and o.y2 - h > y1):
+            continue
+        segs.append((o.net, o.x1, o.y1, o.x2, o.y2, o.w, o.layer,
+                     bool(o.locked or o.new) or o.net in held and any(
+                         _pt_seg(wx, wy, o.x1, o.y1, o.x2, o.y2) < wr
+                         for wx, wy, wr in held[o.net]),
+                     side.get(id(o), 0)))
+    for o in bd.vias:
+        h = max(o.size, o.drill) / 2
+        if x0 <= o.x + h and o.x - h <= x1 and y0 <= o.y + h \
+                and o.y - h <= y1:
+            vias.append((o.net, o.x, o.y, o.size, o.drill,
+                         bool(o.locked or o.new) or any(
+                             math.hypot(o.x - wx, o.y - wy) < wr
+                             for wx, wy, wr in held.get(o.net, ())),
+                         side.get(id(o), 0)))
+    pads = [sorted((p.x, p.y, *p.box, *p.layers) for g in gs
+                   for p in g['pads']) for gs in ([src], dst)]
+    shy = [(o.x, o.y, o.size) if isinstance(o, Via)
+           else (o.x1, o.y1, o.x2, o.y2, o.w, o.layer)
+           for o in bd.avoid if o.net == net]
+    h = hashlib.sha1(repr((net, *map(float, box), pour, a and (a.x, a.y),
+                           len(segs), len(vias), pads, shy)).encode())
+    h.update(np.array(segs, float).tobytes())
+    h.update(np.array(vias, float).tobytes())
+    return h.digest()
+
+
 def _search(bd, net, src, dst, box, walls, pour=False, at=None):
+    """_find_path, remembered: the tries of a pad, and the passes and orders
+    of the stage, ask for the same search on the same copper many times."""
+    key = _search_key(bd, net, src, dst, box, walls, pour, at)
+    if key not in bd.paths:
+        bd.paths[key] = _find_path(bd, net, src, dst, box, walls, pour, at)
+    return bd.paths[key]
+
+
+def _find_path(bd, net, src, dst, box, walls, pour=False, at=None):
     """The cheapest path from group `src` to any of the groups `dst` (or,
     `pour`, to a new via on the net's pour) as [('t', layer, [(x, y), ...]),
     ('v', x, y), ...], or None. The raster runs through the centre of the pad
