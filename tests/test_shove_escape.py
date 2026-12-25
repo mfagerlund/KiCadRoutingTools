@@ -71,13 +71,14 @@ DRU = '(version 1)\n(rule wide (condition "A.NetName == \'A\'") ' \
       '(constraint track_width (min 0.5mm)))\n'
 
 
-def _board(r, wall_far=False, vias=False, twice=False):
+def _board(r, wall_far=False, vias=False, twice=False, bar=0.0):
     """Two layers. HOLD: a held rectangle (x 10..30, y 5..25) on both. A: pads
     at (20, 8) and (20, 22). B: a track right under A's top pad and round it,
     on both layers, so that A has no exit without moving B. With `vias` B runs
     on F.Cu only and A's pads stand so near the rectangle that nothing passes
     behind them: one of the two nets has to change layer. `twice`: the same
-    again beside it, with C for A and D for B (2: and once more, E and F)."""
+    again beside it, with C for A and D for B (2: and once more, E and F).
+    `bar`: held tracks this wide across A's way, on both layers."""
     more = int(twice)
     b = RoutingBoard(w=40 + 40 * more, h=30)
     for k in range(more):
@@ -103,6 +104,9 @@ def _board(r, wall_far=False, vias=False, twice=False):
         if wall_far:
             b.ring([(18.0, 20.0), (22.0, 20.0), (22.0, 24.0), (18.0, 24.0)],
                    'HOLD_FAR_' + l, w=0.5, layer=l, locked=True)
+        if bar:
+            b.seg(16.0, 15.0, 19.0, 15.0, 'HOLD_BAR_' + l, w=bar, layer=l,
+                  locked=True)
     return b.text()
 
 
@@ -146,7 +150,7 @@ def _project(r):
         'rule_severities': {'lib_footprint_issues': 'ignore'}}},
         'net_settings': {'classes': [{
             'name': 'Default', 'clearance': r['clearance'],
-            'track_width': r['track'], 'via_diameter': r['via'],
+            'track_width': r.get('own', r['track']), 'via_diameter': r['via'],
             'via_drill': r['drill']}], 'meta': {'version': 4}},
         'meta': {'filename': 'b.kicad_pro', 'version': 3}}
 
@@ -172,7 +176,7 @@ def _stage(tmp, r=FINE, pol='board', dru=None, wall_far=False,
     with contextlib.redirect_stdout(buf):
         from fab_tiers import set_escalation_policy
         set_escalation_policy(pol)
-        cfg = GridRouteConfig(track_width=r['track'], clearance=r['clearance'],
+        cfg = GridRouteConfig(track_width=r.get('own', r['track']), clearance=r['clearance'],
                               via_size=r['via'], via_drill=r['drill'],
                               layers=['F.Cu', 'B.Cu'])
         cfg.hole_to_hole_clearance = 0.25
@@ -537,11 +541,38 @@ def row12_exit_lane(tmp):
             check(got == (0, []), f'{tag}: kicad-cli DRC (open, errors) {got}')
 
 
+def row13_wide_track(tmp):
+    """A hugs the end of a wide held track at the board's minimum width and is
+    then widened towards its class's: only the exact check sees the track,
+    whose axis is far away."""
+    print('13. past a wide track')
+    import shove_escape as sh
+    real = sh.Board.near
+    for tag, r in (('fine', dict(FINE, own=0.4)), ('coarse', dict(COARSE, own=0.8))):
+        text = _board(r, bar=3.03)
+        sh.Board.near = lambda *a: sh.NEAR             # an axis within 1 mm only
+        try:
+            n, log, _same, _p = _stage(tmp, r=r, text=text)
+        finally:
+            sh.Board.near = real
+        check(n == 0 and 'segment-segment' in log,
+              f'{tag}: refused when the exact check looks 1 mm ({n}, '
+              f'{log.strip()[-160:]})')
+        n, log, same, path = _stage(tmp, r=r, text=text)
+        check(n == 1 and not same and not _left(tmp),
+              f'{tag}: closed ({n}, {log.strip()[-160:]})')
+        got = _referee(path)
+        if got is None:
+            print(f'SKIP {tag}: no kicad-cli')
+        else:
+            check(got == (0, []), f'{tag}: kicad-cli DRC (open, errors) {got}')
+
+
 def main():
     for row in (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
                 row9_files, row10_settle, row11_order,
-                row12_exit_lane):
+                row12_exit_lane, row13_wide_track):
         _in_tmp(row)
     print(f'\n{len(FAILS)} failure(s)')
     return 1 if FAILS else 0

@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 EPS = 1e-4                 # mm, slack of every exact comparison (KiCad: 1 nm)
-NEAR = 1.0                 # mm round an item the exact check looks
+NEAR = 1.0                 # mm of clearance the exact check looks for, at least
 STEP = 0.05                # mm, raster
 STEP_FINE = 0.025          # mm, raster of a small window
 FINE_WINDOW = 7.0          # mm, largest side of a window searched at STEP_FINE
@@ -257,6 +257,13 @@ class Board:
         self._boxes()
         self.fixed_maps = {}      # what _fixed_map worked out, by window
         self.reach = {}           # net -> how far a search looks (_reach)
+        self.nears = {}           # net -> how far a conflict's axis lies (near)
+        # half of the widest copper there is or a search can lay
+        self.half = max([s.w for s in self.segs]
+                        + [max(v.size, v.drill) for v in self.vias]
+                        + [rules.track_min, rules.via_size, rules.via_drill]
+                        + list(rules.track_min_of.values())
+                        + [max(v) for v in rules.via_min_of.values()]) / 2
         self.paths = {}           # what _search found, by all it read
 
     def _boxes(self):
@@ -274,10 +281,25 @@ class Board:
     def restore(self, snap):
         self.segs, self.vias = list(snap[0]), list(snap[1])
 
-    def part(self, x0, y0, x1, y1):
-        """This board with only what can conflict with an item inside the
-        box, for many exact checks in one place."""
-        m = NEAR + 2 * EPS
+    def asks(self, net):
+        """The most any rule asks between copper of `net` and other copper."""
+        R = self.rules
+        return max([NEAR, R.hole_clearance, R.hole_to_hole]
+                   + [R.clear(net, *k)
+                      for k in {(o.net, l) for o in self.segs + self.vias
+                                for l in range(len(self.layers))}])
+
+    def near(self, net):
+        """How far from copper of `net` the axis of a track or the centre of a
+        via that conflicts with it can lie. A wide track reaches further."""
+        if net not in self.nears:
+            self.nears[net] = self.asks(net) + self.half
+        return self.nears[net]
+
+    def part(self, net, x0, y0, x1, y1):
+        """This board with only what can conflict with an item of `net` inside
+        the box, for many exact checks in one place."""
+        m = self.near(net) + 2 * EPS
 
         def near(a, b, c, d):
             return c >= x0 - m and a <= x1 + m and d >= y0 - m and b <= y1 + m
@@ -307,7 +329,7 @@ class Board:
             layers = (item.layer,)
         x0, x1 = min(s[0], s[2]) - hw, max(s[0], s[2]) + hw
         y0, y1 = min(s[1], s[3]) - hw, max(s[1], s[3]) + hw
-        pad = NEAR
+        pad = self.near(item.net)
         # (every item of the board passes here, so no call and no min/max)
         net, layer = item.net, None if is_via else item.layer
         xa, xb, ya, yb = x0 - pad, x1 + pad, y0 - pad, y1 + pad
@@ -761,10 +783,8 @@ def _reach(bd, net):
     the item's copper."""
     if net not in bd.reach:
         R = bd.rules
-        bd.reach[net] = 2 * EPS + max(R.track(net), *R.via(net)) + max(
-            [NEAR, R.hole_clearance, R.hole_to_hole]
-            + [R.clear(net, *k) for k in {(o.net, l) for o in bd.segs + bd.vias
-                                          for l in range(len(bd.layers))}])
+        bd.reach[net] = 2 * EPS + max(R.track(net), *R.via(net)) \
+            + bd.asks(net)
     return bd.reach[net]
 
 
@@ -967,7 +987,7 @@ def _refused(bd, net, win, nodes, asked):
             continue
         (_, xi, yi), (_, xj, yj) = at(nodes[i]), at(nodes[j])
         m = max(R.track(net), *R.via(net)) + 3 * win.step
-        here = bd.part(min(xi, xj) - m, min(yi, yj) - m,
+        here = bd.part(net, min(xi, xj) - m, min(yi, yj) - m,
                        max(xi, xj) + m, max(yi, yj) + m)
         for u, v in zip(nodes[i:j], nodes[i + 1:j + 1]):
             if not solid(u, v, here):
