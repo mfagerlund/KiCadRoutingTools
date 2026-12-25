@@ -1816,13 +1816,18 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 # (a pour: by pad, or one joined would hide another lost)
                 if (set(pads) - set(bad.get(i, ())) if i in fills
                         else len(pads) > len(bad.get(i, ()))):
-                    blame.add(i)
                     why.append(f"{names.get(i)} worse")
-                    # A pour nobody moved, cut by what the joins laid: theirs
-                    # is the new copper next to each pad it lost.
-                    if i in fills and not any(i in n for n in won.values()):
-                        blame |= _sh.nearest_nets(
-                            new_s + new_v, i, set(pads) - set(bad.get(i, ())))
+                    # A pour cut by what the joins laid: theirs is the new
+                    # copper next to each pad it lost. Most joins move some
+                    # track of a ground pour, so all who moved it are blamed
+                    # only where that finds nobody, or did not help twice.
+                    near = (_sh.nearest_nets(new_s + new_v, i, set(pads)
+                                             - set(bad.get(i, ())))
+                            if i in fills else set())
+                    moved = any(i in n for n in won.values())
+                    blame |= near
+                    if not near or (moved and _pass >= 2):
+                        blame.add(i)
             for job in won:
                 if job[1:] in bad_a.get(job[0], ()):
                     blame.add(job[0])

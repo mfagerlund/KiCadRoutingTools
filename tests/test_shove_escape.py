@@ -35,7 +35,9 @@ Rows:
  13. past a wide track whose axis is far away, under fine and coarse rules.
  14. a pour one join cuts in two: that join is given up, the other one kept,
      under fine and coarse rules.
-  In rows 2, 3 and 11 to 14 kicad-cli's own DRC under the board's project finds nothing
+ 15. the same where both joins moved a track of the pour's net: only the one
+     whose copper cut it is given up.
+  In rows 2, 3 and 11 to 15 kicad-cli's own DRC under the board's project finds nothing
   open and nothing wrong (skipped, said so, where there is no kicad-cli).
 
     python3 tests/test_shove_escape.py
@@ -611,11 +613,42 @@ def row14_cut_pour(tmp):
             check(got == (1, []), f'{tag}: kicad-cli DRC (open, errors) {got}')
 
 
+def row15_moved_pour(tmp):
+    """Row 14 with GND among the nets both joins moved, as a ground track in
+    the way is on a real board."""
+    print('15. a pour both joins moved, cut by one')
+    import shove_escape as sh
+    real = sh.close
+
+    def close(bd, i, pads, *a, **k):
+        ok = real(bd, i, pads, *a, **k)
+        bd.moved = list(bd.moved) + [n for n, o in bd.pcb.nets.items()
+                                     if o.name == 'GND']
+        return ok
+    for tag, r in (('fine', FINE), ('coarse', COARSE)):
+        sh.close = close
+        try:
+            n, log, same, path = _stage(tmp, r=r,
+                                        text=_board(r, twice=True, gnd=True))
+        finally:
+            sh.close = real
+        nets = {s[0] for s in _copper(path)[0]}
+        check(n == 1 and not same and 'again without 1 of 2 pad(s)' in log
+              and 'C' in nets and 'A' not in nets and not _left(tmp),
+              f'{tag}: C kept without A ({n}, {log.strip()[-160:]})')
+        got = _referee(path)
+        if got is None:
+            print(f'SKIP {tag}: no kicad-cli')
+        else:
+            check(got == (1, []), f'{tag}: kicad-cli DRC (open, errors) {got}')
+
+
 def main():
     for row in (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
                 row9_files, row10_settle, row11_order,
-                row12_exit_lane, row13_wide_track, row14_cut_pour):
+                row12_exit_lane, row13_wide_track, row14_cut_pour,
+                row15_moved_pour):
         _in_tmp(row)
     print(f'\n{len(FAILS)} failure(s)')
     return 1 if FAILS else 0
