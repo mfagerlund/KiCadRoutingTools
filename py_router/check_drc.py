@@ -6660,19 +6660,15 @@ def copper_keepout_gate(pcb_data, net_keepouts=None):
     plain_boxes = [_ring_box(ko['polygon']) for ko in plain]
     # a part's clearance region (#2071) keeps copper its `clearance` off
     # the ring, as `audit_items` reads it
-    net_boxes = [None if ko.get('layer_ban') else tuple(
+    # (one that bans its whole layer meets every item)
+    net_boxes = [(-np.inf, -np.inf, np.inf, np.inf) if ko.get('layer_ban') else tuple(
         v + (float(ko.get('clearance') or 0.0) * (1 if i > 1 else -1))
         for i, v in enumerate(_ring_box(ko['polygon']))) for ko in netko]
-    # The same boxes as one array, (n, 4): a board can carry hundreds (one per
-    # finger, per clearance region) and the terminal tests ask about one point
-    # at a time, thousands of times a net. A layer ban reaches everywhere.
-    _inf = float('inf')
-    net_boxes = [(-_inf, -_inf, _inf, _inf) if b is None else b
-                 for b in net_boxes]
-    if len(plain_boxes) >= 32:          # fewer: the plain loop is cheaper
-        plain_boxes = np.array(plain_boxes, dtype=np.float64)
-    if len(net_boxes) >= 32:
-        net_boxes = np.array(net_boxes, dtype=np.float64)
+    # Many boxes as an array: the router asks one track after another, tens of
+    # thousands a run, and a row of edge fingers alone is hundreds of
+    # keep-outs. A few are sooner looked at one by one.
+    plain_boxes, net_boxes = (np.array(b, dtype=float) if len(b) > 24 else b
+                              for b in (plain_boxes, net_boxes))
 
     def refuses(segments=(), vias=()):
         segs = [s for s in segments if not getattr(s, 'graphic', False)]
@@ -6686,22 +6682,22 @@ def copper_keepout_gate(pcb_data, net_keepouts=None):
                   for v in vias]
 
         def touched(boxes):
+            """the numbers of the BOXES that an item's box meets, in order"""
             if isinstance(boxes, list):
-                return [any(a0 <= x1 and a1 >= x0 and b0 <= y1 and b1 >= y0
-                            for a0, b0, a1, b1 in items)
-                        for x0, y0, x1, y1 in boxes]
+                return [i for i, (x0, y0, x1, y1) in enumerate(boxes)
+                        if any(a0 <= x1 and a1 >= x0 and b0 <= y1 and b1 >= y0
+                               for a0, b0, a1, b1 in items)]
             hit = np.zeros(len(boxes), dtype=bool)
             for a0, b0, a1, b1 in items:
                 hit |= ((boxes[:, 2] >= a0) & (boxes[:, 0] <= a1)
                         & (boxes[:, 3] >= b0) & (boxes[:, 1] <= b1))
-            return hit
+            return np.flatnonzero(hit).tolist()
 
-        if any(touched(plain_boxes)):
+        if touched(plain_boxes):
             why = keepout_refusal(pcb_data, segs, vias)
             if why:
                 return why
-        near = ([netko[i] for i in np.nonzero(touched(net_boxes))[0]]
-                if netko else [])
+        near = [netko[i] for i in touched(net_boxes)]
         if near:
             from net_keepouts import audit_items
             for ko, kind, item in audit_items(pcb_data, segs, vias, near):
