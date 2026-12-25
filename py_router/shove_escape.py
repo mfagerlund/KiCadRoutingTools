@@ -43,6 +43,7 @@ MAX_JOINS = 14             # joins in one attempt (the target and its victims)
 MAX_TRIES = 8              # attempts for one open connection
 MARGIN = 4.0               # mm round the two ends that is searched
 MAX_NODES = 3_000_000      # raster nodes of one search
+FIXED_MAPS = 32            # windows whose fixed walls are kept
 MAX_REFUSED = 12           # searches again round steps the exact check refuses
 
 
@@ -249,6 +250,16 @@ class Board:
         self.keepouts = [k for k in (info.keepouts or [])
                          if not (k.get('tracks_allowed', True)
                                  and k.get('vias_allowed', True))]
+        self._boxes()
+        self.fixed_maps = {}      # what _fixed_map worked out, by window
+
+    def _boxes(self):
+        """The boxes of the items no search moves, as arrays."""
+        self.pad_box = np.array([p.near for p in self.pads],
+                                float).reshape(-1, 4)
+        self.edge_box = np.array(
+            [(min(e[0], e[2]), min(e[1], e[3]), max(e[0], e[2]),
+              max(e[1], e[3])) for e in self.edges], float).reshape(-1, 4)
 
     # -- transactions -----------------------------------------------------
     def snapshot(self):
@@ -273,6 +284,7 @@ class Board:
         b.edges = [e for e in self.edges
                    if near(min(e[0], e[2]), min(e[1], e[3]),
                            max(e[0], e[2]), max(e[1], e[3]))]
+        b._boxes()
         return b
 
     # -- exact checks -----------------------------------------------------
@@ -290,15 +302,17 @@ class Board:
         x0, x1 = min(s[0], s[2]) - hw, max(s[0], s[2]) + hw
         y0, y1 = min(s[1], s[3]) - hw, max(s[1], s[3]) + hw
         pad = NEAR
-
-        def near(a, b, c, d):
-            return not (c < x0 - pad or a > x1 + pad
-                        or d < y0 - pad or b > y1 + pad)
+        # (every item of the board passes here, so no call and no min/max)
+        net, layer = item.net, None if is_via else item.layer
+        xa, xb, ya, yb = x0 - pad, x1 + pad, y0 - pad, y1 + pad
         for o in self.segs:
-            if o.net == item.net or not (is_via or o.layer == item.layer):
+            a, b = o.x1, o.x2
+            if (a < xa and b < xa) or (a > xb and b > xb):
                 continue
-            if not near(min(o.x1, o.x2), min(o.y1, o.y2),
-                        max(o.x1, o.x2), max(o.y1, o.y2)):
+            a, b = o.y1, o.y2
+            if (a < ya and b < ya) or (a > yb and b > yb):
+                continue
+            if o.net == net or not (is_via or o.layer == layer):
                 continue
             d = _seg_seg(s, (o.x1, o.y1, o.x2, o.y2)) - o.w / 2
             bad = d < hw + R.clear(item.net, o.net, o.layer) - EPS
@@ -307,7 +321,7 @@ class Board:
             if bad:
                 out.append(o)
         for v in self.vias:
-            if v is item or not near(v.x, v.y, v.x, v.y):
+            if v.x < xa or v.x > xb or v.y < ya or v.y > yb or v is item:
                 continue
             d = _pt_seg(v.x, v.y, *s)
             bad = False
@@ -326,9 +340,7 @@ class Board:
                 out.append(v)
         if movable_only:
             return out
-        for p in self.pads:
-            if not near(*p.near):
-                continue
+        for p in _in_box(self.pads, self.pad_box, xa, ya, xb, yb):
             on = [l for l in layers if l in p.layers]
             if p.net != item.net or p.net == 0:
                 if on:
@@ -348,10 +360,8 @@ class Board:
                     p.hole[0] - item.x, p.hole[1] - item.y) - p.hole[2] \
                     - item.drill / 2 < R.hole_to_hole - EPS:
                 out.append(None)
-        for e in self.edges:
-            if near(min(e[0], e[2]), min(e[1], e[3]),
-                    max(e[0], e[2]), max(e[1], e[3])) and \
-                    _seg_seg(s, e) - hw < R.edge_clearance - EPS:
+        for e in _in_box(self.edges, self.edge_box, xa, ya, xb, yb):
+            if _seg_seg(s, e) - hw < R.edge_clearance - EPS:
                 out.append(None)
         for k in self.keepouts:
             if k.get('vias_allowed' if is_via else 'tracks_allowed', True):
@@ -420,6 +430,13 @@ class Board:
                         _inside_np(x, y, poly):
                     return True
         return False
+
+
+def _in_box(items, boxes, x0, y0, x1, y1):
+    """Those of `items` whose box meets the given one, in their order."""
+    k = np.nonzero((boxes[:, 2] >= x0) & (boxes[:, 0] <= x1)
+                   & (boxes[:, 3] >= y0) & (boxes[:, 1] <= y1))[0]
+    return [items[i] for i in k.tolist()]
 
 
 def _inside_np(x, y, poly):
@@ -495,17 +512,15 @@ class _Win:
         """Even-odd inside test of the slab's cells, by scanline."""
         P = np.asarray(poly, float)
         X, Y = self.xs[sl[1]], self.ys[sl[0]]
-        out = np.zeros((len(Y), len(X)), bool)
         x1, y1 = P[:, 0], P[:, 1]
         x2, y2 = np.roll(x1, -1), np.roll(y1, -1)
-        for r, y in enumerate(Y):
-            m = (y1 > y) != (y2 > y)
-            if not m.any():
-                continue
-            xc = np.sort((x2[m] - x1[m]) * (y - y1[m]) / (y2[m] - y1[m])
-                         + x1[m])
-            out[r] = np.searchsorted(xc, X, side='right') % 2 == 1
-        return out
+        # Every crossing of an edge with a row flips the cells from it on.
+        r, k = np.nonzero((y1 > Y[:, None]) != (y2 > Y[:, None]))
+        xc = (x2[k] - x1[k]) * (Y[r] - y1[k]) / (y2[k] - y1[k]) + x1[k]
+        nx = len(X) + 1
+        flip = np.bincount(r * nx + np.searchsorted(X, xc, side='left'),
+                           minlength=len(Y) * nx).reshape(len(Y), nx)
+        return np.cumsum(flip, axis=1)[:, :-1] % 2 == 1
 
     def dist_polys(self, sl, polys):
         best = None
@@ -552,11 +567,15 @@ def _maps(bd: Board, net, win: _Win, walls):
     def seg_walled(o):
         return any(o.net == n and _pt_seg(wx, wy, o.x1, o.y1, o.x2, o.y2) < wr
                    for n, wx, wy, wr in walls)
+    # (every item of the board is asked for its reach here: remembered)
+    clear, clear_all = {}, {}
     for o in bd.segs:
         if o.net == net:
             continue
         ohw = o.w / 2
-        c = R.clear(net, o.net, o.layer)
+        c = clear.get((o.net, o.layer))
+        if c is None:
+            c = clear[o.net, o.layer] = R.clear(net, o.net, o.layer)
         nt = ohw + c + hw - S
         nv = ohw + max(c + vr, R.hole_clearance + dr) - S
         m = max(nt, nv)
@@ -581,7 +600,10 @@ def _maps(bd: Board, net, win: _Win, walls):
             v[d < ohw + vr] += VIA_HIT_COST
     for o in bd.vias:
         same = o.net == net
-        c = max(R.clear(net, o.net, l) for l in range(nl))
+        c = clear_all.get(o.net)
+        if c is None:
+            c = clear_all[o.net] = max(R.clear(net, o.net, l)
+                                       for l in range(nl))
         nt = max(o.size / 2 + c, o.drill / 2 + R.hole_clearance) + hw - S
         nv = max(o.size / 2 + c + vr, o.drill / 2 + R.hole_clearance + vr,
                  o.size / 2 + R.hole_clearance + dr) - S
@@ -607,6 +629,23 @@ def _maps(bd: Board, net, win: _Win, walls):
                 t[d < o.size / 2] += VIA_MOVE_COST
             v[d < max(nv, nh)] += 2 * VIA_HIT_COST
             v[d < o.size / 2 + vr] += 3 * VIA_HIT_COST
+    shut_t, shut_v = _fixed_map(bd, net, win, hw, vr, dr, S)
+    T[shut_t] = np.inf
+    V[shut_v] = np.inf
+    return T, V
+
+
+def _fixed_map(bd, net, win, hw, vr, dr, S):
+    """(T, V) as masks: the cells pads, holes, the board edge and keep-outs
+    forbid a track of `net` per layer and a via. Nothing a search does moves
+    them and the tries of one pad ask for the same window again, so the last
+    ones are kept."""
+    key = (net, win.step, win.x0, win.y0, win.nx, win.ny)
+    if key in bd.fixed_maps:
+        return bd.fixed_maps[key]
+    R, nl = bd.rules, len(bd.layers)
+    T = np.zeros((nl, win.ny, win.nx), bool)
+    V = np.zeros((win.ny, win.nx), bool)
     for p in bd.pads:
         same = p.net == net and p.net != 0
         c = max(p.clear, max((R.clear(net, p.net, l) for l in p.layers),
@@ -619,12 +658,12 @@ def _maps(bd: Board, net, win: _Win, walls):
             v = V[sl]
             if same:
                 if not p.hole:
-                    v[d < vr - S] = np.inf
+                    v[d < vr - S] = True
             else:
                 d = d - p.slack
                 for l in p.layers:
-                    T[l][sl][d < c + hw - S] = np.inf
-                v[d < max(c + vr, R.hole_clearance + dr) - S] = np.inf
+                    T[l][sl][d < c + hw - S] = True
+                v[d < max(c + vr, R.hole_clearance + dr) - S] = True
         if p.hole:
             hx, hy, hr = p.hole
             m = hr + max(p.hole_t + hw, p.hole_v + vr, R.hole_to_hole + dr)
@@ -632,11 +671,11 @@ def _maps(bd: Board, net, win: _Win, walls):
             if sl is None:
                 continue
             d = win.dist_seg(sl, hx, hy, hx, hy) - hr
-            V[sl][d < dr + R.hole_to_hole - S] = np.inf
+            V[sl][d < dr + R.hole_to_hole - S] = True
             if not same:
                 for l in range(nl):
-                    T[l][sl][d < p.hole_t + hw - S] = np.inf
-                V[sl][d < p.hole_v + vr - S] = np.inf
+                    T[l][sl][d < p.hole_t + hw - S] = True
+                V[sl][d < p.hole_v + vr - S] = True
     full = (slice(0, win.ny), slice(0, win.nx))
     if bd.outer:
         ok = np.zeros((win.ny, win.nx), bool)
@@ -644,8 +683,8 @@ def _maps(bd: Board, net, win: _Win, walls):
             ok |= win.inside(full, r)
         for r in bd.cutouts:
             ok &= ~win.inside(full, r)
-        T[:, ~ok] = np.inf
-        V[~ok] = np.inf
+        T[:, ~ok] = True
+        V[~ok] = True
     for e in bd.edges:
         m = R.edge_clearance + max(vr, hw)
         sl = win.slab(min(e[0], e[2]) - m, min(e[1], e[3]) - m,
@@ -654,8 +693,8 @@ def _maps(bd: Board, net, win: _Win, walls):
             continue
         d = win.dist_seg(sl, *e)
         for l in range(nl):
-            T[l][sl][d < R.edge_clearance + hw - S] = np.inf
-        V[sl][d < R.edge_clearance + vr - S] = np.inf
+            T[l][sl][d < R.edge_clearance + hw - S] = True
+        V[sl][d < R.edge_clearance + vr - S] = True
     for k in bd.keepouts:
         P = np.asarray(k['polygon'], float)
         sl = win.slab(P[:, 0].min() - vr, P[:, 1].min() - vr,
@@ -666,9 +705,12 @@ def _maps(bd: Board, net, win: _Win, walls):
         on = [l for l in range(nl) if bd.layers[l] in k['layers']]
         if not k.get('tracks_allowed', True):
             for l in on:
-                T[l][sl][d < hw] = np.inf
+                T[l][sl][d < hw] = True
         if on and not k.get('vias_allowed', True):
-            V[sl][d < vr] = np.inf
+            V[sl][d < vr] = True
+    while len(bd.fixed_maps) >= FIXED_MAPS:
+        del bd.fixed_maps[next(iter(bd.fixed_maps))]
+    bd.fixed_maps[key] = T, V
     return T, V
 
 
