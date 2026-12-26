@@ -286,82 +286,21 @@ class RoutingDialog(wx.Dialog):
         wx.CallAfter(self._deferred_init)
 
     def _sync_pcb_data_from_board(self):
-        """Sync pcb_data's copper, zones, footprints, paste openings and
-        `sense:` branches from pcbnew's in-memory board.
-
-        This is necessary because pcb_data is parsed from the file on disk,
-        but tracks added during previous routing sessions only exist in pcbnew's
-        memory until the file is saved.
-
-        The tracks and vias are read by the extractor build_pcb_data_from_board
-        uses (kicad_parser.resync_live_copper, #1279), so a step after the
-        first sees what a fresh build sees -- KiCad locks (#521), uuids, arc
-        pieces, via types -- and the `sense:` groups are re-resolved against
-        that copper once pads and zones are current.
+        """Read the live board again, whole, into pcb_data
+        (kicad_parser.refresh_from_board): the tracks laid, the parts moved,
+        turned or flipped and the pours drawn since it was last read are only
+        in pcbnew's memory until the user saves.
         """
-        # Clear connectivity cache since board state is changing
-        self._connectivity_cache = {}
-
+        self._connectivity_cache = {}         # (what was joined is asked anew)
         try:
             import pcbnew
-            from kicad_parser import (pcbnew_layer_maps, resync_live_copper,
-                                      resync_live_paste_apertures,
-                                      resolve_live_sense_branches)
-
+            from kicad_parser import refresh_from_board
             board = pcbnew.GetBoard()
-            if board is None:
-                return
+            if board is not None:
+                refresh_from_board(self.pcb_data, board)
         except Exception as e:
-            print(f"Warning: Could not sync from board: {e}")
-            return
-
-        try:
-            # Replace pcb_data segments and vias with what's in pcbnew
-            resync_live_copper(self.pcb_data, board)
-
-            # Also sync zones - the connectivity check uses pcb_data.zones to
-            # determine which nets are connected via copper pours. Without
-            # this, a freshly-created plane is invisible to "hide connected"
-            # until the GUI reopens. Layers are named as a fresh build names
-            # them (#1279).
-            try:
-                from kicad_parser import _extract_zones_from_pcbnew
-                self.pcb_data.zones = _extract_zones_from_pcbnew(
-                    board, pcbnew.ToMM, pcbnew_layer_maps(board)[2])
-            except Exception as e:
-                print(f"Warning: Error syncing zones from board: {e}")
-
-            # Sync FOOTPRINT and PAD positions too (#362) so a later route step
-            # sees caps where optimize_caps actually moved them, not their
-            # load-time positions. See gui_utils.sync_footprint_positions_from_board.
-            try:
-                from .gui_utils import sync_footprint_positions_from_board
-                sync_footprint_positions_from_board(board, self.pcb_data)
-            except Exception as e:
-                print(f"Warning: Error syncing footprint positions from board: {e}")
-
-            # #962: the paste openings follow the parts just synced, or the
-            # via-in-paste keep-out and Type VII stamping read them where a
-            # moved part used to be.
-            try:
-                resync_live_paste_apertures(self.pcb_data, board)
-            except Exception as e:
-                print(f"Warning: Error syncing paste openings from board "
-                      f"({type(e).__name__}: {e}); via-in-paste checks (#962) "
-                      f"read the openings as they were")
-
-            # #1279: the board's `sense:` groups, against the copper, pads and
-            # zones just read -- a group drawn or edited in this session
-            # counts at the next step.
-            try:
-                resolve_live_sense_branches(self.pcb_data, board)
-            except Exception as e:
-                print(f"Warning: Error resolving sense: groups from board "
-                      f"({type(e).__name__}: {e}); sense branches (#1279) are "
-                      f"not protected this step")
-                self.pcb_data.sense_branches = []
-        except Exception as e:
-            print(f"Warning: Error syncing tracks from board: {e}")
+            print(f"Warning: the board could not be read again "
+                  f"({type(e).__name__}: {e}); this step works on it as last read")
 
     def _create_ui(self):
         """Create the dialog UI with tabs for Configure, Advanced, and Log."""
@@ -4132,71 +4071,24 @@ class RoutingDialog(wx.Dialog):
                     print(f"Warning: could not read keepout zones from board: {e}")
 
             def _stage_live_board():
-                """Temp-save the LIVE board for the finalize's oracle leg.
-
-                Returns a path the engine owns and deletes, or None so the
-                engine falls back to the post-apply oracle. Never raises: the
-                oracle leg is an earner, never a blocker.
+                """A copy of the LIVE board for the finalize's oracle leg
+                (ui_thread.copy_live_board). Returns a path the engine owns
+                and deletes, or None so the engine falls back to the post-apply
+                oracle. Never raises: the oracle leg is an earner, never a
+                blocker.
                 """
                 try:
-                    import tempfile
                     import pcbnew
-                    _b = pcbnew.GetBoard()
-                    if _b is None:
+                    from ui_thread import copy_live_board
+                    board = pcbnew.GetBoard()
+                    if board is None:
                         return None
-                    with tempfile.NamedTemporaryFile(
-                            suffix='.kicad_pcb', delete=False) as _f:
-                        _p = _f.name
-                    # #688: this runs on the ROUTING WORKER thread, and
-                    # SaveBoard is a wx-backed C++ call -- calling it from
-                    # here deadlocked the whole plugin on Windows (py-spy
-                    # caught the worker inside SaveBoard while the UI thread
-                    # sat in ShowModal). save_board_via_ui_thread marshals it
-                    # to the main thread and, if that thread is not pumping,
-                    # times out so we degrade to the post-apply oracle instead
-                    # of hanging the session. #828: the status beside the bool
-                    # says WHICH refusal it was, and this site used to say
-                    # nothing at all -- the one the #688 py-spy dump named.
-                    #
-                    # aSkipSettings (inside the helper): the oracle leg needs
-                    # the copper, not a .kicad_pro. KiCad 10's implicit
-                    # project-settings save merges the pre-migration on-disk
-                    # project JSON with its migrated in-memory view and throws
-                    # on any key whose type changed (KiCad 9 wrote
-                    # sheet_component_classes as [], 10 holds an object) --
-                    # and with no C++ handler above this worker thread, that
-                    # throw aborts ALL of KiCad. Snapshots must always skip
-                    # the settings save.
-                    from .gui_utils import save_board_via_ui_thread_ex
-                    _ok688, _sst688 = save_board_via_ui_thread_ex(_p, _b)
-                    if not _ok688:
+                    path, status = copy_live_board(board)
+                    if path is None:
                         print(f"(plane-finalize oracle: live board not staged "
-                              f"-- {_sst688.why()}; degrading to the "
+                              f"-- {status.why()}; degrading to the "
                               f"post-apply oracle)")
-                        # NamedTemporaryFile already created the file; the
-                        # engine only cleans up paths we hand back, so drop
-                        # it here rather than leaking one temp per run.
-                        try:
-                            os.unlink(_p)
-                        except OSError:
-                            pass
-                        return None
-                    # #627 (audit finding): aSkipSettings above means the
-                    # snapshot carries NO sibling .kicad_pro, so the oracle's
-                    # exact-fill refill of it falls back to pcbnew's STOCK
-                    # rules -- not the clamps this session applied in memory
-                    # via update_live_drc_floors. The GUI then prices its A*
-                    # off a different fill than the CLI does on the same
-                    # copper. gui_utils does this on the FALLBACK oracle path
-                    # already; the PRIMARY staging path (this one, the normal
-                    # case) was missing it.
-                    try:
-                        from kicad_parser import stage_live_project_rules
-                        stage_live_project_rules(_p, _b)
-                    except Exception as _e627:
-                        print(f"(could not stage live project rules for the "
-                              f"plane-finalize oracle: {_e627})")
-                    return _p
+                    return path
                 except Exception as e:
                     print(f"(could not stage the live board for the "
                           f"plane-finalize oracle: {e})")
@@ -4715,6 +4607,13 @@ class RoutingDialog(wx.Dialog):
                               f"plane-finalize oracle")
             except Exception as e:
                 print(f"(plane-finalize oracle skipped: {e})")
+
+        # Teardrops, if the "Add teardrops" checkbox is on: the engine sets
+        # them in the file it writes, and here it writes none. After every via
+        # of this step, the oracle's included.
+        if config.get('add_teardrops'):
+            from .gui_utils import apply_teardrops_to_board
+            apply_teardrops_to_board(board)
 
         # Make the live board's DRC constraints consistent with what we just
         # routed to (issue #160), the GUI counterpart of the CLI's

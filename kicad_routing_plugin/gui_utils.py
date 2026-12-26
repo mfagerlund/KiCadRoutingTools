@@ -46,28 +46,6 @@ def mark_plan_step_produced(owner):
 _LAST_UI_YIELD = 0.0
 
 
-def save_board_via_ui_thread(path, board, timeout_s=None):
-    """Plugin-side alias for :func:`ui_thread.save_board_on_ui_thread` (#688).
-
-    The implementation is ENGINE-side because the engine makes worker-thread
-    pcbnew calls of its own (the live-fill provider in
-    ``kicad_parser.build_pcb_data_from_board``), so the guard cannot live only
-    here. See that module for the py-spy evidence and the reasoning.
-    """
-    return save_board_via_ui_thread_ex(path, board, timeout_s)[0]
-
-
-def save_board_via_ui_thread_ex(path, board, timeout_s=None):
-    """Plugin-side alias for :func:`ui_thread.save_board_on_ui_thread_ex`
-    (#828): ``(ok, SaveStatus)``, so a caller can tell the 120 s expiry
-    (this machine, this moment -- retryable) from a ``SaveBoard`` exception
-    (this board -- it will throw again) instead of one bare ``False``."""
-    from ui_thread import save_board_on_ui_thread_ex, SAVE_BOARD_UI_TIMEOUT_S
-    return save_board_on_ui_thread_ex(
-        path, board,
-        SAVE_BOARD_UI_TIMEOUT_S if timeout_s is None else timeout_s)
-
-
 def apply_track_mask(track, seg):
     """Give a live track made from `seg` its exposed copper and that opening's
     own margin (Segment.mask_exposed): the GUI twin of the writer's
@@ -789,9 +767,9 @@ def apply_teardrops_to_board(board):
 
     GUI counterpart of the writers' `add_teardrops_to_pads` /
     `add_teardrops_to_vias`: the CLI applies teardrops to the output FILE, while
-    the GUI applies copper straight into pcbnew, so without this the "Add
-    teardrops" checkbox did nothing on the tabs that apply in memory (fanout, and
-    the planes tabs, whose config key was read but never supplied).
+    the GUI applies copper straight into pcbnew, so the "Add teardrops" checkbox
+    does nothing on a tab whose apply does not call this (the Route,
+    Differential, Fanout and Planes tabs do).
 
     Matches the writers' scope -- all pads and all vias, not just the ones this
     run added -- so the two fronts produce the same board. Best-effort; returns
@@ -892,98 +870,6 @@ def live_footprints_by_key(board):
         return dict(zip(disambiguate_references(raw), live))
     except Exception:                                            # noqa: BLE001
         return {}
-
-
-def sync_footprint_positions_from_board(board, pcb_data):
-    """Refresh footprint and pad POSITIONS in pcb_data from the live pcbnew board
-    (#362).
-
-    pcb_data is parsed once when the dialog opens and then reused across plan
-    steps. optimize_caps (and manual edits) relocate footprints on the board via
-    SetPosition, but the cached pcb_data keeps their load-time positions -- so a
-    LATER signal/diff route step routes around where a cap USED to be, and the
-    moved cap's pad then shorts the fresh copper (rp2350: +1V1 vias grazing moved
-    decoupling caps C18/C22/C23/C24).
-
-    Re-reads each footprint's x/y/rotation and its pads' absolute positions.
-    Pad objects are shared with pcb_data.pads_by_net and net.pads, so updating
-    them here updates every view the router consults. Best-effort; never raises.
-    Returns the number of footprints synced (0 on error).
-
-    Pads are matched to pcb_data by ITERATION ORDER, not pad number: a single
-    footprint routinely carries many pads sharing one number (U6 has 11 pads
-    numbered "61" for its GND array, plus 4 blank-numbered pads). Matching by
-    number collapses them all onto the first pad's position, deleting the copper
-    obstacle everywhere else and letting the router short straight through it.
-    build_pcb_data_from_board iterates fp.Pads() once with no skips, so order is
-    a faithful 1:1 map. The position math below mirrors that function's
-    copper-offset fold (#324/#325) so a no-op sync is a true no-op."""
-    try:
-        import math
-        import pcbnew
-        from kicad_parser import disambiguate_references
-        n = 0
-        # Names are resolved for the WHOLE board and zipped on, exactly as
-        # `build_pcb_data_from_board` does (#726). A bare `GetReference()`
-        # lookup was the footprint-level twin of the pad bug this function's
-        # docstring already describes: on a board with two `TP4` blocks both
-        # of them looked up the ONE `TP4` entry, so the second overwrote the
-        # first's pose and the parts moved onto each other in the cached model
-        # -- the same class of silent corruption, one level up.
-        _live = list(board.GetFootprints())
-        _raw = []
-        for _f in _live:
-            _r = _f.GetReference()
-            if not _r:
-                try:
-                    _r = "#" + _f.m_Uuid.AsString()
-                except Exception:
-                    _r = "?"
-            _raw.append(_r)
-        _keys = disambiguate_references(_raw)
-        for bfp, ref in zip(_live, _keys):
-            pd_fp = pcb_data.footprints.get(ref)
-            if pd_fp is None:
-                continue
-            fpos = bfp.GetPosition()
-            pd_fp.x = pcbnew.ToMM(fpos.x)
-            pd_fp.y = pcbnew.ToMM(fpos.y)
-            try:
-                pd_fp.rotation = bfp.GetOrientationDegrees()
-            except Exception:
-                pass
-            bpads = list(bfp.Pads())
-            if len(bpads) != len(pd_fp.pads):
-                # Order alignment can't be trusted if the counts disagree
-                # (should never happen from a live board); skip pads for safety.
-                n += 1
-                continue
-            for pd_pad, bp in zip(pd_fp.pads, bpads):
-                ppos = bp.GetPosition()
-                gx = pcbnew.ToMM(ppos.x)
-                gy = pcbnew.ToMM(ppos.y)
-                # Fold the rotated copper offset into the position, exactly as
-                # build_pcb_data_from_board does, so global_x/global_y stays the
-                # copper center for offset pads.
-                try:
-                    off = bp.GetOffset()
-                    if off.x or off.y:
-                        oa = math.radians(-bp.GetOrientationDegrees())
-                        ox, oy = pcbnew.ToMM(off.x), pcbnew.ToMM(off.y)
-                        gx += ox * math.cos(oa) - oy * math.sin(oa)
-                        gy += ox * math.sin(oa) + oy * math.cos(oa)
-                        if bp.GetDrillSize().x:
-                            pd_pad.hole_x = pcbnew.ToMM(ppos.x)
-                            pd_pad.hole_y = pcbnew.ToMM(ppos.y)
-                except Exception:
-                    pass
-                pd_pad.global_x = gx
-                pd_pad.global_y = gy
-            n += 1
-        return n
-    except Exception as e:
-        print(f"Warning: Error syncing footprint positions from board: {e}")
-        return 0
 
 
 def move_copper_text_off_copper_board(board):
@@ -1987,8 +1873,6 @@ def run_kicad_oracle_on_live_board(board, net_names, *, clearance,
     live board's own rule and vias may land in same-net pads, as before.
     """
     try:
-        import os
-        import tempfile
         import pcbnew
         from kicad_parser import mm_to_iu
         from kicad_oracle import oracle_reconnect, find_kicad_cli
@@ -1999,9 +1883,8 @@ def run_kicad_oracle_on_live_board(board, net_names, *, clearance,
         if not nets:
             return None
         from routing_config import GridRouteConfig
-        # #338: the temp save has no sibling .kicad_pro, so oracle_reconnect
-        # cannot resolve the board's copper-to-edge rule itself -- read it
-        # from the live board's design settings (nm -> mm).
+        # #338: the board's copper-to-edge rule, from the live board's design
+        # settings (nm -> mm).
         try:
             _edge_mm = (board.GetDesignSettings().m_CopperEdgeClearance
                         or 0) / 1e6
@@ -2030,9 +1913,8 @@ def run_kicad_oracle_on_live_board(board, net_names, *, clearance,
             clearance=clearance, track_width=track_width,
             via_size=via_size, via_drill=via_drill, grid_step=grid_step,
             board_edge_clearance=_edge_mm, **_cfg_kw)
-        # #498: the temp save has no sibling .kicad_dru, so the oracle's own
-        # auto-read finds nothing -- install the map explicitly (caller's
-        # resolved map when given, else read the LIVE board's project file).
+        # #498: the per-layer clearances: the caller's resolved map when given,
+        # else the live board's rules file.
         try:
             from kicad_dru import install_layer_clearances
             install_layer_clearances(
@@ -2041,26 +1923,13 @@ def run_kicad_oracle_on_live_board(board, net_names, *, clearance,
                 else None, None)
         except Exception:
             pass
-        with tempfile.NamedTemporaryFile(suffix='.kicad_pcb',
-                                         delete=False) as f:
-            tmp = f.name
-        # aSkipSettings: the implicit settings save aborts KiCad on worker
-        # threads for pre-KiCad-10 projects (uncaught C++ type_error in the
-        # .kicad_pro merge; see _stage_live_board in swig_gui.py). But the
-        # sibling .kicad_pro it used to write carried the session's LIVE
-        # rules to the oracle's exact-fill refill -- project_from below only
-        # stages the on-disk project, which is missing every clamp
-        # update_live_drc_floors applied in memory (#627). Re-author the
-        # sibling from the live board instead, crash-free.
-        # tool_records.save_board keeps the record on the file (#1906)
-        import tool_records
-        tool_records.save_board(pcbnew.SaveBoard, tmp, board,
-                                aSkipSettings=True)
-        try:
-            from kicad_parser import stage_live_project_rules
-            stage_live_project_rules(tmp, board)
-        except Exception:
-            pass
+        # The live board with the session's rules beside it: project_from below
+        # only stages the on-disk project, which is missing every clamp
+        # update_live_drc_floors applied in memory (#627).
+        from ui_thread import copy_live_board, drop_board_copy
+        tmp, _saved = copy_live_board(board)
+        if tmp is None:
+            raise RuntimeError(_saved.why())
         # #490: stage the REAL project's netclasses for the refill, or the
         # exact-fill link source runs at stock rules.
         try:
@@ -2087,13 +1956,7 @@ def run_kicad_oracle_on_live_board(board, net_names, *, clearance,
             net_clearances_by_name=net_clearances_by_name,
             net_widths_by_name=net_widths_by_name,
             net_ids_by_name=_live_ids)
-        from copy_board import SIBLING_EXTS as _sib_exts
-        for _p in (tmp,) + tuple(os.path.splitext(tmp)[0] + _e
-                                 for _e in _sib_exts):
-            try:
-                os.unlink(_p)
-            except OSError:
-                pass
+        drop_board_copy(tmp)
         # #713 item 3: this front never inspected `available`, so an oracle
         # that COULD NOT RUN was byte-for-byte indistinguishable here from one
         # that ran and found everything already connected -- both are an empty

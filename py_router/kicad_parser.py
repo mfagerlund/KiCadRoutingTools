@@ -18,6 +18,7 @@ import os
 import re
 import math
 import json
+import shutil
 import sys
 import routing_defaults as defaults  # fab-floor outline width for 0-stroke copper polys (#337/M2)
 from swig_compat import patch_swig_iterators as _patch_swig_iterators
@@ -486,6 +487,14 @@ class Pad:
     # pad_zone_connection(pad, zone) applies the zone and THT rules. Set by
     # BOTH parse paths.
     zone_connection: Optional[str] = None
+    # How a pour joins this pad by thermal spokes, where the pad has values of
+    # its own: the ring's gap and the spokes' width in mm (None = the zone's),
+    # and the angle in degrees between the first spoke and the pad's own axis
+    # (KiCad's default: 45 for a round pad, 90 for every other; None = that).
+    # Set by BOTH parse paths; plane_fill_model.thermal_relief resolves them.
+    thermal_gap: Optional[float] = None
+    thermal_bridge_width: Optional[float] = None
+    thermal_bridge_angle: Optional[float] = None
     # #1737: the pad's own KiCad uuid ('' when the file gives none). KiCad
     # 10's DRC waives a net-tie contact only when the track's uuid sorts
     # BEFORE its partner pad's (check_drc.kicad_tests_tie_waiver). Set by
@@ -1290,6 +1299,11 @@ class PCBData:
     # match the copper the engine is routing against. Not a file path on
     # purpose: the GUI never needs to save to be priced correctly.
     exact_fill_provider: object = None
+    # Callable returning (path, status) of a temporary copy of the LIVE board
+    # with the rules it is held to beside it (ui_thread.copy_live_board): what
+    # a check hands to KiCad's own tools in the plugin, where the file on disk
+    # is the board as last SAVED. None = the data was read from a file.
+    live_copy_provider: object = None
     # #1187: callable returning the LIVE board's design-settings rules,
     # {rule key: mm} in the .kicad_pro's own keys (min_track_width,
     # min_connection), which the floor readers (fix_kicad_drc_settings.
@@ -6009,6 +6023,7 @@ def extract_footprints_and_pads(content: str, nets: Dict[int, Net],
                 copper_box=copper_box,
                 zone_connection=(zone_connect_from_text(pad_text)
                                  or fp_zone_connection),
+                **thermal_relief_from_text(pad_text, pad_shape, _file_version),
                 uuid=own_uuid_from_text(pad_text),
             )
             # The padstack's copper, layer by layer, and the custom pad's join
@@ -8561,6 +8576,40 @@ def zone_connect_from_pcbnew(item) -> Optional[str]:
         return None
 
 
+_THERMAL_RELIEF_RE = re.compile(
+    r'\((thermal_gap|thermal_bridge_width|thermal_width|thermal_bridge_angle)\s+([-+\d.eE]+)\)')
+
+
+def thermal_relief_from_text(pad_text: str, shape: str, file_version=None) -> dict:
+    """{thermal_gap, thermal_bridge_width, thermal_bridge_angle} of a pad
+    block (Pad's fields of those names): what the pad says itself, and KiCad's
+    own angle where it says none -- 45 degrees for a round pad and, since
+    KiCad 6, for a custom one round its anchor, else 90."""
+    # (a padstack's layers may each have their own: the pad's come first)
+    got = {}
+    for key, value in _THERMAL_RELIEF_RE.findall(pad_text.split('(padstack', 1)[0]):
+        got.setdefault('thermal_bridge_width' if key == 'thermal_width' else key,
+                       float(value))
+    if 'thermal_bridge_angle' not in got:
+        round_anchor = (shape == 'custom'
+                        and re.search(r'\(anchor\s+circle\)', pad_text)
+                        and not (file_version and file_version <= 20211014))
+        got['thermal_bridge_angle'] = 45.0 if shape == 'circle' or round_anchor else 90.0
+    return got
+
+
+def thermal_relief_from_pcbnew(pad, to_mm) -> dict:
+    """The pcbnew twin of thermal_relief_from_text."""
+    try:
+        gap, width = (pad.GetLocalThermalGapOverride(),
+                      pad.GetLocalThermalSpokeWidthOverride())
+        return {'thermal_gap': None if gap is None else to_mm(gap),
+                'thermal_bridge_width': None if width is None else to_mm(width),
+                'thermal_bridge_angle': pad.GetThermalSpokeAngle().AsDegrees()}
+    except (AttributeError, TypeError):
+        return {}
+
+
 def pad_zone_connection(pad, zone) -> str:
     """How `zone` connects to `pad`: 'none', 'thermal' or 'solid' -- KiCad's
     resolution (DRC_ENGINE::EvalZoneConnection): the pad's own override, else
@@ -9206,7 +9255,7 @@ def stage_live_project_rules(board_path: str, board):
     classes, assignments, and every key we do not own survive verbatim),
     then overwrites the design-settings rule floors and the Default net
     class with the live in-memory values -- the only values the GUI mutates
-    mid-session. Serializing plain values cannot re-trigger the KiCad 10
+    mid-session. The board's .kicad_dru is copied beside it. Serializing plain values cannot re-trigger the KiCad 10
     settings-save merge crash. Best-effort: returns the written path, or
     None (callers refill bare, exactly today's behavior).
     """
@@ -9289,6 +9338,11 @@ def stage_live_project_rules(board_path: str, board):
         with open(tmp, 'w', encoding='utf-8') as fh:
             json.dump(proj, fh, indent=2)
         os.replace(tmp, pro)
+        # KiCad fills to the custom rules too, and reads them from the file
+        # beside the board it loads (#1494)
+        src_dru = os.path.splitext(src)[0] + '.kicad_dru' if src else ''
+        if src_dru and os.path.isfile(src_dru):
+            shutil.copyfile(src_dru, os.path.splitext(board_path)[0] + '.kicad_dru')
         return pro
     except Exception:
         return None
@@ -9580,14 +9634,11 @@ def pcbnew_track_copper(board, to_mm=None, get_layer_name=None, owners=None):
     """([Segment], [Via]) for a live pcbnew board's tracks, arcs and vias --
     the ONE reader of live track copper (#1279).
 
-    build_pcb_data_from_board builds its copper with it, and the GUI's
-    pre-route re-sync (resync_live_copper) replaces a dialog's copper with it,
-    so every field the parse paths agree on -- uuid (what a `sense:` group's
-    members resolve against), the KiCad lock (#521), arc pieces chorded like
-    the text parser's, via type (#1268) and protection spec (#489) -- reaches
-    the router whichever way the board was read. The re-sync used to build its
-    own Segment/Via with a subset of the fields and no arcs at all, so a GUI
-    route after the first sync saw no lock, no uuid and no arc copper.
+    build_pcb_data_from_board builds its copper with it, so every field the
+    parse paths agree on -- uuid (what a `sense:` group's members resolve
+    against), the KiCad lock (#521), arc pieces chorded like the text parser's,
+    via type (#1268) and protection spec (#489) -- reaches the router whichever
+    way the board was read.
 
     `owners`, when a dict, is filled with {id(Segment or Via): the pcbnew item
     it was read from} -- every piece of an arc maps to its one PCB_ARC -- for
@@ -9727,9 +9778,7 @@ def pcbnew_live_footprints(board):
     exactly -- which is what lets the two parse paths compute the same
     ordinal independently. That is an empirical fact about one release, not a
     documented contract, so `tests/gui_parity/test_726_parse_path_parity.py`
-    pins it and says what to do if a newer KiCad breaks it. Shared by
-    build_pcb_data_from_board and resync_live_copper, so a graphic's
-    `owner_ref` is the same key on both."""
+    pins it and says what to do if a newer KiCad breaks it."""
     live_fps = list(board.GetFootprints())
     _raw_refs = []
     for _fp in live_fps:
@@ -9760,11 +9809,7 @@ def pcbnew_graphic_copper(board, live_fps, live_keys, get_layer_name, to_mm):
     second hand-written copy that drifts (the tree already carries four
     disagreeing answers to the same question for Edge.Cuts).
 
-    THE one emitter of live graphic copper: build_pcb_data_from_board builds
-    with it, and the GUI's pre-step re-sync (resync_live_copper) re-reads it,
-    so copper art follows a footprint moved in the session (the re-sync used
-    to keep the graphics built when the dialog opened -- a phantom obstacle
-    where the part had been and nothing where its copper is).
+    THE one emitter of live graphic copper, for build_pcb_data_from_board.
     """
     segments = []
     try:
@@ -10780,6 +10825,7 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                 copper_box=copper_box,
                 zone_connection=(zone_connect_from_pcbnew(pad)
                                  or fp_zone_connection),
+                **thermal_relief_from_pcbnew(pad, to_mm),
                 uuid=str(pad.m_Uuid.AsString()),        # #1737
             )
             # Per-layer padstack copper and the custom pad's join outline,
@@ -10843,8 +10889,7 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
               f"moved (#829)")
 
     # --- Extract segments and vias (single pass over tracks) ---
-    # The one extractor (#1279): the GUI's pre-route re-sync reads the live
-    # board's tracks through the same function, so the two never disagree.
+    # The one extractor of live track copper (#1279)
     segments, vias = pcbnew_track_copper(board, to_mm, get_layer_name)
 
     # --- Extract zones ---
@@ -10852,8 +10897,6 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
 
     # --- Extract user-layer guide corridors (issue #7) ---
     # --- Net-tied copper GRAPHICS (#337), footprint copper (#908) ---
-    # One emitter, shared with the GUI's live re-sync (resync_live_copper),
-    # so a footprint moved in the session carries its copper art with it.
     segments.extend(pcbnew_graphic_copper(board, _live_fps, _live_keys,
                                           get_layer_name, to_mm))
 
@@ -10961,8 +11004,8 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
     def _live_fill(_board=board, _memo=_live_fill_memo, _dead=_live_fill_dead):
         import copy as _copy
         import hashlib
-        import tempfile
         from kicad_exact_fill import live_fill_islands, refill_islands_ex
+        from ui_thread import copy_live_board, drop_board_copy
         tmp = None
         # #831: the provider's own account of WHICH fill it returned, read by
         # plane_fragility (`provider.last_status`) so an in-process fallback
@@ -10986,29 +11029,16 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                          'why': f"{_dead['why']} (not retried, #828)",
                          'machine_dependent': False}
                 return live_fill_islands(_board)
-            import pcbnew as _pcbnew
-            fd, tmp = tempfile.mkstemp(suffix='.kicad_pcb')
-            os.close(fd)
-            # aSkipSettings: the implicit settings save aborts KiCad on
-            # pre-KiCad-10 projects (uncaught type_error merging the
-            # pre-migration file with the migrated in-memory settings).
-            # The sibling .kicad_pro that save used to write is what made
-            # the refill run at the session's LIVE rules -- losing it was
-            # #627's GUI-only copper drift (the refill fell back to stock
-            # rules; project_from=tmp resolved nothing). stage_live_
-            # project_rules re-authors it from the live board, crash-free.
-            # #688: this provider is invoked BY THE ENGINE (exact_unconnected,
-            # plane_fragility -- every oracle round), which in the GUI means the
-            # routing WORKER thread. A worker-thread SaveBoard is what deadlocked
-            # the plugin on Windows, so marshal it to the wx main thread; on the
-            # CLI (no wx) the helper calls straight through. A refusal falls
-            # through to the in-process fill below, which is exactly the
-            # documented fallback -- and (#828) the warning names WHICH refusal:
-            # a timeout is this machine not pumping right now (retry next
-            # round), a save exception is this board (never retry).
-            from ui_thread import save_board_on_ui_thread_ex as _save688
-            _ok688, _sst688 = _save688(tmp, _board, label=" live-fill")
-            if not _ok688:
+            # A copy of the live board with the session's rules beside it, and
+            # the board's custom rules: a bare one refills at stock rules
+            # (#627, #1494). The engine asks from the routing WORKER thread, so
+            # the save goes to the wx main thread (#688). A refusal falls
+            # through to the in-process fill below, and the warning names WHICH
+            # one it was (#828): a timeout is this machine not pumping right
+            # now (retry next round), a save exception is this board (never
+            # retry).
+            tmp, _sst688 = copy_live_board(_board, label=" live-fill")
+            if tmp is None:
                 if _sst688.reason == 'save_failed':
                     _dead['why'] = _sst688.why()
                 _warn_live_fill_fallback(f"{_sst688.why()} (#688 guard)")
@@ -11019,16 +11049,14 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                          'why': f"{_sst688.why()} (#688 guard)",
                          'machine_dependent': _sst688.reason == 'timeout'}
                 return live_fill_islands(_board)
-            _pro = stage_live_project_rules(tmp, _board)
+            # The fill depends on the staged rules too: a step boundary can
+            # change the live floors on an unchanged board, and the memo must
+            # miss then.
             _h = hashlib.sha256()
-            with open(tmp, 'rb') as _fh:
-                _h.update(_fh.read())
-            if _pro:
-                # The fill depends on the staged rules too: a step boundary
-                # can change the live floors on an unchanged board, and the
-                # memo must miss then.
-                with open(_pro, 'rb') as _fh:
-                    _h.update(_fh.read())
+            for _p in (tmp, *(os.path.splitext(tmp)[0] + _e for _e in ('.kicad_pro', '.kicad_dru'))):
+                if os.path.isfile(_p):
+                    with open(_p, 'rb') as _fh:
+                        _h.update(_fh.read())
             _key = _h.digest()
             if _key in _memo:
                 # Deep copy on hit: a caller mutating its polygons must not
@@ -11063,13 +11091,12 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
         finally:
             _live_fill.last_status = _acct
             if tmp:
-                for _p in (tmp, os.path.splitext(tmp)[0] + '.kicad_pro',
-                           os.path.splitext(tmp)[0] + '.kicad_prl'):
-                    try:
-                        os.unlink(_p)
-                    except OSError:
-                        pass
+                drop_board_copy(tmp)
         return live_fill_islands(_board)
+
+    def _live_copy(_board=board):
+        from ui_thread import copy_live_board
+        return copy_live_board(_board, label=" live-copy")
 
     # #962: the paste stencil, parity with parse_kicad_pcb. The board setup is
     # read from the LIVE design settings (the file can be stale mid-plan), and
@@ -11113,6 +11140,7 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
         source_path=os.path.abspath(board.GetFileName()) if board.GetFileName() else "",
         # #424: exact-fill consumers read the LIVE board, never a stale file
         exact_fill_provider=_live_fill,
+        live_copy_provider=_live_copy,
         # #1187: the floors the plan lowered live in memory, not in the file
         live_rules_provider=lambda _board=board: _live_design_rules(_board),
         # The board's records, as the session holds them (tool_records)
@@ -11178,25 +11206,6 @@ def _item_uuid(item) -> str:
         return ""
 
 
-#: Per-PCBData memos derived from the copper that a re-sync must drop (#1279).
-#: Most self-invalidate on the copper lists' identity, but not all:
-#: `_protection_map_memo` is not keyed at all (KiCad locks and `sense:` holds
-#: decide it), and `_foreign_via_arr_cache` is keyed on the via count and the
-#: TAIL via only, so a via moved in the editor kept its old position.
-#: `_forced_pad_windows` (check_drc.forced_pad_windows) is not keyed either,
-#: and holds the very part-copper pieces it lifts, which a re-sync replaces.
-#: Dropped like plane_pad_tap's rescue window drops its parent's (#665); each
-#: is rebuilt on first use.
-LIVE_COPPER_MEMOS = (
-    '_protection_map_memo', '_locked_net_ids_memo',
-    '_foreign_seg_arr_cache', '_foreign_seg_arr_trust', '_foreign_seg_arr_fixed',
-    '_foreign_seg_arr_pin',
-    '_foreign_via_arr_cache', '_gopn_cache', '_net_graph_cache',
-    '_pourable_anchor_cache', '_tap_spatial_index_cache', '_attach_pts_memo',
-    '_blockid_geom_memo', '_via_place_fail_memo', '_rescue_base_cache',
-    '_foreign_art_cols_cache', '_forced_pad_windows')
-
-
 def _pcbnew_paste_setup(board, board_info, to_mm) -> None:
     """The live board's paste margin and via-protection setup onto
     `board_info` (#962), KiCad's defaults when pcbnew cannot say."""
@@ -11214,87 +11223,26 @@ def _pcbnew_paste_setup(board, board_info, to_mm) -> None:
         board_info.via_protection_setup = dict(VIA_PROTECTION_SETUP_DEFAULTS)
 
 
-def resync_live_paste_apertures(pcb_data, board) -> None:
-    """Rebuild `pcb_data.paste_apertures` from the live board (#962), as
-    build_pcb_data_from_board builds them: the board's paste setup, then the
-    shared builder over the footprints and the paste graphics.
+def refresh_from_board(pcb_data, board) -> None:
+    """Make `pcb_data` what the live board is NOW, the object staying the same.
 
-    Call it once the footprints and pads are current
-    (gui_utils.sync_footprint_positions_from_board). An opening is a pad's
-    paste grown by its margin, or a paste graphic, so a part moved in the
-    session (optimize_caps, the placement Apply, the user) moves its
-    openings. Kept as built, they stayed where the part had been, and the
-    via-in-paste keep-out (obstacle_map) and Type VII stamping (fab_notes)
-    read them there."""
-    import pcbnew
-    get_layer_name = pcbnew_layer_maps(board)[2]
-    live_fps, _raw, live_keys = pcbnew_live_footprints(board)
-    _pcbnew_paste_setup(board, pcb_data.board_info, pcbnew.ToMM)
-    set_mask_reach(pcb_data.footprints, pcb_data.board_info)
-    pcb_data.paste_apertures = build_paste_apertures(
-        pcb_data.footprints, pcb_data.board_info,
-        _pcbnew_paste_graphics(board, live_fps, live_keys, get_layer_name, pcbnew.ToMM))
-
-
-def resync_live_copper(pcb_data, board) -> None:
-    """Replace `pcb_data`'s tracks and vias with the live board's (#1279).
-
-    The GUI keeps ONE PCBData across steps and re-reads the copper before each
-    (RoutingDialog._sync_pcb_data_from_board), because tracks a step adds live
-    only in pcbnew until the user saves. The copper comes from
-    pcbnew_track_copper -- the extractor build_pcb_data_from_board uses -- so
-    it carries what a fresh build carries: uuids, KiCad locks, arc pieces, via
-    types and protection specs. Copper GRAPHICS (#337/#908, `graphic=True`)
-    are re-read too, through pcbnew_graphic_copper -- the build's own emitter
-    -- after the tracks as a fresh build orders them: a footprint moved in the
-    session (optimize_caps, the placement Apply, the user) carries its tab or
-    antenna with it. Kept as built, they stayed where the part had been: a
-    phantom obstacle there and nothing where the copper is.
-    Every memo derived from the old copper is dropped, and so is the class map
-    a plane step published to the fill model: it belongs to that step's run, as
-    it does on the CLI, where the next step is a fresh process that holds none.
-    Call resolve_live_sense_branches afterwards, once pads and zones are
-    current.
-    """
-    import pcbnew
-    get_layer_name = pcbnew_layer_maps(board)[2]
-    segments, vias = pcbnew_track_copper(board, pcbnew.ToMM, get_layer_name)
-    live_fps, _raw, live_keys = pcbnew_live_footprints(board)
-    pcb_data.segments = segments + pcbnew_graphic_copper(
-        board, live_fps, live_keys, get_layer_name, pcbnew.ToMM)
-    pcb_data.vias = vias
-    # The same PCBData object lives across routing runs; work cached against
-    # its old copper (rescue maps, escape memos) must not answer for the board
-    # the user has edited since.
+    The plugin's tabs all hold the one PCBData its window was opened with, and
+    between two steps tracks are laid, parts are moved, turned or flipped, pours
+    and groups are drawn. So the board is read again, whole, by the build the
+    window itself was opened with: a step after the first sees what a first step
+    on this board would, as on the command line, where every step reads its
+    file. Everything cached on the old state goes with it. Kept are the fill
+    provider, whose memo spares the refill of an unchanged board, and the count
+    of copper changes, with which work kept outside the object is stamped."""
     from pcb_modification import bump_copper_epoch
+    now, had = vars(build_pcb_data_from_board(board)), vars(pcb_data)
+    for k in ('exact_fill_provider', '_copper_epoch'):
+        if had.get(k) is not None:
+            now[k] = had[k]
+    had.update(now)
+    for k in set(had) - set(now):
+        del had[k]
     bump_copper_epoch(pcb_data)
-    # #980: the input-copper mark names the objects just replaced; the next
-    # engine run marks the board it is handed.
-    from rip_up_reroute import forget_input_copper
-    forget_input_copper(pcb_data)
-    from plane_fill_model import set_board_net_clearances
-    set_board_net_clearances(pcb_data, None)
-    for attr in LIVE_COPPER_MEMOS:
-        vars(pcb_data).pop(attr, None)
-
-
-def resolve_live_sense_branches(pcb_data, board) -> None:
-    """Re-resolve `pcb_data.sense_branches` from the live board's `sense:`
-    groups (#1279), the way build_pcb_data_from_board resolves them.
-
-    A group drawn, edited or removed in the session counts at the next step,
-    and the branches hold the CURRENT track objects (resync_live_copper
-    replaced the ones they were resolved against). Pads persist across a
-    re-sync, so their `sense` tags from the last resolution are cleared first;
-    the protection memo is dropped because holds decide it."""
-    from sense_branch import sense_groups_from_board, resolve_sense_branches
-    for pads in pcb_data.pads_by_net.values():
-        for pad in pads:
-            if getattr(pad, 'sense', ''):
-                pad.sense = ''
-    pcb_data.sense_branches = resolve_sense_branches(
-        pcb_data, sense_groups_from_board(board))
-    vars(pcb_data).pop('_protection_map_memo', None)
 
 
 def _global_to_local(fp_x, fp_y, fp_rotation_deg, global_x, global_y):
@@ -12182,6 +12130,10 @@ def compare_pcb_data(from_board: 'PCBData', from_file: 'PCBData', tolerance: flo
                 bzc = getattr(bp, 'zone_connection', None); fzc = getattr(fp, 'zone_connection', None)
                 if bzc != fzc:
                     diffs.append(f"Pad {ref}:{bp.pad_number} zone_connection: board={bzc} file={fzc}")
+                for k in ('thermal_gap', 'thermal_bridge_width', 'thermal_bridge_angle'):
+                    bt, ft = getattr(bp, k, None), getattr(fp, k, None)
+                    if (bt is None) != (ft is None) or bt is not None and not close(bt, ft):
+                        diffs.append(f"Pad {ref}:{bp.pad_number} {k}: board={bt} file={ft}")
                 # Per-layer padstack copper and the join outline: what
                 # connectivity and pad landing read (`pad_on_layer`).
                 blc = getattr(bp, 'layer_copper', None) or {}

@@ -2313,10 +2313,14 @@ def sweep_dead_ends(results, pcb_data: PCBData, scope_net_ids=None,
             # connectivity in the pruner) instead of offering it as a candidate.
             anchor = [s for s in net_segs if id(s) not in routed_seg_ids]
             net_segs = [s for s in net_segs if id(s) in routed_seg_ids]
-        if any(_locked(s) for s in net_segs):
-            # KiCad-locked copper anchors the same way, always (#1261).
-            anchor = anchor + [s for s in net_segs if _locked(s)]
-            net_segs = [s for s in net_segs if not _locked(s)]
+        # KiCad-locked copper anchors the same way, always (#1261), and so do
+        # copper graphics (#337): a drawn coil has a free end, and pruned from
+        # there it took the track that joins it to its net along.
+        immutable = [s for s in net_segs if _locked(s) or getattr(s, 'graphic', False)]
+        if immutable:
+            anchor = anchor + immutable
+            _im = {id(s) for s in immutable}
+            net_segs = [s for s in net_segs if id(s) not in _im]
         kept, removed = _safe_prune_net(net_id, net_segs, vias, pads, zones,
                                         anchor_segments=anchor or None,
                                         zone_credit_validator=_zcv,
@@ -2338,14 +2342,6 @@ def sweep_dead_ends(results, pcb_data: PCBData, scope_net_ids=None,
                 host.start_x, host.start_y = x, y
             else:
                 host.end_x, host.end_y = x, y
-        # Copper graphics (#337) participate in the connectivity ANALYSIS above
-        # (a routed stub may genuinely continue through one) but are immutable
-        # input art: force-keep any the pruner selected (the writer has no
-        # (segment) block to strip anyway).
-        g = [x for x in removed if getattr(x, 'graphic', False)]
-        if g:
-            kept = list(kept) + g
-            removed = [x for x in removed if not getattr(x, 'graphic', False)]
         kept_segs_by_net[net_id] = kept
         for s in removed:
             if id(s) in routed_seg_ids:
@@ -6441,6 +6437,50 @@ def pad_field_is_corridor(footprint, track_width: float, clearance: float,
     return (pitch - pad) < channels * chan
 
 
+def fine_pitch_field_bounds(footprint, isolation: float = 4.0,
+                            min_isolation_mm: float = 1.0):
+    """The fine-pitch field's box: `get_footprint_bounds` over the pads that
+    are part of the field, i.e. without the ISOLATED ones.
+
+    A pad is isolated when its nearest pad lies more than `isolation` x the
+    footprint's median nearest-neighbour spacing away (and more than
+    `min_isolation_mm`): a socket's latch or mounting pad, a shield tab. Over
+    ALL pads the box spans those too -- a SO-DIMM socket's contacts sit at
+    0.6 mm but its latch pads ~19 mm off, so the box covered the 69 x 20 mm
+    under the module, open board where most of its signals run, and every
+    equal-length straightening there was refused (one track kept a 70-leg
+    one-cell staircase 12 mm from the nearest contact).
+
+    Never larger than the all-pads box, and identical to it whenever no pad
+    is isolated (BGAs, QFPs, QFNs and their exposed pad, which lies inside
+    the pin ring either way), so #958's fields are guarded exactly as before.
+    Falls back to the all-pads box when the spacing cannot be measured."""
+    from kicad_parser import get_footprint_bounds
+    pads = list(footprint.pads or [])
+    n = len(pads)
+    full = get_footprint_bounds(footprint, margin=0.0)
+    if n < 4:
+        return full
+    import numpy as np
+    xy = np.array([(q.global_x, q.global_y) for q in pads], dtype=float)
+    nn = np.empty(n)
+    for k in range(0, n, 256):            # chunked: a 2000-ball array stays ~4 MB
+        d2 = ((xy[k:k + 256, None, :] - xy[None, :, :]) ** 2).sum(axis=2)
+        d2[np.arange(d2.shape[0]), np.arange(k, k + d2.shape[0])] = np.inf
+        nn[k:k + 256] = np.sqrt(d2.min(axis=1))
+    spacing = float(np.median(nn))
+    if not (spacing > 0 and math.isfinite(spacing)):
+        return full
+    limit = max(isolation * spacing, min_isolation_mm)
+    kept = [q for q, d in zip(pads, nn) if d <= limit]
+    if len(kept) == n or len(kept) < 4:
+        return full
+    return (min(q.global_x - q.size_x / 2 for q in kept),
+            min(q.global_y - q.size_y / 2 for q in kept),
+            max(q.global_x + q.size_x / 2 for q in kept),
+            max(q.global_y + q.size_y / 2 for q in kept))
+
+
 def _octolinear_bends(A, B, digits=4):
     """Candidate octolinear (45-degree) polylines from A to B: the direct segment
     (when A->B is already octolinear) and the two single-bend L-elbows (diagonal-
@@ -7123,7 +7163,7 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                              skip_net_ids=None,
                              dry_run: bool = False,
                              min_gain: float = 0.01,
-                             max_net_segs: int = 400,
+                             max_net_segs: int = 4000,
                              max_chain_segs: int = 100,
                              to_the_nm: bool = False):
     """Collapse grid-A* staircase micro-jogs into octolinear shortcuts (#536).
@@ -7219,7 +7259,7 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                     _fp, getattr(config, 'track_width', None) or 0.15,
                     clearance):
                 continue
-            _dense_boxes.append(get_footprint_bounds(_fp, margin=0.0))
+            _dense_boxes.append(fine_pitch_field_bounds(_fp))
     except Exception:
         _dense_boxes = []
 
@@ -7384,7 +7424,11 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                             cur_key = vk(*nxt_pt)
                             if cur_key == start_key:
                                 break                     # ring
-                            if not interior(cur_key) or len(chain) >= max_chain_segs:
+                            if not interior(cur_key):
+                                break
+                            if len(chain) >= max_chain_segs:
+                                # #2270: walk the rest of the chain from here.
+                                anchors.append(cur_key)
                                 break
                             nxt = [t for t in gadj[cur_key] if id(t) not in used]
                             if not nxt:
@@ -7994,7 +8038,11 @@ def merge_collinear_segments(results, pcb_data: PCBData, scope_net_ids=None,
                         cur_key = vk(*nxt_pt)
                         if cur_key == start_key:
                             break                     # ring
-                        if not interior(cur_key) or len(chain) >= max_chain_segs:
+                        if not interior(cur_key):
+                            break
+                        if len(chain) >= max_chain_segs:
+                            # #2270: walk the rest of the chain from here.
+                            anchors.append(cur_key)
                             break
                         nxt = [t for t in gadj[cur_key] if id(t) not in used]
                         if not nxt:

@@ -168,7 +168,7 @@ Live-board writeback and records: `test_900_live_class_clearance.py`,
 `test_live_fab_floor_origin.py`, `test_records_survive_save.py`,
 `test_1187_live_web_floor.py`, `test_live_hole_clearance.py`,
 `test_1133_staged_save_widths.py` (all described below), and
-`test_ui_thread_save.py` — `save_board_on_ui_thread` marshals a save from a
+`test_ui_thread_save.py` — `save_board_on_ui_thread_ex` marshals a save from a
 worker thread, and gives up instead of blocking when the UI thread is not
 pumping (#688). `test_2104_copper_text_gui.py` — the Route and Planes tabs'
 real apply take board text off every copper layer to the same layer, knockout
@@ -178,10 +178,9 @@ to run. `test_1556_live_strip_counted.py` — where several tracks lie on one
 span, a strip that lists one of them removes that one alone, in every place the
 plugin takes copper off the board (#1556).
 
-The live model's re-sync between steps: `test_footprint_position_sync.py` and
-`test_1279_sense_branch_live.py` (below), `test_726_gui_sync.py` (both blocks
-of a duplicated reference), `test_962_paste_resync.py` (paste openings move
-with their parts).
+The live board read again between steps: `test_live_board_reread.py` and
+`test_1279_sense_branch_live.py` (below), `test_962_paste_resync.py` (paste
+openings move with their parts).
 
 Text parser vs pcbnew (both parse paths, with pcbnew as the referee where it
 can be): `test_726_parse_path_parity.py` (duplicated references),
@@ -675,9 +674,13 @@ Gates that each lock in one fixed GUI/CLI divergence. Each needs KiCad's
 python and re-execs into it; without one it prints `SKIP:` or exits 2, never a
 pass. Run any directly:
 
-- `test_footprint_position_sync.py` -- `_sync_pcb_data_from_board` refreshes
-  footprint/pad positions after optimize_caps (matched by iteration ORDER, not
-  pad number -- U6 has 11 pads numbered "61"); a no-op sync moves ZERO pads.
+- `test_live_board_reread.py` -- `_sync_pcb_data_from_board` reads the live
+  board whole before each step: with parts moved, turned and flipped and
+  copper and a pour drawn in the session, every field of the dialog's PCBData
+  equals a fresh build, on a board where two blocks share a reference; with
+  nothing changed, nothing changes.
+- `test_apply_widths_alone.py` -- a result that only gives tracks another width
+  (the finishing step's) is a change: the apply step names it and makes it.
 - `test_settings_roundtrip.py` -- save/restore of the dialog's settings dict
   against the REAL headless dialog: the close path (`get_dialog_settings`),
   the reopen path (`restore_dialog_settings`), restore from a LEGACY dict

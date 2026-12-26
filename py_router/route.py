@@ -280,7 +280,8 @@ def _dump_engine_config(engine, cfg):
         # passes None (not callable, would dump as null) while the GUI passes
         # a function (skipped) -- a phantom key diff in the parity harness.
         if k in ('input_file', 'output_file', 'pcb_data',
-                 'progress_callback', 'cancel_check') or callable(v):
+                 'progress_callback', 'cancel_check',
+                 'stage_board_fn') or callable(v):
             continue
         try:
             _json.dumps(v)
@@ -3763,7 +3764,8 @@ def _late_area_edge_split1843(pcb_data, output_file, return_results,
         return 0
 
 
-def _unfinished_net_ids(routed_results, single_ended_nets, terminal_restores=None):
+def _unfinished_net_ids(routed_results, single_ended_nets, terminal_restores=None,
+                        pcb_data=None):
     """Nets that still carry unfinished pads when the cleanup pipeline runs
     (#473): they keep ALL their copper through its subtractive passes, because
     their spurs are the landing sites the next chain step or rescue welds to.
@@ -3776,13 +3778,46 @@ def _unfinished_net_ids(routed_results, single_ended_nets, terminal_restores=Non
         is only 'full_open' or an escape 'stub'. Their restored escape is the
         landing site; the dead-end sweep read it as a spur and took it, and
         the ball shipped bare.
+
+    A 'stub' entry is written when the victim's re-route FAILED and only its
+    escape came back; nothing removes it when a later pass re-routes the net
+    (measured: two nets stub-restored, then routed, then kept out of every
+    cleanup pass, so their grid staircases shipped unsmoothed).
+    With `pcb_data`, a 'stub' net no longer counts once it has a result with
+    no failed pads AND its own track/via/pad copper joins every pad (no pour
+    credit: a pour-only join stays protected). A routed-but-open result
+    (open_single) fails the copper test and stays protected.
     """
     out = {nid for nid, _r in routed_results.items()
            if _r.get('failed_pads_info') or _r.get('partial_restore_134')}
     out |= {nid for _nm, nid in single_ended_nets if nid not in routed_results}
-    out |= {nid for nid, how in (terminal_restores or {}).items()
-            if how in ('full_open', 'stub')}
+    for nid, how in (terminal_restores or {}).items():
+        if how == 'full_open':
+            out.add(nid)
+        elif how == 'stub' and not _stub_net_finished(nid, routed_results, pcb_data):
+            out.add(nid)
     return out
+
+
+def _stub_net_finished(net_id, routed_results, pcb_data):
+    """A 'stub' terminal-restore net that a later pass routed to completion."""
+    if pcb_data is None:
+        return False
+    _r = routed_results.get(net_id)
+    if not _r or _r.get('failed_pads_info') or _r.get('partial_restore_134'):
+        return False
+    pads = pcb_data.pads_by_net.get(net_id, [])
+    if len(pads) < 2:
+        return False
+    try:
+        from check_connected import check_net_connectivity
+        res = check_net_connectivity(
+            net_id, [s for s in pcb_data.segments if s.net_id == net_id],
+            [v for v in pcb_data.vias if v.net_id == net_id], pads, [],
+            pcb_data=pcb_data)
+    except Exception:                                           # noqa: BLE001
+        return False
+    return bool(res.get('connected'))
 
 
 def _rail_widths_pass(pcb_data, output_file, return_results, results_data,
@@ -4229,7 +4264,6 @@ def _art_terminals_scoped(fn):
     return wrapper
 
 
-@_art_terminals_scoped
 def _warn_mixed_route_groups(pcb_data, input_file, routed_ids) -> List[int]:
     """WARN when this call routes nets of two or more groups a pairwise
     .kicad_dru clearance rule keeps apart (kicad_dru.scoped_route_groups):
@@ -4280,6 +4314,7 @@ def _drop_widening_rip_candidates(config, pcb_data, routed_ids, candidates,
 
 @_scoped_run
 @a_run
+@_art_terminals_scoped
 def batch_route(input_file: str, output_file: str, net_names: List[str],
                 layers: List[str] = None,
                 # #530: cap every auto-read net class at this clearance (the
@@ -7577,7 +7612,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # failed nets across chains.
     _protect_unfinished = _unfinished_net_ids(
         routed_results, single_ended_nets,
-        getattr(state, 'terminal_restores', None))
+        getattr(state, 'terminal_restores', None), pcb_data=pcb_data)
     # #1759: the cleanup's graze passes change copper LENGTH, and a group a
     # skew rule grades (a pair an earlier route_diff step matched and
     # recorded, a .kicad_dru skew rule) gets no re-match here -- so measure
@@ -9339,7 +9374,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     single_ended_target_swap_info=(
                         single_ended_target_swap_info),
                     pad_swaps=pad_swaps, pcb_data=pcb_data,
-                    skip_routing=skip_routing, add_teardrops=add_teardrops,
+                    # (always a file: where the run has laid nothing yet the
+                    # board as it stands is the live one)
+                    skip_routing=True, add_teardrops=add_teardrops,
                     segments_to_remove=_rd.get('segments_to_remove'),
                     vias_to_remove=_rd.get('vias_to_remove')):
                 return None, _tmps
@@ -9362,20 +9399,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             return None, _tmps
 
     def _drop_staged666(paths):
-        # ...and their SIBLINGS: write_routed_output seeds a .kicad_pro next
-        # to a staged board (copy_board's shared SIBLING_EXTS).
-        try:
-            from copy_board import SIBLING_EXTS as _sib
-        except Exception:
-            _sib = ('.kicad_pro', '.kicad_prl', '.kicad_dru',
-                    '.design-brief.json')
+        from ui_thread import drop_board_copy
         for _p in paths or []:
-            for _q in (_p,) + tuple(os.path.splitext(_p)[0] + _e
-                                    for _e in _sib):
-                try:
-                    os.unlink(_q)
-                except OSError:
-                    pass
+            drop_board_copy(_p)
 
     def _cap_moves_in_run666(where):
         """GUI: mirror every unapplied queued move and re-weld it IN-RUN on a
@@ -9885,6 +9911,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             and os.environ.get('KICAD_PLANE_FINALIZE', '1') == '1'):
         if progress_callback:
             progress_callback(0, 0, "Plane finalize: what each pour reaches...")
+        _orc_tmp9 = []                       # the boards staged for KiCad, dropped at the end
         try:
             _finalize_depth(+1)
             # #1063: the finalize's in-process plane cleanups skip the strict
@@ -10058,8 +10085,16 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     _b4vid9 = {id(v) for v in pcb_data.vias}
                     _b4segs9 = list(pcb_data.segments)
                     _b4vias9 = list(pcb_data.vias)
+                    # what the repair asks KiCad about is the live board with
+                    # this run's change-set, as the oracle leg below
+
+                    def _stage_for_repair9():
+                        _stg, _tmps = _stage_change_set666('Plane finalize (GUI)')
+                        _orc_tmp9.extend(_tmps)
+                        return _stg
                     _rdp_engine(
                         input_file or "", "", _zn, _zl,
+                        stage_board_fn=_stage_for_repair9,
                         track_width=config.track_width,
                         clearance=config.clearance,
                         grid_step=config.grid_step,
@@ -10239,7 +10274,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # missing whatever earlier chain steps applied in-session
             # (staging from it measured GUI DRC 431 vs CLI 0).
             _orc_file9 = None
-            _orc_tmp9 = []
             if _zpairs_all and not _gui9:
                 _orc_file9 = output_file
             elif _zpairs_all and _gui9 and stage_board_fn is not None:
@@ -10268,7 +10302,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     'via_drill': config.via_drill,
                     'grid_step': config.grid_step,
                     'hole_to_hole_clearance': config.hole_to_hole_clearance,
-                    # #498: the applier's temp save has no .kicad_dru sibling
+                    # #498: the run's own map, resolved once for both fronts
                     'layer_clearances': dict(config.layer_clearances or {}),
                     # #658 (audit finding): the CLI finalize prices layers for
                     # its oracle leg; this posted param set omitted them, so
@@ -10673,26 +10707,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             _finalize_depth(-1)
             if '_dsc1063' in locals():
                 _dsc1063(-1)
-            # Drop the GUI oracle's staging files (locals() guard: the names
-            # only exist once the finalize body got that far).
-            for _p9 in (locals().get('_orc_tmp9') or []):
-                # ...and its SIBLINGS (audit finding): write_routed_output
-                # seeds a .kicad_pro next to the staged board, which this
-                # loop never removed -- one leaked temp per GUI route with
-                # planes. gui_utils already does this via copy_board's
-                # shared SIBLING_EXTS; use the same list rather than a
-                # second hand-rolled one.
-                try:
-                    from copy_board import SIBLING_EXTS as _sib9
-                except Exception:
-                    _sib9 = ('.kicad_pro', '.kicad_prl', '.kicad_dru',
-                             '.design-brief.json')
-                for _q9 in (_p9,) + tuple(os.path.splitext(_p9)[0] + _e
-                                          for _e in _sib9):
-                    try:
-                        os.unlink(_q9)
-                    except OSError:
-                        pass
+            _drop_staged666(_orc_tmp9)
 
     # #666 sequence point 2: the cap moves the plane finalize's repair
     # sub-runs queued. They share this board (live reuse), so they are on its
