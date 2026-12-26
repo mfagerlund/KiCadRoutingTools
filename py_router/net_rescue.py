@@ -2459,7 +2459,7 @@ def _exchange_windows(gap):
     `--escalation board` (pair_exchange.opt_in, #2244); otherwise the gap's whole box alone."""
     import pair_exchange as _px
     wins = _exchange_boxes(gap)
-    return wins if _px.opt_in() else wins[:1]
+    return wins if _px.opt_in() and os.environ.get('KICAD_EXCHANGE_POCKETS', '1') != '0' else wins[:1]
 
 
 def _nets_round_ends(pcb_data, config, gap, owner):
@@ -2508,7 +2508,7 @@ def _exchange_gap(state, net_id, gap, island_points, net_clearances, boxes=None,
     from protected_nets import exchange_refusal
     from rip_restore import _conflict_sweep
     import pair_exchange as _px
-    k8 = _px.opt_in()     # pockets, budgets and the tap guard: --escalation board only (#2244)
+    k8 = _px.opt_in() and os.environ.get('KICAD_EXCHANGE_POCKETS', '1') != '0'     # pockets, budgets and the tap guard: --escalation board only (#2244)
     extra = k8 and boxes is not None and len(boxes) > 1     # the pockets: asked on top of the default path's box
     if extra and not _px.budget_left('exchange', defaults.EXCHANGE_NOT_KEPT_BUDGET):
         return None
