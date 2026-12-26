@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""THE QFN LATTICE FANOUT: a row part's lanes laid on its lattice out to a boundary past its pads, each in the order
-and on the layer its destination asks there (lattice_qfn), and laid on the board as copper.
+"""The QFN lattice fan-out: a row part's pins led out on the lattice of its pads to a boundary past them.
+
+Each lane arrives there in the order and on the layer its destination asks (lattice_qfn), and is laid as copper.
 
     python3 awx/qfn_lattice.py BOARD.kicad_pcb OUT.kicad_pcb --component U1 [--component J1 ..]
         [--clearance C] [--track-width W] [--via-size V] [--via-drill D] [--grid G]
@@ -125,7 +126,7 @@ def draw(Q, rules, cu):
         if r is None:
             continue
         if Q.rail_stops(nm_):
-            continue            # (a power rail's way with no via, short of its net's pads, stops at its pad: RAIL_VIA)
+            continue            # (a ground's way with no via, short of its net's pads, stops at its pad: RAIL_VIA)
         pts = [(L, R.xy(p)) for L, p in r['pts']]
         st = R.pad_stub(pad_)
         if st is not None:

@@ -20,6 +20,7 @@ from routing_config import GridRouteConfig, GridCoord
 from routing_utils import (point_in_pad_rect, pad_rect_halfspan, filter_cells_in_pad_rect,
                            segment_blocked_cells_array)
 from geometry_utils import UnionFind
+from mask_openings import pad_asks
 from bresenham_utils import walk_line
 from obstacle_map import (add_board_edge_obstacles, add_user_keepout_obstacles,
                           add_rule_area_keepout_obstacles, add_pour_barrier_obstacles,
@@ -39,6 +40,7 @@ import rust_alloc  # noqa: E402,F401  # issue #419: set MIMALLOC_PURGE_DELAY bef
 from grid_router import GridObstacleMap, GridRouter
 from single_ended_routing import _track_margin_for_width
 from area_clearance import composed_builder as _area_composed_builder
+from progress_stages import tick
 import routing_defaults as defaults
 
 
@@ -3564,8 +3566,7 @@ def wide_route_clear(route_points, width, pcb_data, net_id, config,
     _pext = np.array([max(p.size_x, p.size_y) / 2.0 for p in _pads_l])
     _pdrill = np.array([p.drill if (p.drill and p.drill > 0) else 0.0
                         for p in _pads_l])
-    _plocal = np.array([getattr(p, 'local_clearance', 0.0) or 0.0
-                        for p in _pads_l])
+    _plocal = np.array([pad_asks(p) for p in _pads_l])
 
     def _max_layer_clearance(layer):
         """Upper bound of layer_clearance(layer, obstacle_clearance(net))
@@ -3675,7 +3676,7 @@ def wide_route_clear(route_points, width, pcb_data, net_id, config,
                     clr = config.pad_override_clearance(
                         config.layer_clearance(  # #498: meet on the leg's layer
                             layer, config.pad_obstacle_clearance(p), pad=p),  # #1491
-                        p)
+                        p, layer=layer)
                     pext = max(p.size_x, p.size_y) / 2.0
                     req = half + pext + clr
                     if (bb[0] - req <= p.global_x <= bb[2] + req
@@ -4297,6 +4298,7 @@ def route_plane_connection_wide(
             proximity_heuristic_cost=config.get_proximity_heuristic_cost()
         )
 
+    tick()
     path, iterations, _ = router.route_with_frontier(
         obstacles, sources, targets, max_iterations,
         env_knobs.COLLINEAR_VIAS,  # collinear_vias (#487: KICAD_COLLINEAR_VIAS=1)

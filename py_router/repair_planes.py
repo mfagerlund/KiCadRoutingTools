@@ -486,12 +486,6 @@ def _tap_pad_with_ripup(pad, pad_layer, net_id, pcb_data, tap_config, blocker_co
     non-colliding copper is still given back, so #329's zero-copper nets do
     not come back either.
     Returns a successful TapResult, or None."""
-    # #658 power discipline: taps for power nets honor the per-net layer
-    # economics (KICAD_POWER_LAYER_COSTS); no-op when the knob is off or
-    # the net is not a power net.
-    from global_plan import power_layer_config
-    tap_config = power_layer_config(tap_config, tap_config, net_id)
-
     failure = first_failure
     ripped_local = []  # (net_id, segments, vias) in rip order
     ripped_ids_local = set()
@@ -588,7 +582,8 @@ def _tap_pad_with_ripup(pad, pad_layer, net_id, pcb_data, tap_config, blocker_co
                     else:
                         keep_segs.append(s)
                 for v in rvias:
-                    vd = {'x': v.x, 'y': v.y, 'size': v.size}
+                    vd = {'x': v.x, 'y': v.y, 'size': v.size,
+                          'drill': v.drill}
                     if _restored_piece_collides(None, vd, new_vias, new_segs,
                                                 via_size, clr, config=tap_config,
                                                 piece_net=blocker,
@@ -1342,8 +1337,7 @@ def _repair_planes_all(
     # costs -- the chain's --layer-costs never reached this engine, so
     # welds/taps freely traveled layers the whole run priced up (measured:
     # 100+mm of rail copper on the GND plane layer at an effective 36x
-    # main-pass price). Forward the chain's costs; power nets additionally
-    # get the KICAD_POWER_LAYER_COSTS per-net override at the tap sites.
+    # main-pass price). Forward the chain's costs.
     if layer_costs:
         config.layer_costs = list(layer_costs)
     if power_nets and power_nets_widths:
@@ -3117,7 +3111,8 @@ def _repair_planes_all(
                     _cli = find_kicad_cli()
                     if not _cli:
                         return False
-                    _links = kicad_unconnected(_tmp.name, _cli)
+                    _links = kicad_unconnected(_tmp.name, _cli,
+                                               project_from=input_file)
                 try:
                     os.unlink(_tmp.name)
                 except OSError:

@@ -13,13 +13,17 @@ corners half the pair's distance off the line between them (pull_straight.legs_b
    members meet in passing (T) keeps the part before it and behind it apart;
 3. IT STAYS as it is: a pair on the board as it was given (G), held as matched (M), of a declared impedance (I), in a skew
    rule of the board that it keeps (H), and, without --given, a locked one (L); with --given L is pulled and locked again;
-4. ONLY ONE MEMBER STEPS (O): both stay, the way into a pad is no stretch;
+4. ONLY ONE MEMBER STEPS (O): the other stays, and that one is pulled by itself: no longer apart than it was, no more different in
+   length; not where it would be either;
 5. BOTH OR NEITHER: where either may not lie, where the new way of either cuts a pour from a pad, or would part a net, or the
    pair would come out more apart than it was, both stay;
 6. NO SHARP CORNER comes in, and one that is there may go;
 7. own_runs: a via, a pad, a third track, another width end a run, and a track that other copper of its net stands on is in none;
    stretches: found where one member is drawn the other way round, and across jogs of a few micrometres, not where the two are
-   at two distances; pull_pairs: a straight piece that stays keeps its tracks.
+   at two distances; pull_pairs: a straight piece that stays keeps its tracks;
+8. NOTHING LOOSE IS LEFT, as check_weird grades the board: the bits of a pair pulled straight that lie in its pads from end
+   to end, its corners well inside them (E), and a joint on the middle of a wide track that KiCad would call dangling (J): that track is cut there, its
+   copper as it was.
 """
 import json
 import math
@@ -63,6 +67,8 @@ def ways():
         out.update(pair(name, line(x, y, 4), FAR.get(name, SIDE)))
     p, n = PS.legs_beside(line(5, 60, 4), SIDE)
     out.update({'O_P': p, 'O_N': [(5, 64.9), (25, 64.9)]})      # (N flat below the last step of P)
+    # (K: drawn at the board's clearance for four millimetres and at the wider gap of its class before and after)
+    out.update({'K_P': [(30, 62), (50, 62)], 'K_N': [(30, 61.65), (34, 61.65), (34.15, 61.8), (38, 61.8), (38.15, 61.65), (50, 61.65)]})
     out['W'] = line(2, 4.55, 9)
     return out
 
@@ -91,7 +97,9 @@ def board(path, nets, locked=()):
         f.write('\n'.join(lines) + '\n')
     pro = path[:-len('kicad_pcb')] + 'kicad_pro'
     with open(pro, 'w', encoding='utf-8') as f:
-        json.dump({'net_settings': {'classes': [{'name': 'Default', 'clearance': 0.1, 'track_width': W, 'via_diameter': 0.25, 'via_drill': 0.15}]},
+        json.dump({'net_settings': {'classes': [{'name': 'Default', 'clearance': 0.1, 'track_width': W, 'via_diameter': 0.25, 'via_drill': 0.15},
+                                                {'name': 'Wide', 'clearance': 0.1, 'track_width': W, 'via_diameter': 0.25, 'via_drill': 0.15, 'diff_pair_width': W, 'diff_pair_gap': 0.25}],
+                                    'netclass_patterns': [{'netclass': 'Wide', 'pattern': 'K_*'}]},
                    'board': {'design_settings': {'rules': {'min_clearance': 0.1, 'min_copper_edge_clearance': 0.2}}}}, f)
     with open(path[:-len('kicad_pcb')] + 'kicad_dru', 'w', encoding='utf-8') as f:
         f.write('(version 1)\n(rule "kept" (condition "A.NetName == \'H_*\'") (constraint skew (max 1mm)))\n')
@@ -136,9 +144,38 @@ def drc(path):
     return json.load(open(evidence(path + '.json'), encoding='utf-8'))['by_type']
 
 
+def loose(path):
+    r = subprocess.run([sys.executable, tool('check_weird.py'), path], capture_output=True, text=True, encoding='utf-8', errors='replace')
+    if 'WEIRD THINGS' not in r.stdout:
+        raise AssertionError('BROKEN TEST: check_weird did not run\n' + (r.stdout + r.stderr)[-800:])
+    return {} if 'NO WEIRD THINGS FOUND' in r.stdout else {k: int(n) for k, n in re.findall(r'^  (\S+): ([1-9]\d*)$', r.stdout, re.M)}
+
+
+def nothing_loose(td):
+    e, turn = pair('E', line(5, 20, 4), 0.3), line(18.1, 40.1, 4)
+    # (each pad of the pair from a millimetre beyond the track's end to a little past its first corner)
+    pads = [(f'{n}{k}', (x0 + x1) / 2, pts[i][1], n, 'F.Cu', x1 - x0, 0.1) for n, pts in e.items()
+            for k, i, x0, x1 in (('a', 0, pts[0][0] - 1, pts[1][0] + 0.04), ('b', -1, pts[-2][0] - 0.04, pts[-1][0] + 1))]
+    tracks = [(n, 'F.Cu', *a, *b, W) for n, pts in e.items() for a, b in zip(pts, pts[1:])]
+    pads += [(f'J{k}', *q, 'J', 'F.Cu', 0.6, 0.6) for k, q in (('a', (5, 40)), ('b', (25, 40)))] + [('Jc', *turn[-1], 'J', 'F.Cu', 0.3, 0.3)]
+    tracks += [('J', 'F.Cu', 5, 40, 25, 40, 0.4), ('J', 'F.Cu', 18, 40, 18.1, 40.1, W)] + [('J', 'F.Cu', *a, *b, W) for a, b in zip(turn, turn[1:])]
+    path, out = (os.path.join(td, n + '.kicad_pcb') for n in ('loose', 'neat'))
+    writer()(path, pads, [], w=60, h=80, tracks=tracks)
+    with open(path[:-len('kicad_pcb')] + 'kicad_pro', 'w', encoding='utf-8') as f:
+        json.dump({'net_settings': {'classes': [{'name': 'Default', 'clearance': 0.1, 'track_width': W, 'via_diameter': 0.25, 'via_drill': 0.15}]},
+                   'board': {'design_settings': {'rules': {'min_clearance': 0.1}}}}, f)
+    pcb, _said = step(path, out)
+    trunk = sorted((min(s.start_x, s.end_x), max(s.start_x, s.end_x)) for s in pcb.segments if s.width == 0.4)
+    check('8. a board with loose bits comes out with none', loose(path) == {'removable-segment': 4, 'kicad-dangling': 1} and loose(out) == {},
+          f'{loose(path)} -> {loose(out)}')
+    check('8. the pair ends in its pads, the wide track is cut at the joint', look(pcb)['E'].corners == [2, 2]
+          and trunk == [(5.0, 18.0), (18.0, 25.0)] and drc(out) == {}, f"{look(pcb)['E'].corners} {trunk} {drc(out)}")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='pairs_straight_') as td:
-        every = ('B1', 'B2', 'B3', 'V', 'G', 'L', 'M', 'I', 'H', 'T', 'O')
+        nothing_loose(td)
+        every = ('B1', 'B2', 'B3', 'V', 'G', 'L', 'M', 'I', 'H', 'T', 'O', 'K')
         done = board(os.path.join(td, 'done.kicad_pcb'), every, locked=('L',))
         given = board(os.path.join(td, 'given.kicad_pcb'), ('G',))
         was = look(read(done))
@@ -154,7 +191,7 @@ def main():
                   all(y <= x + 1e-6 for x, y in zip(a.mm, b.mm)) and a.ends == b.ends and abs((a.mm[0] - a.mm[1]) - (b.mm[0] - b.mm[1])) < 1e-3
                   and abs(a.gap - b.gap) < 1e-3, f'{a.mm} -> {b.mm}, {a.gap:.4f} -> {b.gap:.4f}')
         check('1. no violation, no track at an odd angle', drc(done) == {} == drc(out) and not odd(pcb), f'{drc(done)} {drc(out)} {len(odd(pcb))}')
-        check('1. the step says how many pairs', '6 of 8 pair(s)' in said, said[-400:])
+        check('1. the step says how many pairs', '7 of 9 pair(s)' in said, said[-400:])
         rounds, PS.ROUNDS = PS.ROUNDS, 1
         one = read(done)
         PS.pull(one, done, read(given))
@@ -178,7 +215,9 @@ def main():
         alone, _said = step(done, os.path.join(td, 'alone.kicad_pcb'))
         check('3. without --given L stays, G goes', look(alone)['L'].tracks == was['L'].tracks and look(alone)['G'].corners == [2, 2])
         # ---- 4
-        check('4. O: both members stay', now['O'].tracks == was['O'].tracks, f"{was['O'].corners} -> {now['O'].corners}")
+        check('4. O: the one that steps goes by itself', was['O'].corners == [8, 0] and max(now['O'].corners) <= 2 and now['O'].ends == was['O'].ends
+              and abs(now['O'].mm[0] - now['O'].mm[1]) <= abs(was['O'].mm[0] - was['O'].mm[1]) + 1e-3, f"{was['O'].corners} -> {now['O'].corners}")
+        check('4. K: not away from where the two ran at the least gap they may, though they stay within their class\'s', now['K'].tracks == was['K'].tracks, f"{was['K'].corners} -> {now['K'].corners}")
         # ---- 5
         L = line(0, 0, 3)
         p, n = PS.legs_beside(L, SIDE)
@@ -196,7 +235,7 @@ def main():
                 b = read(done)
                 pour_guard.PourSplitCheck.cut = lambda self, net_id, *_a, b=b, cuts=cuts, **_k: asked.append(net_id) or ('a pad' if b.nets[net_id].name.endswith(cuts) else None)
                 PS.pull(b, done, read(given))
-                check(f'5. none where {what} would cut a pour from a pad', {n: v.tracks for n, v in look(b).items()} == {n: v.tracks for n, v in was.items()} and asked)
+                check(f'5. none where {what} would cut a pour from a pad', {n: v.tracks for n, v in look(b).items() if n != 'O'} == {n: v.tracks for n, v in was.items() if n != 'O'} and asked)
         finally:
             pour_guard.PourSplitCheck.cut, pour_guard.PourSplitCheck.__init__ = real
         import check_connected as CC
@@ -207,7 +246,7 @@ def main():
             moved = PS.pull_pairs(b, PS.rules_of(b, done), {tuple(sorted(i for i, x in b.nets.items() if x.name.startswith('B3_'))): 0.1}, {id(s): s for s in b.segments})
         finally:
             CC.check_net_connectivity = whole
-        check('5. none that would part a net', calls and moved == 0)
+        check('5. none that would part a net', calls and moved == (0, 0))
         import net_queries as NQ
         count = NQ.diff_pair_coupling
         NQ.diff_pair_coupling = lambda *_a, p_tracks, **_k: {'uncoupled_mm': -len(p_tracks)}
@@ -215,7 +254,7 @@ def main():
             moved = PS.pull_pairs(b, PS.rules_of(b, done), {tuple(sorted(i for i, x in b.nets.items() if x.name.startswith('B3_'))): 0.1}, {id(s): s for s in b.segments})
         finally:
             NQ.diff_pair_coupling = count
-        check('5. none that would leave the pair more apart than it was', moved == 0)
+        check('5. none that would leave the pair more apart than it was', moved == (0, 0))
         # ---- 6
         square = [(0, 0), (3, 0), (3, 3), (6, 3), (6, 6)]
         p, n = PS.legs_beside(square, SIDE)

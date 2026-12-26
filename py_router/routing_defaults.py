@@ -214,13 +214,17 @@ DIRECTION_PREFERENCE_COST = 250  # Cost penalty per off-axis move (0 = disabled)
 # functionally inert. 250 (~25% of a move) keeps a real lane nudge without the
 # cost-5000 wall that made short diagonal diode/matrix hops unroutable.
 
-# Bus routing - auto-detection and parallel routing of grouped nets
-BUS_DETECTION_RADIUS = 5.0  # mm - max endpoint distance to form bus
-BUS_MIN_NETS = 2  # Minimum nets to form a bus
-# A net's LANE -- a bus's corridor, a plan's way for the net -- and the price of leaving it (lane_price)
-LANE_COST = 5.0  # a step off the lane costs 1 + this many steps on it
-LANE_FREE = 0.2  # mm - within this of the lane, on its layer, a cell is free (a bus: half the bus's width, where wider)
-LANE_RAMP = 1.0  # mm - the price rises over this to the full one
+# What a step on an inner layer that is a plane costs a track, where a run that may cross it names no price
+# (routing_config.default_layer_costs; autoroute's own passes): a ground's, which carries only what cannot go elsewhere,
+# and a layer of supplies alone. Over 30 four-layer boards the signals' vias fell 10 % with the supplies' layer at 1, 8 % at 2 and
+# at 2.5 and 7 % at 3, and the typical board had 6, 2.8, 1.6 and 1.5 % of its track on inner layers; the designers' typical
+# board has 2 %
+GROUND_LAYER_COST = 3.0
+SUPPLY_LAYER_COST = 2.5
+PLANE_SHARE = 0.5             # an inner layer whose pours cover this much of the board is a plane
+
+# A pair leg's LANE, its partner's way beside it, and the price of leaving it (lane_price)
+PARTNER_LANE_COST = 15.0  # a step off the lane costs 1 + this many steps on it
 
 # Guide corridor - route selected nets through a user-drawn polyline (issue #7)
 GUIDE_CORRIDOR_ENABLED = False
@@ -481,7 +485,4 @@ PARAM_RANGES = {
     'repair_max_track_width': {'min': 0.1, 'max': 10.0, 'inc': 0.1, 'digits': 3},
     'repair_min_track_width': {'min': 0.05, 'max': 5.0, 'inc': 0.05, 'digits': 2},
     'repair_analysis_grid_step': {'min': 0.1, 'max': 2.0, 'inc': 0.1, 'digits': 1},
-    # Bus routing parameters
-    'bus_detection_radius': {'min': 0.5, 'max': 100.0, 'inc': 0.5, 'digits': 1},
-    'bus_min_nets': {'min': 2, 'max': 20},
 }

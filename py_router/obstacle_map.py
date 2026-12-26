@@ -17,10 +17,12 @@ from kicad_parser import PCBData, Segment, Via, Pad, pad_drill_circles, pad_dril
     plated_drill_exposed, flush_drill_peg
 from routing_config import GridRouteConfig, GridCoord, extra_on_layer, extra_layer_groups
 import routing_defaults as defaults
+from mask_openings import keep as mask_keep
 from routing_utils import build_layer_map, iter_pad_blocked_cells, pad_blocked_cells_array, \
     circle_offsets, segment_blocked_cells_array, segment_blocked_spans, GRID_TIE_EPS, \
     capsule_axis_gap_cells
 from net_queries import expand_pad_layers
+from progress_stages import tick
 
 # Import Rust router
 import sys
@@ -322,7 +324,9 @@ def _obstacle_progress_reporter(progress_callback, label: str = ""):
         if phase != cur[0]:
             _close(now)
             cur[0], cur[1] = phase, now
-        if progress_callback and (force or now - last_cb[0] >= 0.25):
+        if not progress_callback:
+            tick()          # (a map a pass deep in a run builds: a rescue's window)
+        elif force or now - last_cb[0] >= 0.25:
             last_cb[0] = now
             progress_callback(i, n, f"Obstacles: {phase}")
         if now - last_print[0] >= 5.0:
@@ -6039,7 +6043,7 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
     # board without rules or overrides takes exactly the old single-margin path.
     def _layer_clr(layer_name):
         return config.pad_override_clearance(
-            config.layer_clearance(layer_name, clearance, pad=pad), pad)
+            config.layer_clearance(layer_name, clearance, pad=pad), pad, layer=layer_name)
 
     def _clr_groups(expanded):
         # keyed by the track keep-out's two per-layer terms: its reach past
@@ -6060,9 +6064,11 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
         # it -> stack max of the per-layer resolution; its DRILL keeps the
         # board's copper-to-hole floor off the pad even where the pad's own
         # override relaxes copper clearance (_via_hole_copper_floor).
+        # (and it reaches both outer sides, where the pad's mask may open,
+        # whichever layers the run routes)
         return max(max((_layer_clr(l) for l in expanded if l.endswith('.Cu')),
                        default=max(clearance, lc)),
-                   _via_hole_copper_floor(config))
+                   _via_hole_copper_floor(config), mask_keep(pad))
 
     if lc > clearance:
         clearance = lc
