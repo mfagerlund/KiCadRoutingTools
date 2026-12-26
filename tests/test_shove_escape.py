@@ -42,7 +42,8 @@ Rows:
      and only where no board rule sets a minimum.
  17. loose copper of the pour's net goes, but none on a pad, on the pour or
      locked.
-  In rows 2, 3 and 11 to 15 kicad-cli's own DRC under the board's project finds nothing
+ 18. a pad of the pour that is still off it after its join is tried again.
+  In rows 2, 3, 11 to 15 and 18 kicad-cli's own DRC under the board's project finds nothing
   open and nothing wrong (skipped, said so, where there is no kicad-cli).
 
     python3 tests/test_shove_escape.py [row number ...]
@@ -709,12 +710,35 @@ def row17_loose(_tmp):
         check(got == want, f'{tag}: {got}')
 
 
+def row18_again(tmp):
+    """Row 14 where the first join of a cut-off GND pad does not hold: a net
+    moved for it cuts the pour anew."""
+    print('18. a mended pad that is off again')
+    import shove_escape as sh
+    real = sh.close
+    for tag, r in (('fine', FINE), ('coarse', COARSE)):
+        idle = []
+
+        def close(bd, i, pads, *a, **k):
+            if bd.pcb.nets[i].name == 'GND' and \
+                    not any(b is bd for b in idle):    # once on each board
+                idle.append(bd)
+                return True
+            return real(bd, i, pads, *a, **k)
+        sh.close = close
+        try:
+            _pour_case(tmp, tag, r, (2, {'A', 'C'}, 0), '')
+        finally:
+            sh.close = real
+        check(bool(idle), f'{tag}: the first join did nothing')
+
+
 def main():
     rows = (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
                 row9_files, row10_settle, row11_order,
                 row12_exit_lane, row13_wide_track, row14_cut_pour,
-                row15_moved_pour, row16_weld, row17_loose)
+                row15_moved_pour, row16_weld, row17_loose, row18_again)
     want = set(sys.argv[1:])            # row numbers; none = all
     for n, row in enumerate(rows, 1):
         if not want or str(n) in want:

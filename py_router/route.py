@@ -1914,13 +1914,15 @@ def _shove_escape_stage(output_file, config, project_from=None,
                         default=0.0))
                         if (state_, j) not in tried][
                             :defaults.SHOVE_MEND_PADS]:
-                    tried.add((state_, (i, x, y)))
                     pad = min((q for q in bd.pads if q.net == i),
                               key=lambda q: (q.x - x) ** 2 + (q.y - y) ** 2)
                     if _sh.close(bd, i, [pad],
                                  lambda n: names.get(n, str(n))):
+                        # Tried again when it is off still: the pour is
+                        # another one once the nets moved for it lie anew.
                         done = True
                         break
+                    tried.add((state_, (i, x, y)))
                 if not done:
                     break
                 new = _judge(bd, won)
