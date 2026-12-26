@@ -153,9 +153,22 @@ copper layers' own thickness). Returns `0.0` if the board has no stackup
 section or either layer is missing from it. Used for accurate length/time
 matching.
 
-`pcb.net_tie_exempt_pad_ids(net_id)` is the other method: the `id()`s of the
+`pcb.net_tie_exempt_pad_ids(net_id)` is the second method: the `id()`s of the
 pads that `net_id`'s copper may ignore because a footprint's
 `net_tie_groups` ties them to one of its pads (see `Footprint` below).
+
+`pcb.overlaid_pads(net_id)` is the third: `{id(theirs): ([ours, ...], theirs)}`,
+the pads of OTHER parts that pads of `net_id` lie on as the board is given
+(copper on copper, on a layer both are on), where a track across them joins no
+two circuits: theirs has no net, or one of a single pin (a pin not connected),
+or a net that `net_tie_groups` join to ours. A module's footprint without nets over the header
+it plugs into, a net tie of a Kelvin line on the shunt's pad. A **track** of
+`net_id` may leave across that one pad: the obstacle map opens it where our pad
+has no free cell of its own, `check_drc` accepts and names the contact
+(`forced-contact`), the route step's end lists it (`forced_contacts`) and does
+not rip it. No via, no other pad of that part and no other copper of that net.
+Where the two are circuits the board keeps apart (two capacitors placed on each
+other), the pad stays shut and `check_pads.pads_shorted_as_drawn` names it.
 
 ## Dataclasses
 
@@ -167,7 +180,7 @@ pads that `net_id`'s copper may ignore because a footprint's
 | `pad_number` | str | Pad identifier (`'1'`, `'H2'`; may be empty). `''` for a pad that cannot carry a number -- an NPTH hole, or an SMD/connector pad with no copper layer (an aperture) -- whatever the file wrote, as pcbnew's reader blanks it (`PAD::CanHaveNumber`) |
 | `global_x`, `global_y` | float | Absolute board position (footprint rotation applied) |
 | `local_x`, `local_y` | float | Position relative to footprint origin (before rotation) |
-| `size_x`, `size_y` | float | Pad dimensions in board space. A KiCad 9 `(padstack ...)` pad is the per-axis MAX over the copper layers it is ON (within the board's copper): an entry for a layer the pad has no copper on does not count (both parse paths) |
+| `size_x`, `size_y` | float | Pad dimensions in board space. A KiCad 9 `(padstack ...)` pad is the per-axis MAX over the copper layers it is ON (within the board's copper): an entry for a layer the pad has no copper on does not count (both parse paths). Where the base shape at that size does not hold every layer's copper -- a layer drawn as a custom shape, a rect under an oval -- the pad reads as `custom`: `polygons` has the outlines of all its layers and the size boxes them. `layer_copper` has the copper of each layer that differs, `pad_on_layer(pad, layer)` the pad as it stands there |
 | `shape` | str | `'circle'`, `'rect'`, `'roundrect'`, `'oval'`, `'trapezoid'`, `'custom'` |
 | `layers` | List[str] | Layers the pad is on, as the SET pcbnew loads (`canonical_pad_layers`): `'*.Cu'` = every copper layer; `F&B.Cu` reads as `'F.Cu', 'B.Cu'` and `*.Adhes` / `*.Fab` / `*.CrtYd` / `*In.Cu` as their members; `*.Mask` / `*.Paste` / `*.SilkS` stay wildcards (two explicit members collapse to one); a **plated** through-hole pad is on every copper layer of the board whatever the file lists. File order is kept otherwise. Both parse paths give the same set |
 | `net_id` | int | Net ID (0 = unconnected) |
@@ -176,7 +189,7 @@ pads that `net_id`'s copper may ignore because a footprint's
 | `drill` | float | Drill diameter (0 for SMD, > 0 for through-hole). Oval/slot drills (`(drill oval w h)`) report `max(w, h)` so they keep `> 0` / through-hole semantics. Read in exponent form too: `(drill 1e-06)` is 1 nm, not 1 mm. |
 | `drill_w`, `drill_h` | float | A slot drill's size in the PAD frame (`0` = round). Use `pad_drill_capsule` / `pad_drill_circles` ([helpers](#pad-and-copper-helpers)) for the real slot geometry, not `drill` |
 | `hole_x`, `hole_y` | Optional[float] | The drill position when the pad's copper is OFFSET from it (`(drill (offset x y))`, castellated-module paddles); `None` = the hole is at `global_x`/`global_y`. `global_x`/`global_y` is always the COPPER centre |
-| `polygons` | Optional[List[List[Tuple]]] | A custom pad's real copper outline(s), or a chamfered-rect or trapezoid pad's outline, GLOBAL mm (see below); `None` for ordinary pads, which `size_x`/`size_y` model exactly |
+| `polygons` | Optional[List[List[Tuple]]] | A custom pad's real copper outline(s), or a chamfered-rect or trapezoid pad's outline, or those of a padstack's layers (`size_x`), GLOBAL mm (see below); `None` for ordinary pads, which `size_x`/`size_y` model exactly |
 | `pinfunction` | str | Pin function from the schematic (`'TX'`, `'~RESET'`) |
 | `pintype` | str | Pin electrical type (`'passive'`, `'input'`, `'power_in'`) |
 | `pad_type` | str | Pad kind: `'smd'`, `'thru_hole'`, `'np_thru_hole'`, `'connect'`. NPTH pads carry **no copper** (their size is just the mask opening, even when `layers` lists `*.Cu`), so copper-clearance checks skip them; only their drill hole matters. |
@@ -184,6 +197,7 @@ pads that `net_id`'s copper may ignore because a footprint's
 | `geometry_approximations` | Tuple[str, ...] | Shape variants simplified by the parser, currently chamfered pads (whose outline is in `polygons`, but whose box is still what placement's edge grade and a grown paste opening read) and per-layer padstacks. Both text and live-board paths disclose them. An empty tuple does not certify arbitrary custom geometry; exactness still depends on the consumer's supported shapes. Placement edge grading retains approximate findings but marks these variants unmeasured. |
 | `rect_rotation` | float | Residual rectangle tilt in the global frame, in (-90, 90]. `0` for axis-aligned pads (the common case); non-zero only for pads on non-orthogonal angles. |
 | `local_clearance` | float | The pad's **resolved** clearance override in mm (issue #326): its own `(clearance …)` token, else the footprint-level override, else `0` (= use the global/netclass clearance). KiCad enforces `max(the two items' clearances)` per pair; the router's obstacle stamps and `check_drc` honor this the same way. Negative (shrinking) overrides clamp to `0`. |
+| `mask_reach` | float | How far, in mm, other nets' copper keeps from this pad on the outer layers its solder-mask opening lies on: the pad's **resolved** mask margin (its own, else its footprint's, else the board's) plus the project's `solder_mask_to_copper_clearance`; `0` where nothing opens (no copper, no mask layer, a footprint with `allow_soldermask_bridges`). Beside `local_clearance`, not in it: an opening is no clearance rule, and two pads do not keep it from each other. Set by both parse paths; read it through `mask_openings.keep(pad, layer)`, or `mask_openings.pad_asks(pad, layer)` for the larger of the two. |
 | `castellated` | bool | KiCad's `(property pad_prop_castellated)`: a deliberate half-hole pad **on** the board outline. Set by both parse paths. The routing mains run a castellated-landing retract post-pass that pulls track ends landing inside such a pad's edge-clearance zone back to the pad's inner reach (`pcb_modification.retract_castellated_landings`). |
 | `unconnected_layer_mode` | str | KiCad's unconnected-layer mode, from `(remove_unused_layers …)` + `(keep_end_layers …)`: `'keep_all'`, `'remove_all'` or `'remove_except_start_end'`. On a layer the mode removes, KiCad flashes a through-hole pad only when copper reaches its **hole**, so a track ending in the annulus short of the drill is not connected there. Set by both parse paths; `connectivity.pad_unflashed_layers(pad, layers)` names those layers. |
 | `die_length` | float | KiCad's **pad-to-die** length in mm, `(die_length …)` / `PAD.GetPadToDieLength()`: the bond wire or package trace inside the part. KiCad adds it to the net's length in its tuners (start and end pads) and its length/skew DRC (every pad). `0.0` = none declared. Set by both parse paths (#1248); `net_queries.net_match_length` and every length-matching pass add it. |
@@ -403,6 +417,7 @@ layers only.
 | `keepouts` | List[dict] | KiCad keepout rule areas (board-level AND footprint-owned): `{'polygon': [...], 'holes': [...], 'layers': set, 'tracks_allowed': bool, 'vias_allowed': bool, 'copper_pour_allowed': bool, 'pads_allowed': bool, 'footprints_allowed': bool, 'in_footprint': bool, 'owner': str, 'name': str}` (`name` is the area's `(name ...)`, `''` without one: a `.kicad_dru` area predicate names it; `owner` is the key of the footprint a footprint-owned area sits in, `''` for a board-level one; a pad or footprint inside an area that forbids it is KiCad's `items_not_allowed`, graded by `legality.rule_area_item_findings`, #1451) |
 | `pad_to_paste_clearance`, `pad_to_paste_clearance_ratio` | float | The board-level paste margin and ratio from `(setup ...)`, the last term of a pad's paste-margin resolution (#962) |
 | `pad_to_mask_clearance` | float | The board-level solder-mask margin from `(setup ...)`, the last term of a pad's mask-margin resolution |
+| `mask_to_copper_clearance` | float | The project's `solder_mask_to_copper_clearance` (mm), what KiCad's `solder_mask_bridge` check asks for past a mask opening; `0` when the project declares none |
 | `via_protection_setup` | Dict[str, str] | The board's via protection policy, `{token: inner}` for all five tokens (`tenting`, `covering`, `plugging`, `capping`, `filling`), canonicalised from KiCad 10's per-token form and the legacy `(tenting front back)` form; a token the board does not declare takes KiCad's factory value (#962) |
 
 **Paste overrides** (#962). `Pad.paste_margin` / `paste_margin_ratio` and

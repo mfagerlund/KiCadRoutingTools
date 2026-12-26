@@ -18,7 +18,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 for _p in (HERE, os.path.join(HERE, '..', 'py_router')):
     if _p not in sys.path:
         sys.path.insert(0, _p)
-from board_rules import hole_track_clear, pad_more  # noqa: E402  (a pad's own clearance and a bare hole's, one reading for the ends and the plan)
+from board_rules import hole_track_clear, pad_ask, pad_more  # noqa: E402  (a pad's own clearance and a bare hole's, one reading for the ends and the plan)
 
 
 _ORTH = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -1795,11 +1795,10 @@ def plan_twin_joins(pcb, ref, twin, rules):
                     or p.global_y < y0 - m_ - pad_reach(p) or p.global_y > y1 + m_ + pad_reach(p):
                 continue
             ls = _pad_cu_layers(p, cu)
-            lc = getattr(p, 'local_clearance', 0.0) or 0.0
             if ls:
-                d_ = shapely.distance(_pad_shape(p), pts) - max(0.0, lc - clr0)
+                d_ = shapely.distance(_pad_shape(p), pts)
                 for L_ in ls:
-                    add(L_, p.net_id, d_)
+                    add(L_, p.net_id, d_ - max(0.0, pad_ask(p, L_) - clr0))
             if p.drill:
                 hole = np.minimum(hole, shapely.distance(shapely.Point(p.hole_x if p.hole_x is not None else p.global_x,
                                                                        p.hole_y if p.hole_y is not None else p.global_y), pts)
@@ -2266,7 +2265,11 @@ class QfnArray(Array):
         # (...and a pin whose lane DIVED at its pin -- rules 'dive_pins' {part: pins}, qfn_fanout.lattice_method._dives: its
         # destination under its own pins, its via laid at or in its pad before the lattice -- has none: its copper is on
         # the board, a pad and a via of its net the lanes keep off)
-        dived = set((rules.get('dive_pins') or {}).get(ref, ()))
+        # (...and a pin whose way out the board carries already -- rules 'finished_pins' {part: pins}, qfn_fanout.
+        # lattice_method._finished: a bus step's or an earlier step's copper from its pad out past the part's rim or to a
+        # via -- has none either, and asks no service: that copper is the board's, every lane kept off it)
+        self.finished = finished = set((rules.get('finished_pins') or {}).get(ref, ()))
+        dived = set((rules.get('dive_pins') or {}).get(ref, ())) | finished
         every = {p.pad_number for ps in faces.values() for p in ps if p.net_id and p.net_id not in self.supply_nets
                  and p.pad_number not in dived and lane_dest_pads(pcb, ref, p.net_id)}
         self.lane_pins = set(every if lanes is None else lanes) - dived
@@ -2504,7 +2507,8 @@ class QfnArray(Array):
         # (...and a pin JOINED to its stacked twin's in the body (twin_joins) whose lane is the twin's: the join serves it)
         joined_ = {n for n, o_ in twin_joins(pcb, ref).items() if o_ != ref} if TWIN_JOINS and self.twins else set()
         self.served = frozenset(p.pad_number for p in self.pads if p.net_id and (
-            (self.held and p.pad_number not in self.lane_pins) or (p.net_id in joined_ and p.pad_number not in self.lane_pins)
+            p.pad_number in finished or (self.held and p.pad_number not in self.lane_pins)
+            or (p.net_id in joined_ and p.pad_number not in self.lane_pins)
             or any(v.net_id == p.net_id and abs(v.x - p.global_x) <= p.size_x / 2 and abs(v.y - p.global_y) <= p.size_y / 2
                    for v in pcb.vias)))
 
