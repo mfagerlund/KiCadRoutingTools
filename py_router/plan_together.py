@@ -648,6 +648,16 @@ def _ground_of(config, size, drill):
     return size + 2.0 * replace(config, via_size=size, via_drill=drill).via_hole_extra(config.clearance)
 
 
+def _planned_wide(config, nid):
+    """Whether the plan searches net `nid` at the run's track and widens it afterwards where it fits (draw_wide): the power
+    nets, and under --escalation board every net whose class is wider than the run's track. Drawn at the class width unasked,
+    such a track ends up inside the hole clearance of an unplated hole"""
+    if nid in config.power_net_widths:
+        return True
+    from pair_exchange import opt_in
+    return opt_in() and any(config.get_net_track_width(nid, L) > config.track_width + 1e-9 for L in config.layers)
+
+
 def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None, dbg=None, soft=None,
                 start_reach=None, whole=None, exits=0.0, taps=None, cut=None, tap_pads=(),
                 joins=(), verdict=False, small=None, progress=None):
@@ -1007,7 +1017,7 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
     # the board's walls make so, each planned net's own copper's, how far a route's ground reaches past its own: a mask)}
     tight, wide = {}, {}
     for nid in sorted(want | tapn):
-        w_ = max((config.get_net_track_width(nid, L) for L in layers), default=track) if nid in config.power_net_widths else track
+        w_ = max((config.get_net_track_width(nid, L) for L in layers), default=track) if _planned_wide(config, nid) else track
         if w_ > track + 1e-9 and nid in pcb.nets:
             wide[nid] = w_ = round(w_, 6)
             if w_ not in tight:
@@ -2784,7 +2794,7 @@ def route_results(config, routes, small=None, joints=lambda nid: None):
             runs += r_
             vs += v_
         segs = [Segment(start_x=a[0], start_y=a[1], end_x=b[0], end_y=b[1],
-                        width=config.track_width if nid in config.power_net_widths     # (draw_wide's to widen)
+                        width=config.track_width if _planned_wide(config, nid)     # (draw_wide's to widen)
                         else config.get_net_track_width(nid, config.layers[li]), layer=config.layers[li], net_id=nid)
                 for a, b, li in runs if math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-9]
         vias = [Via(x=x, y=y, size=v_, drill=d_, layers=via_layer_pair(config), via_type=via_kind(config), net_id=nid)
@@ -2844,7 +2854,7 @@ def draw_wide(pcb_data, config, results, taps=()):
     it fits beside the board's copper and all the plan lays, `taps` too, narrower down to the run's track where not
     (rail_widths.widen_rails: every rule, hole, edge and keep-out a wider track has to clear, and no pour parted). Found and
     drawn at the run's track they stand clear already; they alone change, the board's own tracks of the net never"""
-    wide = [n for n in results if n in config.power_net_widths]
+    wide = [n for n in results if _planned_wide(config, n)]
     if not wide:
         return
     from rail_widths import widen_rails
