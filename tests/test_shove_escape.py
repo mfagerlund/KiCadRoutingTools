@@ -33,14 +33,19 @@ Rows:
     clean under fine and coarse rules, and under the coarse ones not closed
     without that round.
  13. past a wide track whose axis is far away, under fine and coarse rules.
- 14. a pour one join cuts in two: that join is given up, the other one kept,
-     under fine and coarse rules.
- 15. the same where both joins moved a track of the pour's net: only the one
-     whose copper cut it is given up.
+ 14. a pour one join cuts in two is joined again and both joins stay; without
+     that mending the join is given up and the other one kept, also where
+     nothing but the pour is to blame. Fine and coarse rules.
+ 15. the same where both joins moved a track of the pour's net.
+ 16. the weld: ends that only overlap are joined, also two tracks of the board
+     whose via went; thinner than the net's track only beside a thinner track
+     and only where no board rule sets a minimum.
+ 17. loose copper of the pour's net goes, but none on a pad, on the pour or
+     locked.
   In rows 2, 3 and 11 to 15 kicad-cli's own DRC under the board's project finds nothing
   open and nothing wrong (skipped, said so, where there is no kicad-cli).
 
-    python3 tests/test_shove_escape.py
+    python3 tests/test_shove_escape.py [row number ...]
 """
 import contextlib
 import glob
@@ -585,71 +590,135 @@ def row13_wide_track(tmp):
             check(got == (0, []), f'{tag}: kicad-cli DRC (open, errors) {got}')
 
 
+def _pour_case(tmp, tag, r, want, said):
+    """Row 14's board: `want` = (pads joined, nets with track, opens left)."""
+    n, log, same, path = _stage(tmp, r=r, text=_board(r, twice=True, gnd=True))
+    nets = {s[0] for s in _copper(path)[0]} & {'A', 'C'}
+    check(n == want[0] and not same and nets == want[1] and said in log
+          and not _left(tmp),
+          f'{tag}: joined {n}, {sorted(nets)} ({log.strip()[-160:]})')
+    got = _referee(path)
+    if got is None:
+        print(f'SKIP {tag}: no kicad-cli')
+    else:
+        check(got == (want[2], []),
+              f'{tag}: kicad-cli DRC (open, errors) {got}')
+
+
 def row14_cut_pour(tmp):
     """A's way down cuts the pour that joins two GND pads, which nothing else
     joins; C's way beside it cuts nothing."""
     print('14. a pour cut by one join')
+    import routing_defaults as rd
     import shove_escape as sh
-    real = sh.nearest_nets
+    real, rounds = sh.nearest_nets, rd.SHOVE_MEND_ROUNDS
     for tag, r in (('fine', FINE), ('coarse', COARSE)):
-        b = _board(r, twice=True, gnd=True)
-        sh.nearest_nets = lambda *a: set()             # only the pour to blame
+        _pour_case(tmp, f'{tag}, mended', r, (2, {'A', 'C'}, 0), '')
+        rd.SHOVE_MEND_ROUNDS = 0
         try:
-            n, log, same, _p = _stage(tmp, r=r, text=b)
+            _pour_case(tmp, f'{tag}, not mended', r, (1, {'C'}, 1), 'GND worse')
+            sh.nearest_nets = lambda *a: set()         # only the pour to blame
+            _pour_case(tmp, f'{tag}, one by one', r, (1, {'C'}, 1),
+                       'GND worse')
         finally:
-            sh.nearest_nets = real
-        check(n == 0 and same and 'GND worse' in log and 'board unchanged' in log,
-              f'{tag}: all thrown away with only the pour to blame ({n}, '
-              f'{log.strip()[-160:]})')
-        n, log, same, path = _stage(tmp, r=r, text=b)
-        nets = {s[0] for s in _copper(path)[0]}
-        check(n == 1 and not same and 'again without 1 of 2 pad(s)' in log
-              and 'C' in nets and 'A' not in nets and not _left(tmp),
-              f'{tag}: C kept without A ({n}, {log.strip()[-160:]})')
-        got = _referee(path)
-        if got is None:
-            print(f'SKIP {tag}: no kicad-cli')
-        else:
-            check(got == (1, []), f'{tag}: kicad-cli DRC (open, errors) {got}')
+            sh.nearest_nets, rd.SHOVE_MEND_ROUNDS = real, rounds
 
 
 def row15_moved_pour(tmp):
     """Row 14 with GND among the nets both joins moved, as a ground track in
     the way is on a real board."""
     print('15. a pour both joins moved, cut by one')
+    import routing_defaults as rd
     import shove_escape as sh
-    real = sh.close
+    real, rounds = sh.close, rd.SHOVE_MEND_ROUNDS
 
     def close(bd, i, pads, *a, **k):
         ok = real(bd, i, pads, *a, **k)
         bd.moved = list(bd.moved) + [n for n, o in bd.pcb.nets.items()
                                      if o.name == 'GND']
         return ok
-    for tag, r in (('fine', FINE), ('coarse', COARSE)):
-        sh.close = close
-        try:
-            n, log, same, path = _stage(tmp, r=r,
-                                        text=_board(r, twice=True, gnd=True))
-        finally:
-            sh.close = real
-        nets = {s[0] for s in _copper(path)[0]}
-        check(n == 1 and not same and 'again without 1 of 2 pad(s)' in log
-              and 'C' in nets and 'A' not in nets and not _left(tmp),
-              f'{tag}: C kept without A ({n}, {log.strip()[-160:]})')
-        got = _referee(path)
-        if got is None:
-            print(f'SKIP {tag}: no kicad-cli')
-        else:
-            check(got == (1, []), f'{tag}: kicad-cli DRC (open, errors) {got}')
+    sh.close = close
+    try:
+        for tag, r in (('fine', FINE), ('coarse', COARSE)):
+            rd.SHOVE_MEND_ROUNDS = rounds
+            _pour_case(tmp, f'{tag}, mended', r, (2, {'A', 'C'}, 0), '')
+            rd.SHOVE_MEND_ROUNDS = 0
+            _pour_case(tmp, f'{tag}, not mended', r, (1, {'C'}, 1), 'GND worse')
+    finally:
+        sh.close, rd.SHOVE_MEND_ROUNDS = real, rounds
+
+
+def row16_weld(_tmp):
+    """Ends that only overlap by their round caps are joined end to end."""
+    print('16. the weld')
+    import types
+    import shove_escape as sh
+    S = sh.Seg
+
+    def weld(segs, floor=0.0, block=lambda s: False):
+        bd = types.SimpleNamespace(
+            rules=types.SimpleNamespace(track=lambda _n: 0.2,
+                                        floor_of={1: floor}),
+            segs=list(segs), vias=[], layers=['F', 'B'],
+            conflicts=lambda s: ['x'] if block(s) else [])
+        sh._weld(bd, 1)
+        return [(round(s.x1, 3), round(s.y1, 3), round(s.x2, 3),
+                 round(s.y2, 3), s.w) for s in bd.segs[len(segs):]]
+    old = object()
+    a = S(1, 0, 0, 0, 5, 0.127, 0, orig=old)
+    b = S(1, -2, 1.55, 0, -0.05, 0.2, 0, orig=old)
+    got = weld([a, b])
+    check(len(got) == 1 and {got[0][:2], got[0][2:4]} == {(0, 0), (0, -0.05)},
+          f'two tracks of the board whose via was cut away: {got}')
+    side = S(1, -2, 2, 0, 2, 0.2, 0, orig=old)
+    check(weld([a, side]) == [], "a track of the board that ends on another's "
+          'side is left alone')
+    # a new piece whose own next piece is nearer than the track it overlaps
+    n1 = S(1, 0, -0.05, -0.02, -0.07, 0.2, 0, new=True)
+    n2 = S(1, -0.02, -0.07, -3, -3, 0.2, 0, new=True)
+    got = weld([a, n1, n2])
+    check(any((0, 0) in (g[:2], g[2:4]) for g in got),
+          f'beside its own short piece: {got}')
+    thick = lambda s: s.w > 0.15
+    n3 = S(1, -2, -2, 0, -0.05, 0.2, 0, new=True)
+    got = weld([a, n3], block=thick)
+    check([g[4] for g in got] == [0.127],
+          f'no room, no minimum on the board: as thin as its neighbour {got}')
+    got = weld([a, n3], floor=0.2, block=thick)
+    check(got == [], f'no room, the board sets a minimum: none {got}')
+
+
+def row17_loose(_tmp):
+    """Copper of the pour's net that a cut left on no pad and no pour goes."""
+    print('17. loose copper of the pour')
+    import types
+    import shove_escape as sh
+    S = sh.Seg
+
+    def left(pour=False, pads=(), locked=False):
+        s = S(1, 0, 0, 1, 0, 0.2, 0, locked=locked)
+        bd = types.SimpleNamespace(segs=[s], vias=[])
+        bd.groups = lambda _n: [dict(pour=pour, pads=list(pads),
+                                     segs=list(bd.segs), vias=[])]
+        return sh.drop_loose(bd, [1]), len(bd.segs)
+    for tag, kw, want in (('loose', {}, (True, 0)),
+                          ('on the pour', {'pour': True}, (False, 1)),
+                          ('on a pad', {'pads': ['p']}, (False, 1)),
+                          ('locked', {'locked': True}, (False, 1))):
+        got = left(**kw)
+        check(got == want, f'{tag}: {got}')
 
 
 def main():
-    for row in (row1_default_path, row2_board, row3_hostile, row4_held,
+    rows = (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
                 row9_files, row10_settle, row11_order,
                 row12_exit_lane, row13_wide_track, row14_cut_pour,
-                row15_moved_pour):
-        _in_tmp(row)
+                row15_moved_pour, row16_weld, row17_loose)
+    want = set(sys.argv[1:])            # row numbers; none = all
+    for n, row in enumerate(rows, 1):
+        if not want or str(n) in want:
+            _in_tmp(row)
     print(f'\n{len(FAILS)} failure(s)')
     return 1 if FAILS else 0
 

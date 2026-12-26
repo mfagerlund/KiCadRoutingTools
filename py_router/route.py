@@ -1502,6 +1502,7 @@ def _shove_rules(pcb, config, project_from=None):
         wide = max(config.get_net_track_width(i, l) for l in used)
         per = [config.rule_floors(i, l) for l in used]
         w = max(f.get('track_width', 0.0) for f in per)
+        r.floor_of[i] = w
         r.track_min_of[i] = w or wide
         r.track_of[i] = max(wide, r.track_min_of[i])
         size, drill = config.net_via(i)
@@ -1706,7 +1707,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
                        hole_to_hole_clearance=rules.hole_to_hole,
                        board_edge_clearance=rules.edge_clearance,
                        hole_clearance=rules.hole_clearance,
-                       min_track_width=min(rules.track_min_of.values()),
+                       min_track_width=thin,
                        min_via_diameter=min(v[0] for v in
                                             rules.via_min_of.values()),
                        min_via_drill=min(v[1] for v in
@@ -1777,7 +1778,14 @@ def _shove_escape_stage(output_file, config, project_from=None,
         print(f"  Shove escape: {len(jobs)} open pad(s) on "
               f"{len({j[0] for j in jobs})} net(s): "
               f"{', '.join(sorted({names[j[0]] for j in jobs}))}")
-        before = kbefore = None
+        # The narrowest track a rule of the board lets any net have; a net
+        # without such a rule keeps the width its tracks already have.
+        used_w = {}
+        for s in pcb.segments:
+            used_w[s.net_id] = min(s.width, used_w.get(s.net_id, s.width))
+        thin = min(rules.floor_of.get(i) or min(w, used_w.get(i, w))
+                   for i, w in rules.track_min_of.items())
+        before = kbefore = after = None
         known = {}, {}, {}      # what the searches found, for all passes
         src = output_file        # the board as it was
 
@@ -1785,7 +1793,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
             """(why not, nets to blame, new copper KiCad refuses, nets
             closed, the line of a kept board) of bd written to tmp, against
             the board as it was; None: no verdict."""
-            nonlocal before, kbefore
+            nonlocal before, kbefore, after
             gone_s, gone_v, new_s, new_v = _sh.changes(bd)
             _stage_lap_board(src, tmp)
             loose = []
@@ -1807,6 +1815,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
             if before is None:
                 before = _drc(src, pcb, rules)
             pcb_a, bad_a, fills_a = _open(tmp)
+            after = bad_a, fills_a
             blame, why, off = set(), [], []
             if set(fills_a) != set(fills):
                 print("  Shove escape: not kept (no exact fill of the "
@@ -1883,24 +1892,127 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 f"{len(gone_s)} track(s)/{len(gone_v)} via(s) out, "
                 f"{len(new_s)}/{len(new_v)} in")
 
+        def _mend(bd, won, got):
+            """What _judge says of bd once the pours its joins cut in two
+            hold together again: a pad of each part cut off joined to the
+            main body, like any open pad. bd is as it was where that does not
+            get it past the pour check."""
+            snap, pours = bd.snapshot(), bd.pours
+            tried = set()
+            for _round in range(defaults.SHOVE_MEND_ROUNDS):
+                off = [(i, x, y) for i in after[1] for x, y in
+                       sorted(set(after[0].get(i, ())) - set(bad.get(i, ())))]
+                bd.pours = after[1]
+                done = _sh.drop_loose(bd, after[1])
+                if not off and not done:
+                    return got
+                state_ = tuple(off)
+                for i, x, y in [j for j in sorted(off, key=lambda j: min(
+                        (_sh._pt_seg(j[1], j[2], *a, *b)
+                         for _l, p in after[1][j[0]]
+                         for a, b in zip(p, _np.roll(p, -1, 0))),
+                        default=0.0))
+                        if (state_, j) not in tried][
+                            :defaults.SHOVE_MEND_PADS]:
+                    tried.add((state_, (i, x, y)))
+                    pad = min((q for q in bd.pads if q.net == i),
+                              key=lambda q: (q.x - x) ** 2 + (q.y - y) ** 2)
+                    if _sh.close(bd, i, [pad],
+                                 lambda n: names.get(n, str(n))):
+                        done = True
+                        break
+                if not done:
+                    break
+                new = _judge(bd, won)
+                if new is None:
+                    return None
+                got = new
+            if any(set(after[0].get(i, ())) - set(bad.get(i, ()))
+                   for i in after[1]):
+                bd.restore(snap)
+                bd.pours = pours
+            return got
+
+        def _singly(bd, won, todo):
+            """Join the jobs `todo` onto the board bd one at a time, each
+            judged alone and taken back when it fails: (nets closed, line) of
+            the last board kept, None when none was."""
+            got_any, none = None, 0
+            won = dict(won)
+            for job in todo:
+                if none >= defaults.SHOVE_NOT_CLOSED_BUDGET:
+                    break
+                i, x, y = job
+                pad = min((q for q in bd.pads if q.net == i), default=None,
+                          key=lambda q: (q.x - x) ** 2 + (q.y - y) ** 2)
+                if pad is None or _sh._joined(bd, i, [pad]):
+                    continue
+                snap, pours = bd.snapshot(), bd.pours
+                if not _sh.close(bd, i, [pad],
+                                 lambda n: names.get(n, str(n))):
+                    none += 1
+                    continue
+                trial = {**won, job: [i] + bd.moved}
+                got = _judge(bd, trial)
+                if got is not None and got[0]:
+                    got = _mend(bd, trial, got)
+                if got is None:
+                    break
+                if got[0]:
+                    bd.restore(snap)
+                    bd.pours = pours
+                    print(f"  Shove escape: {pad.ref} alone not kept "
+                          f"({'; '.join(got[0][:6])})")
+                    continue
+                os.replace(tmp, output_file)
+                won, got_any = trial, (got[3], got[4])
+            return got_any
+
+        def _was():
+            nonlocal src
+            if src == output_file:
+                src = tmp[:-len('.kicad_pcb')] + '.was.kicad_pcb'
+                _stage_lap_board(output_file, src)
+
+        def _fall_back():
+            """No set of joins passed: each on its own, on the board as it
+            was."""
+            nonlocal closed, state
+            _was()
+            bd = _sh.Board(pcb, rules, fills, hold)
+            bd.avoid = avoid
+            bd.paths, bd.fixed_maps, bd.reach = known
+            one = _singly(bd, {}, [j for j in jobs if j not in noway])
+            if one is None:
+                return []
+            closed, state = one[0], 'as kept'
+            print(f"  Shove escape: kept -- {one[1]}, "
+                  f"{_time.time() - t0:.1f} s")
+            return closed
+
         dropped, avoid, again = set(), [], set()
+        noway, _pass = set(), 0       # noway: none on the board as it was
         for _pass in range(4):
             order = [j for j in jobs if j not in dropped]
             bd, won, lost, rest, stuck = _join_all(order, avoid)
             dropped |= set(lost)
+            noway |= stuck
             if not won:
-                return []
+                return _fall_back() if dropped - noway else []
             got = _judge(bd, won)
+            if got is not None and got[0]:
+                got = _mend(bd, won, got)
             if got is None:
                 return []
             why, blame, off, shut, line = got
             if not why:
-                if len(lost + rest) > len(stuck):      # other orders below
-                    src = tmp[:-len('.kicad_pcb')] + '.was.kicad_pcb'
-                    _stage_lap_board(output_file, src)
+                gated = [j for j in jobs if j in dropped and j not in lost]
+                if len(lost + rest) > len(stuck) or gated:   # more below
+                    _was()
                 # (one step: a full disk or a crash leaves the old board)
                 os.replace(tmp, output_file)
                 closed, state = shut, 'as kept'
+                kept = bd, won
                 # The order decides who finds room: what an early join moves
                 # can stand in the only exit of a later pad. Again from the
                 # board as it was, the pads the last order left without a way
@@ -1939,6 +2051,15 @@ def _shove_escape_stage(output_file, config, project_from=None,
                         continue
                     os.replace(tmp, output_file)
                     closed, line, best = got[3], got[4], len(last)
+                    kept = bd, won
+                # Those the check took out as a group, now one by one.
+                if gated:
+                    print(f"  Shove escape: kept -- {line}; the "
+                          f"{len(gated)} pad(s) left out again, one by one")
+                    one = _singly(*kept, gated + [j for j in last
+                                                  if j not in noway])
+                    if one is not None:
+                        closed, line = one
                 print(f"  Shove escape: kept -- {line}, "
                       f"{_time.time() - t0:.1f} s")
                 return closed
@@ -1960,11 +2081,11 @@ def _shove_escape_stage(output_file, config, project_from=None,
             print(f"  Shove escape: pass {_pass + 1} not kept "
                   f"({'; '.join(why[:6])}); "
                   + (f"again without {len(out)} of {len(won)} pad(s)"
-                     if out and len(out) < len(won) else "board unchanged"))
+                     if out and len(out) < len(won) else "now one by one"))
             if not out or len(out) == len(won):
-                return []
+                return _fall_back()
             dropped |= out
-        return []
+        return _fall_back()
     except Exception as e:  # the stage is optional; the board stays
         print(f"  Shove escape: stopped ({type(e).__name__}: {e}); board "
               f"{state}")

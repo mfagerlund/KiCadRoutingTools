@@ -64,6 +64,8 @@ class Rules:
     pair: Optional[object] = None      # f(net_a, net_b, layer) -> clearance
     # a net's own minimum where the board's rules give it one
     track_min_of: Dict[int, float] = field(default_factory=dict)
+    # the part of it a rule of the board sets (0 = none, only the class width)
+    floor_of: Dict[int, float] = field(default_factory=dict)
     via_min_of: Dict[int, Tuple[float, float]] = field(default_factory=dict)
     route_layers: Optional[frozenset] = None   # layer indexes, None = all
 
@@ -1211,6 +1213,22 @@ def _useful(g):
     return bool(g['pads']) or sum(s.length() for s in g['segs']) >= KEEP_PIECE
 
 
+def _pour_near(bd, net, pts):
+    """The point of the net's pour outline nearest to any of `pts`."""
+    best = None
+    for _layer, poly in bd.pours.get(net) or ():
+        a, d = poly, np.roll(poly, -1, 0) - poly
+        for p in pts:
+            t = np.clip(((p - a) * d).sum(1)
+                        / np.maximum((d * d).sum(1), 1e-12), 0, 1)
+            q = a + d * t[:, None]
+            r = np.hypot(*(q - p).T)
+            k = int(np.argmin(r))
+            if best is None or r[k] < best[0]:
+                best = r[k], q[k]
+    return best and (float(best[1][0]), float(best[1][1]))
+
+
 def _join(bd, net, walls, before=None, pads=None, log=None):
     """Join the net's groups. `pads`: the pads of the open connection to
     close (a target); None = every group that `before` (a map pad id -> group
@@ -1276,6 +1294,15 @@ def _join(bd, net, walls, before=None, pads=None, log=None):
             path = _search(bd, net, a, rest, box, walls, pour)
             if path:
                 break
+            # The pour may begin beyond that window: up to its nearest edge.
+            q = _pour_near(bd, net, ax) if pour and pads else None
+            if q and not (box[0] <= q[0] <= box[2]
+                          and box[1] <= q[1] <= box[3]):
+                path = _search(bd, net, a, rest, (
+                    min(box[0], q[0] - m), min(box[1], q[1] - m),
+                    max(box[2], q[0] + m), max(box[3], q[1] + m)), walls, pour)
+                if path:
+                    break
             # A pad of a fine row is left along its centre line or not at
             # all, and the raster need not run through one at the far end.
             far = [] if pour or not pads else [
@@ -1509,18 +1536,49 @@ def _prune(bd, net):
             return
 
 
+def drop_loose(bd, nets):
+    """Take out the copper of `nets` that is on no pad and on no part of the
+    pour any more: what a cut left of a stitching via and its track. True when
+    there was any."""
+    n = 0
+    for net in nets:
+        for g in bd.groups(net):
+            if g['pour'] or g['pads'] or any(
+                    o.locked for o in g['segs'] + g['vias']):
+                continue
+            for s in g['segs']:
+                bd.segs.remove(s)
+            for v in g['vias']:
+                bd.vias.remove(v)
+            n += 1
+    return n > 0
+
+
 def _weld(bd, net):
     """Run each loose end of the net's new track on to the track end it only
     overlaps: round caps that touch carry current but are no joint to the
     connectivity checks."""
     mine = [s for s in bd.segs if s.net == net]
+    ends = {}       # track end -> what it hangs together with, end on end
+
+    def at(x, y, layer):
+        k = round(x, 4), round(y, 4), layer
+        while ends.setdefault(k, k) != k:
+            k = ends[k]
+        return k
     for s in mine:
-        if s.orig is not None:
-            continue
+        ends[at(s.x1, s.y1, s.layer)] = at(s.x2, s.y2, s.layer)
+    for v in bd.vias:
+        if v.net == net:
+            for l in range(1, len(bd.layers)):
+                ends[at(v.x, v.y, l)] = at(v.x, v.y, 0)
+    for s in mine:
         for x, y in ((s.x1, s.y1), (s.x2, s.y2)):
             best = None
             for o in mine:
-                if o is s or o.layer != s.layer:
+                # (never its own next piece, which may well be the nearest)
+                if o is s or o.layer != s.layer or \
+                        at(o.x1, o.y1, o.layer) == at(x, y, s.layer):
                     continue
                 d = math.dist((x, y), _foot(x, y, o))
                 # (at the same distance the one it meets end to end)
@@ -1529,16 +1587,32 @@ def _weld(bd, net):
                 if d < (s.w + o.w) / 2 and (best is None
                                             or (d, e) < best[:2]):
                     best = (d, e, o)
+            # Two tracks the board came with: only end on end, where the via
+            # that held both was cut away.
+            if best and s.orig is not None and \
+                    best[1] >= (s.w + best[2].w) / 2:
+                continue
             if best and best[1] > EPS:
                 o = best[2]
-                # (new copper keeps the net's minimum beside a thinner track)
-                w = max(min(s.w, o.w), bd.rules.track(net))
-                for to in (_joint(x, y, o, w), _foot(x, y, o)):
+                # New copper keeps the net's minimum beside a thinner track.
+                # Where that does not fit and no rule of the board sets the
+                # net a minimum, as thin as the thinner of the two it ties.
+                wide = max(min(s.w, o.w), bd.rules.track(net))
+                thin = wide if bd.rules.floor_of.get(net) else min(s.w, o.w)
+                end = min(((o.x1, o.y1), (o.x2, o.y2)),
+                          key=lambda p: math.dist((x, y), p))
+                for w, to in ((w, to) for w in sorted({wide, thin})[::-1]
+                              for to in (_joint(x, y, o, w), _foot(x, y, o))):
                     if math.dist((x, y), to) <= EPS:
-                        break
+                        # on the axis of o, short of its end: on to that end
+                        if best[1] >= (s.w + o.w) / 2:
+                            break
+                        to = end
                     t = Seg(net, x, y, *to, w, s.layer, new=True)
                     if not bd.conflicts(t):
                         bd.segs.append(t)
+                        if to == end:
+                            ends[at(x, y, s.layer)] = at(*to, s.layer)
                         break
 
 
