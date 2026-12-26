@@ -456,7 +456,8 @@ it (back to the first pad, surviving via or junction), and the net routes clear
 of the pad (`pad_contact.rip_pad_contacts`). KiCad-locked and sense-held copper
 and protected nets stay, under the #521 rules: naming a protected net exactly
 in `--nets` lifts it. A pad with no net and a net tie's partner pad are not
-contacts. The copper is not given back if the reroute fails: an open net is
+contacts, nor for a track the pad of another part that one of its own net lies
+on in the board as given (`PCBData.overlaid_pads`; the run names those). The copper is not given back if the reroute fails: an open net is
 named by the run's own tally, and is not a short. The rips are
 `pad_contact_rips` in `--json-out` and the `JSON_SUMMARY`.
 
@@ -776,6 +777,8 @@ is graded by `check_drc` at the pair's own value instead, and these methods retu
   guard prices every foreign pad this way, with `other_type='track'` (#1574).
   `pad_pair_clearance_before_override(...)` stops short of the override, for a site that
   keeps its own override handling.
+  Against copper that is no pad, both are never less than the reach of the pad's mask
+  opening on `layer` (`mask_openings.keep`; no layer: a via's, which meets both sides).
 - `max_pair_clearance(base=None)` — an upper bound over every pair: the radius a
   prefilter must reach. `pair_clearance_inert()` is True when no class map, layer rule,
   track rule or coupled-pair rule is installed, so a hot loop can keep its flat term.
@@ -894,15 +897,6 @@ assert config.pair_clearance(1, 3, kind='stack') == 0.4        # via-via: max ov
 | `target_swap_crossing_penalty` | `1000.0` | Penalty for crossing assignments during target swap |
 | `crossing_layer_check` | `True` | Only count crossings between routes sharing a layer |
 | `quick` | `0` | `--quick LEVEL` on `route.py` / `route_diff.py`. `0` routes to ship. `1`, a placement review's first round: `route.py` skips its recovery tail (net rescue, terminal escalation, plane finalize, reconciliation laps). `2`, the seed judge: also skips every pass that only polishes copper for shipping; the engines read it from here (`cleanup_pipeline`'s graze, cycle, neck and smoothing passes, the seam re-asks, the plane-fragility field), so both fronts see one value. The board is a diagnosis, not one to ship |
-
-### Bus routing
-
-| Field | Default | Meaning |
-|-------|---------|---------|
-| `bus_enabled` | `False` | Detect and route bus groups together |
-| `bus_detection_radius` | `5.0` | Max endpoint spread to form a bus |
-| `bus_min_nets` | `2` | Minimum nets per bus |
-| `lane_free_mm` | `{}` | `{net_id: mm}`: how far a bus member's lane is free about its group's corridor, half the bus's own width (`lane_price.record_bus_lane_free`, under `bus_enabled`). A field, so a net's own-via or layer-cost copy of the config prices the lane as the run's config does. Engine-set only |
 
 ### Guide corridor and keepouts
 

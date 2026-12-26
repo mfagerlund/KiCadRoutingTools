@@ -99,6 +99,7 @@ from routing_common import (
     get_common_config_kwargs, warn_targets_outside_board,
     power_branch_ids as _power_branch_ids,
 )
+import retired_flags
 import routing_defaults as defaults
 from keep_away import keep_away_entries   # #1146
 from pcb_modification import bump_copper_epoch, merge_close_route_vias
@@ -310,7 +311,6 @@ _FINALIZE_ROUTE_KNOBS = (
     'mps_unroll', 'mps_reverse_rounds', 'mps_layer_swap',
     'mps_segment_intersection', 'keepout_enabled', 'keepout_layer',
     'guide_corridor_enabled', 'guide_corridor_layer', 'guide_corridor_spacing',
-    'bus_enabled', 'bus_detection_radius', 'bus_min_nets',
     'keep_away', 'keep_away_free', 'keep_away_cost',
     # Net-filtered keep-outs (net_keepouts.py), resolved from the step's
     # .kicad_dru: a reconnect of a bound net must stay out of the regions the
@@ -415,6 +415,7 @@ def _emit_summary_min(gate_report: Optional[dict] = None,
                       pad_contacts: Optional[list] = None,
                       pad_grazes: Optional[list] = None,
                       forced_contacts: Optional[list] = None,
+                      mask_openings: Optional[list] = None,
                       deferred_audits: Optional[list] = None,
                       deferred_owed: Optional[list] = None) -> None:
     """Print the ONE compact verdict line for an outermost run.
@@ -470,6 +471,9 @@ def _emit_summary_min(gate_report: Optional[dict] = None,
             # the pads it reaches through part copper that covers them (check_drc.forced_pad_windows): KiCad
             # reports each, the footprint forces it
             _min['forced_contacts'] = sorted({c['pad'] for c in forced_contacts})
+        if mask_openings:
+            # the nets in the mask opening of another net's pad
+            _min['mask_openings'] = sorted({r['net'] for r in mask_openings})
         if deferred_audits:
             # --defer-audits: NOT run on this step's board; a later step's.
             _min['deferred_audits'] = list(deferred_audits)
@@ -2397,8 +2401,12 @@ def _late_pour_redundant_prune(pcb_data, output_file, return_results,
     which tracks the pour has made redundant. Same plumbing and scope as
     _late_strict_collapse1063: the written file on the CLI, the write model on
     the GUI; the run's nets plus every net whose copper it changed; only the
-    copper this run laid (input copper is told from it by VALUE,
-    input_signature), never locked or sense-held copper. A via the removal
+    copper this run laid, never locked or sense-held copper. Input copper is
+    told from it by the line it lies on (input_signature,
+    improvement_gate.tracks_along), whatever pieces it is in by now: a tie
+    that an earlier step laid from a ball to its via, two of its pieces joined
+    into one on the way, was taken for this run's and removed, and a later
+    step cut the pour that had carried the ball since. A via the removal
     leaves dangling is the dangling-via sweep's, which runs after it.
     ``clearances_by_name`` ({net name: class clearance}) carves the fill the
     removal is held to at each foreign item's class, as KiCad refills, and
@@ -2415,8 +2423,7 @@ def _late_pour_redundant_prune(pcb_data, output_file, return_results,
     its routes cross the pour where a pruned track kept the way shut.
     Returns the number of segments removed."""
     import copy as _copy
-    from collections import Counter
-    from improvement_gate import copper_signature, copper_item_key
+    from improvement_gate import copper_signature, tracks_along
     from pcb_modification import prune_pour_redundant_tracks
     try:
         rd = None
@@ -2460,27 +2467,13 @@ def _late_pour_redundant_prune(pcb_data, output_file, return_results,
                   f"{', ...' if len(still_open) > 6 else ''}), which a later "
                   f"step routes across the pour")
             return 0
-        left = {n: Counter(c) for n, c in (input_signature or {}).items()}
+        given = tracks_along(board.segments, input_signature, name_of.get)
         # The finalize's copper ties a pad or a piece of pour the fill was
         # read as cut off (a pad on a pinched fill island): no reading of the
         # fill here takes it back.
-        spare = {n: Counter(c) for n, c in (finalize_laid or {}).items()}
-        owned = set()
-        spared = 0
-        for s in board.segments:
-            nm = name_of.get(s.net_id)
-            c = left.get(nm)
-            k = copper_item_key(s)
-            if c and c[k] > 0:
-                c[k] -= 1                   # input copper
-                continue
-            f = spare.get(nm)
-            if f and f[k] > 0:
-                f[k] -= 1                   # the finalize's
-                if s.net_id in scope:
-                    spared += 1
-                continue
-            owned.add(id(s))
+        spare = tracks_along(board.segments, finalize_laid, name_of.get) - given
+        spared = sum(1 for s in board.segments if id(s) in spare and s.net_id in scope)
+        owned = {id(s) for s in board.segments} - given - spare
         nc = None
         if clearances_by_name:
             nc = {nid: clearances_by_name[nm] for nid, nm in name_of.items()
@@ -4102,9 +4095,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 heuristic_weight: float = defaults.HEURISTIC_WEIGHT,
                 turn_cost: int = 1000,
                 direction_preference_cost: int = defaults.DIRECTION_PREFERENCE_COST,
-                bus_enabled: bool = False,
-                bus_detection_radius: float = 5.0,
-                bus_min_nets: int = 2,
                 guide_corridor_enabled: bool = False,
                 guide_corridor_layer: str = "User.1",
                 guide_corridor_spacing: float = 0.0,
@@ -4513,9 +4503,15 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         print("Using provided PCB data...")
     _clk.mark("load board")
     # Mask artwork keeps new copper out unless the run opts out. An in-memory
-    # board handed to a nested sub-run keeps what its parent run chose.
-    if not _pcb_in_memory or pcb_data.board_info.mask_keepouts is None:
+    # board handed to a nested sub-run keeps what its parent run chose; the
+    # plugin hands every run of a session the same board, and each has its own
+    # choice.
+    if final_reconcile or not _pcb_in_memory or pcb_data.board_info.mask_keepouts is None:
         pcb_data.board_info.mask_keepouts = bool(mask_keepouts)
+    # ...and what the pads' own openings keep other nets off goes with it
+    import mask_openings
+    mask_openings.set_reach(pcb_data.footprints, pcb_data.board_info)
+    _mask_had = mask_openings.entered(pcb_data) if final_reconcile else []
     # #1279: the board's `sense:<REF>.<PAD>` groups -- protected, or why not.
     from sense_branch import report as _sense_report
     _sense_report(pcb_data)
@@ -5106,8 +5102,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         layers=layers, max_iterations=max_iterations,
         max_probe_iterations=max_probe_iterations, heuristic_weight=heuristic_weight,
         turn_cost=turn_cost, direction_preference_cost=direction_preference_cost,
-        bus_enabled=bus_enabled, bus_detection_radius=bus_detection_radius,
-        bus_min_nets=bus_min_nets,
         guide_corridor_enabled=guide_corridor_enabled, guide_corridor_layer=guide_corridor_layer,
         guide_corridor_spacing=guide_corridor_spacing,
         keepout_enabled=keepout_enabled, keepout_layer=keepout_layer,
@@ -5244,8 +5238,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     if keep_input_copper:
         object.__setattr__(config, '_keep_input_copper', True)
 
-    # The SE loop needs the strategy to apply the explicit 'bus' ordering.
-    config.ordering_strategy = ordering_strategy
     # #622 victim-priority restore scoping: the endgame sweep fires only in
     # a reconcile SUB-run (final_reconcile=False), where no deeper recovery
     # tier exists to pre-empt -- measured, firing in the outermost run's
@@ -5695,10 +5687,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # whose rule is gone must not keep the last run's regions. A nested
     # sub-run takes its parent's resolved list, as it takes the #498 map: the
     # output's .kicad_dru does not exist yet mid-run.
-    from net_keepouts import attach as _nk_attach
+    # (But for the ways held free to a converter's coil: what is still open when
+    # this run's own routing is done may take one, a thin switch node being the
+    # lesser harm.)
+    from net_keepouts import attach as _nk_attach, graded as _nk_graded
     _nk_attach(pcb_data, net_keepouts if net_keepouts is not None
                else getattr(getattr(config, 'rules', None), 'net_keepouts', None))
-    _reconcile_kwargs['net_keepouts'] = list(getattr(pcb_data, '_net_keepouts', None) or [])
+    _reconcile_kwargs['net_keepouts'] = _nk_graded(pcb_data)
     # #1678 / #1676: a nested run reads the output, whose .kicad_dru sibling
     # does not exist yet, so it carries what this run resolved.
     if edge_floors is not None:
@@ -5766,9 +5761,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     net_ids = filter_routable_nets(pcb_data, net_ids)
 
     # Apply net ordering strategy
-    if ordering_strategy in ("mps", "bus"):
-        # 'bus' = mps base order; the SE loop then moves bus groups to the
-        # front (members middle-out). Explicit form of what --bus implied.
+    if ordering_strategy == "mps":
         net_ids, mps_layer_swaps = order_nets_mps(
             pcb_data=pcb_data,
             net_ids=net_ids,
@@ -5899,67 +5892,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         print(f"\nRouting {total_routes} single-ended net(s)...")
         print("=" * 60)
 
-    # Global planning pass (#589, KICAD_GLOBAL_PLAN=1 opt-in): rough-route
-    # every net once against a throwaway base-style map (probes commit
-    # nothing). Predicted paths become the plan's products: soft corridor
-    # reservations (folded owner-exempt into every obstacle build via
-    # global_plan.add_plan_source), a plan-informed net order (the #472
-    # direct-first partition is preserved), clique-aware per-net layer
-    # preferences (a soft step-cost discount applied in the SE loop), and
-    # optional plan-driven stub layer swaps. The pass runs HERE -- before
-    # the base obstacle map -- because the swaps MUTATE stub copper, which
-    # must precede every map/cache build (the MPS-swap precedent); its
-    # probe map is built and discarded locally either way. Engine-level,
-    # so the GUI gets it for free. Probe iterations join total_iterations
-    # so the pass is graded honestly against spending the same budget on
-    # detailed search.
-    # TOP-LEVEL RUNS ONLY: gated on final_reconcile, the structural
-    # recursion guard every internal sub-run clears (the reconcile laps and
-    # the repair_planes reconnects) -- planning exists to pre-route an open
-    # board, and on a finished board the probes are slow and useless
-    # (glasgow: the reconcile sub-run burned 11.6s / 92k iterations probing
-    # 19 nets against full copper for 0 usable conflicts). Coupling note: a
-    # deliberate top-level final_reconcile=False run also skips the plan.
-    from global_plan import (plan_global_routes, apply_plan_order,
-                             apply_plan_layer_swaps)
-    _gp_layer_map = {name: i for i, name in enumerate(config.layers)}
-    _gplan = (plan_global_routes(pcb_data, config, single_ended_nets,
-                                 _gp_layer_map, verbose=verbose,
-                                 net_clearances=net_clearances)
-              if final_reconcile else None)
-    if _gplan is not None:
-        config._global_plan = _gplan
-        _gp_nets_in = list(single_ended_nets)
-        single_ended_nets = order_by_priority(order_pin_joins_last(
-            apply_plan_order(single_ended_nets, _gplan,
-                             front_ids=_direct_front_ids)), config.net_priorities)
-        # #589 scorer dump: plan state as JSON for offline order/layer
-        # evaluation; _DUMP_EXIT stops here (before swaps mutate copper)
-        # so a dump run costs probe-time only.
-        if env_knobs.GLOBAL_PLAN.get('dump'):
-            from global_plan import dump_plan
-            dump_plan(env_knobs.GLOBAL_PLAN['dump'], _gplan, _gp_nets_in,
-                      single_ended_nets, _direct_front_ids, config)
-            if env_knobs.GLOBAL_PLAN.get('dump_exit'):
-                import sys as _sys
-                _sys.exit(0)
-        total_iterations += _gplan.probe_iterations
-        total_layer_swaps += apply_plan_layer_swaps(
-            pcb_data, config, _gplan, single_ended_nets,
-            all_segment_modifications, all_swap_vias,
-            all_stubs_by_layer=all_stubs_by_layer,
-            can_swap_to_top_layer=can_swap_to_top_layer, verbose=verbose)
-        # #589 escape fanout: dogbone the plan-assigned ends the swap path
-        # could not serve (bare pads / no pad-center via fit) -- still
-        # BEFORE the base map build, so all downstream maps see the copper.
-        from global_plan import apply_plan_escape_fanout
-        apply_plan_escape_fanout(pcb_data, config, _gplan,
-                                 single_ended_nets, all_swap_vias,
-                                 all_swap_segments, verbose=verbose)
-
     # #1842: a via-span step's escapes -- a via of the span at each surface
-    # pad -- laid BEFORE the base map build, like the plan's, so every later
-    # map sees the copper
+    # pad -- laid BEFORE the base map build, so every later map sees the
+    # copper
     _escape1842 = None
     if config.via_span and via_span_escape in ('route', 'only'):
         from via_span import escape_pads as _escape_pads1842
@@ -6629,16 +6564,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
 
     # Congestion v2 (#424): demand/capacity bins + owner terminals; per-net
     # stamping happens at prepare (routing_context.stamp_congestion2).
-    # #589 'c2': when the global plan ran, its predicted corridors seed the
-    # demand map (rough paths ARE the demand map), replacing the
-    # endpoints-only estimate. No-op unless KICAD_CONGESTION2_COST > 0.
+    # No-op unless KICAD_CONGESTION2_COST > 0.
     from congestion_field import build_congestion2
-    _gp_c2 = (_gplan.demand_points(config)
-              if (_gplan is not None and env_knobs.GLOBAL_PLAN['c2'])
-              else None)
     config._congestion2 = build_congestion2(pcb_data, config,
-                                            list(all_net_ids_to_route),
-                                            extra_demand_points=_gp_c2)
+                                            list(all_net_ids_to_route))
 
     # History congestion (#590): fresh per-cell conflict field for this call
     # (rips + failed frontiers bump it; every prepare prices it). Env-gated
@@ -6716,9 +6645,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     total_time += se_time
     total_iterations += se_iterations
 
-    # Checkpoint abort (KICAD_STOP_AFTER / KICAD_STOP_FILE, set by the SE
-    # loop): skip every later routing/repair pass and fall through to the
-    # WRITE, so the partial board ships exactly as it stood at the stop.
+    # Checkpoint abort (KICAD_STOP_FILE, set by the SE loop): skip every
+    # later routing/repair pass and fall through to the WRITE, so the partial
+    # board ships exactly as it stood at the stop.
     _ckpt_stop = getattr(state, 'checkpoint_stop', False)
     if _ckpt_stop:
         print("Checkpoint stop: skipping reroute/length-match/Phase 3/rescue/"
@@ -7510,6 +7439,17 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         refresh_net_obstacles(state.working_obstacles, state.net_obstacles_cache,
                               pcb_data, config, sorted(sweep_scope_ids or []))
     dead_end_input_segments = _cleanup.input_strip_segments if _cleanup is not None else []
+    # The passes tell the run's copper from the input's by the routes' own
+    # lists. What rides the swap lists -- a swapped stub's connector, the
+    # supply pads' taps and the route parts the plan laid -- is on none of
+    # them, so a piece a pass took off it came back as the input's, to be
+    # stripped there, and stayed on the list that adds it to the output.
+    _took = {id(x) for x in list(dead_end_input_segments)
+             + list(getattr(_cleanup, 'input_strip_vias', None) or [])}
+    _mine = {id(x) for x in all_swap_segments + all_swap_vias if id(x) in _took}
+    if _mine:
+        for _list in (dead_end_input_segments, _cleanup.input_strip_vias, all_swap_segments, all_swap_vias):
+            _list[:] = [x for x in _list if id(x) not in _mine]
 
     # Issue #220: the output writer copies the INPUT FILE verbatim, then adds the
     # write-list results and strips `segments_to_remove`. So an in-scope net's
@@ -8942,7 +8882,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         # first pass's board (re-measured on the SHIPPED board at the end,
         # where it is printed; absent when the run has no keep-out).
         from net_keepouts import audit as _nk_audit
-        _nk_first = _nk_audit(pcb_data, pcb_data.segments, pcb_data.vias)
+        _nk_first = _nk_audit(pcb_data, pcb_data.segments, pcb_data.vias, keepouts=_nk_graded(pcb_data))
         if _nk_first is not None:
             summary['net_keepouts'] = _nk_first
         # #1760/#1761: copper inside a forbidding board rule area, likewise
@@ -10188,10 +10128,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     # #581/#1290: its welds keep vias off same-net pads like
                     # every other copper of this run.
                     same_net_pad_clearance=config.same_net_pad_clearance)
-                # #658: power-net membership rides along so the weld leg's
-                # per-net KICAD_POWER_LAYER_COSTS multipliers
-                # (power_layer_config in oracle_reconnect) can fire; #1033:
-                # the per-net widths too, so the weld's width ladder (and its
+                # #1033: power-net membership and the per-net widths ride
+                # along, so the weld's width ladder (and its
                 # narrowing record) reads the net's own width -- a netclass or
                 # stored-impedance width, not only a --power-nets one. All by
                 # NAME (#1133): the oracle re-parses its board, and on the GUI
@@ -12219,7 +12157,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     if (final_reconcile and not _ckpt_stop and not _deferring
             and getattr(pcb_data, '_net_keepouts', None)):
         try:
-            from net_keepouts import audit as _nk_audit, format_audit
+            from net_keepouts import audit as _nk_audit, format_audit, graded
             _rd_nk = locals().get('results_data')
             _nk_board = _nk_copper = None
             if return_results and _rd_nk is not None:
@@ -12233,9 +12171,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _nk_copper = (_nk_board.segments, _nk_board.vias)
             if _nk_board is not None:
                 _nk_shipped = _nk_audit(_nk_board, *_nk_copper,
-                                        keepouts=pcb_data._net_keepouts)
-                _nk_line = format_audit(_nk_shipped, 'the shipped board')
-                print(f"\n{RED}  {_nk_line}{RESET}" if _nk_shipped else f"  {_nk_line}")
+                                        keepouts=graded(pcb_data))
+                if _nk_shipped is not None:
+                    _nk_line = format_audit(_nk_shipped, 'the shipped board')
+                    print(f"\n{RED}  {_nk_line}{RESET}" if _nk_shipped else f"  {_nk_line}")
                 if return_results and _rd_nk is not None:
                     _rd_nk['net_keepouts'] = _nk_shipped
         except Exception as _nke:                               # noqa: BLE001
@@ -12276,7 +12215,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # pass laid after the rip. Measured at the floor the writeback stores.
     # Report-only; keys absent when there is none.
     _pad_contacts_left = _pad_grazes_left = _shipped_pcl = None
-    _forced_left = None
+    _forced_left = _in_mask_left = None
     if final_reconcile and not _ckpt_stop and not _deferring:
         from pad_contact import audit_shipped, audit_forced
         _rd_pcl = locals().get('results_data')
@@ -12293,6 +12232,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             _forced_left = audit_forced(pcb_data, [s for _l in _pcl_s.values() for s in _l],
                                         [v for _l in _pcl_v.values() for v in _l])
             _rd_pcl['forced_contacts'] = _forced_left
+            _rd_pcl['mask_openings'] = _in_mask_left = mask_openings.audit_shipped(
+                pcb_data, _mask_had, [s for _l in _pcl_s.values() for s in _l],
+                [v for _l in _pcl_v.values() for v in _l])
         elif output_file and os.path.isfile(output_file):
             from kicad_parser import parse_kicad_pcb as _pk_pcl
             _shipped_pcl = _pk_pcl(output_file)
@@ -12300,6 +12242,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _shipped_pcl, clearance=_pcl_floor,
                 area=getattr(config, 'area_clearance', None))
             _forced_left = audit_forced(_shipped_pcl)
+            mask_openings.set_reach(_shipped_pcl.footprints, pcb_data.board_info)
+            _in_mask_left = mask_openings.audit_shipped(_shipped_pcl, _mask_had)
 
     # #1896: how many plane-net pads each tap via serves, on the board this
     # run ships -- every via a pad of a net the plane finalize served reaches
@@ -12375,7 +12319,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             results_data['deferred_audits_run'] = _owed_doc
 
     # Per-net story dump (KICAD_NET_STORY=1): the complete journey of every
-    # net -- bus membership, ordering, failures with named blockers, rips,
+    # net -- ordering, failures with named blockers, rips,
     # rescues, Phase-3 tap order, costs -- assembled from state.
     _json_doc1173 = None
     if json_out:
@@ -12427,6 +12371,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # ...and the contacts a part's own copper forces (check_drc.forced_pad_windows)
             if _merged is not None and _forced_left:
                 _merged['forced_contacts'] = _forced_left
+            # ...and the nets in another net's mask opening (mask_openings)
+            if _merged is not None and _in_mask_left:
+                _merged['mask_openings'] = _in_mask_left
             # Likewise the net-filtered keep-out audit of the shipped board.
             if _merged is not None and _nk_shipped is not None:
                 _merged['net_keepouts'] = _nk_shipped
@@ -12886,7 +12833,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         _emit_summary_min(_gate_report, pour_cuts=_pour_cuts,
                           pad_contacts=_pad_contacts_left,
                           pad_grazes=_pad_grazes_left,
-                          forced_contacts=_forced_left,
+                          forced_contacts=_forced_left, mask_openings=_in_mask_left,
                           deferred_audits=_deferred,
                           deferred_owed=(_owed_doc or {}).get('still_owed'))
 
@@ -12994,12 +12941,10 @@ For differential pair routing, use route_diff.py:
                              "Refuses KiCad-locked copper. Does NOT invert pad "
                              "swaps -- see the printed report.")
     # Ordering and strategy options
-    parser.add_argument("--ordering", "-o", choices=["inside_out", "mps", "original", "bus"],
-                        default=defaults.DEFAULT_ORDERING_STRATEGY,
-                        help="Net ordering strategy: mps (default, crossing conflicts), "
-                             "inside_out, original, or bus (detected bus groups first, "
-                             "members middle-out, rest by mps; ordering only -- "
-                             "keeping to a corridor still needs --bus)")
+    # (retired_flags: a recorded chain may say --ordering bus)
+    parser.add_argument("--ordering", "-o", choices=["inside_out", "mps", "original", retired_flags.BUS_ORDERING],
+                        metavar="{inside_out,mps,original}", default=defaults.DEFAULT_ORDERING_STRATEGY,
+                        help="Net ordering strategy: mps (default, crossing conflicts), inside_out, or original")
     parser.add_argument("--direction", "-d", choices=["forward", "backward"],
                         default=None,
                         help="Direction search order for each net route")
@@ -13165,12 +13110,7 @@ For differential pair routing, use route_diff.py:
                         help=f"Penalty for direction changes, encourages straighter paths (default: {defaults.TURN_COST})")
     parser.add_argument("--direction-preference-cost", type=int, default=defaults.DIRECTION_PREFERENCE_COST,
                         help=f"Penalty for non-preferred layer direction, 0=disabled (default: {defaults.DIRECTION_PREFERENCE_COST})")
-    parser.add_argument("--bus", action="store_true",
-                        help="Enable auto-detection and routing of bus groups (nets with clustered endpoints)")
-    parser.add_argument("--bus-detection-radius", type=float, default=defaults.BUS_DETECTION_RADIUS,
-                        help=f"Max endpoint distance to form bus in mm (default: {defaults.BUS_DETECTION_RADIUS})")
-    parser.add_argument("--bus-min-nets", type=int, default=defaults.BUS_MIN_NETS,
-                        help=f"Minimum nets to form a bus group (default: {defaults.BUS_MIN_NETS})")
+    retired_flags.add_bus_mode(parser)
     parser.add_argument("--guide-corridor", action="store_true",
                         help="Steer routed nets along a guide polyline drawn on a User layer (issue #7)")
     parser.add_argument("--guide-corridor-layer", type=str, default=defaults.GUIDE_CORRIDOR_LAYER,
@@ -13181,8 +13121,9 @@ For differential pair routing, use route_diff.py:
     parser.add_argument("--mask-keepouts", action=argparse.BooleanOptionalAction,
                         default=defaults.MASK_KEEPOUTS,
                         help="Keep new copper out from under F.Mask/B.Mask artwork and footprint "
-                             "mask shapes on the same side (pad openings excepted); "
-                             "--no-mask-keepouts routes through it "
+                             "mask shapes on the same side (pad openings excepted), and out of the "
+                             "mask openings of other nets' pads where a net has another way; "
+                             "--no-mask-keepouts routes through both "
                              f"(default: {'on' if defaults.MASK_KEEPOUTS else 'off'})")
     parser.add_argument("--keepout", action="store_true",
                         help="Keep routed tracks out of one or more polygons drawn on a User layer (issue #27)")
@@ -13452,6 +13393,7 @@ For differential pair routing, use route_diff.py:
     # negative rail (-12V, -5V) is read as an unknown option and argparse exits
     # 2 before this line's result is ever used.
     args = __import__("cli_nets").pin_dash_digit_values(parser).parse_args()
+    retired_flags.drop_bus_mode(args, 'route.py', defaults.DEFAULT_ORDERING_STRATEGY)
     __import__("cli_nets").refuse_unusable_inputs(parser, args)  # #1410
     if args.power_nets and args.power_nets_widths and \
             len(args.power_nets) != len(args.power_nets_widths):
@@ -13995,9 +13937,6 @@ For differential pair routing, use route_diff.py:
                 heuristic_weight=args.heuristic_weight,
                 turn_cost=args.turn_cost,
                 direction_preference_cost=args.direction_preference_cost,
-                bus_enabled=args.bus,
-                bus_detection_radius=args.bus_detection_radius,
-                bus_min_nets=args.bus_min_nets,
                 guide_corridor_enabled=args.guide_corridor,
                 guide_corridor_layer=args.guide_corridor_layer,
                 guide_corridor_spacing=args.guide_corridor_spacing,
