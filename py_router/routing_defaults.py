@@ -85,6 +85,11 @@ TRACK_PROXIMITY_DISTANCE = 2.0  # mm
 # band is not priced.
 KEEP_AWAY_COST = 0.5
 KEEP_AWAY_FREE = 1.5  # mm
+# A track that leaves its pad across another part's pad lying on it
+# (PCBData.overlaid_pads): a mm there counts as this many more. Crossing the
+# foreign pad must cost more than going round it, half its outline, does: a
+# Kelvin line leaves the shunt it is tied to at its near edge, not its far one.
+OVERLAID_PAD_COST = 5.0
 BGA_PROXIMITY_RADIUS = 7.0  # mm
 BGA_PROXIMITY_COST = 0.2
 
@@ -209,12 +214,9 @@ DIRECTION_PREFERENCE_COST = 250  # Cost penalty per off-axis move (0 = disabled)
 # functionally inert. 250 (~25% of a move) keeps a real lane nudge without the
 # cost-5000 wall that made short diagonal diode/matrix hops unroutable.
 
-# Bus routing - auto-detection and parallel routing of grouped nets
-BUS_DETECTION_RADIUS = 5.0  # mm - max endpoint distance to form bus
-BUS_MIN_NETS = 2  # Minimum nets to form a bus
-# A net's LANE -- a bus's corridor, a plan's way for the net -- and the price of leaving it (lane_price)
+# A net's LANE -- a plan's way for the net, a pair leg's partner -- and the price of leaving it (lane_price)
 LANE_COST = 5.0  # a step off the lane costs 1 + this many steps on it
-LANE_FREE = 0.2  # mm - within this of the lane, on its layer, a cell is free (a bus: half the bus's width, where wider)
+LANE_FREE = 0.2  # mm - within this of the lane, on its layer, a cell is free
 LANE_RAMP = 1.0  # mm - the price rises over this to the full one
 
 # Guide corridor - route selected nets through a user-drawn polyline (issue #7)
@@ -476,7 +478,4 @@ PARAM_RANGES = {
     'repair_max_track_width': {'min': 0.1, 'max': 10.0, 'inc': 0.1, 'digits': 3},
     'repair_min_track_width': {'min': 0.05, 'max': 5.0, 'inc': 0.05, 'digits': 2},
     'repair_analysis_grid_step': {'min': 0.1, 'max': 2.0, 'inc': 0.1, 'digits': 1},
-    # Bus routing parameters
-    'bus_detection_radius': {'min': 0.5, 'max': 100.0, 'inc': 0.5, 'digits': 1},
-    'bus_min_nets': {'min': 2, 'max': 20},
 }

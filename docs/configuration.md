@@ -1100,7 +1100,7 @@ See [Rip-Up and Reroute](rip-up-reroute.md) for how failed routes trigger rip-up
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--ordering` / `-o` | mps | Net ordering: `mps`, `inside_out`, or `original`; `route.py` also takes `bus` (detected bus groups first, members middle-out, the rest by mps; ordering only, corridor attraction still needs `--bus`). See [Net Ordering](net-ordering.md) |
+| `--ordering` / `-o` | mps | Net ordering: `mps`, `inside_out`, or `original`. See [Net Ordering](net-ordering.md) |
 | `--net-priority` | - | `route.py`: per-net priority, `NET_GLOB:N` specs (N an integer, default 0; the highest matching glob wins). A higher N routes earlier (stable over the ordering strategy) and is ripped later (blockers ranked lowest priority first); rip-up stays on for every net. GUI: *Net Priority* on the Advanced tab. See [Net Ordering](net-ordering.md#after-the-strategy) |
 | `--direction` / `-d` | forward | Direction: `forward` or `backward` |
 | `--layers` / `-l` | all copper layers | Routing layers. For `route.py` the default is all of the board's copper layers; `route_diff.py` and `bga_fanout.py` default to `F.Cu B.Cu` |
@@ -1166,7 +1166,9 @@ What is planned:
 - Every net of the run, a supply or a reference without a pour and a net of many pads among them, but for: a net with
   a pour (its pads are planned, below), a net with a clearance of its own above the run's, a
   net held to a width along its whole route (an impedance's, or a `.kicad_dru` minimum above the run's track), a net a
-  `.kicad_dru` rule keeps off a layer, and a net a keep-away rule prices. Those are the search's.
+  `.kicad_dru` rule keeps off a layer, and a net a keep-away rule prices. Those are the search's. (So a keep-away rule
+  with every net on one side, `/CLK:*:0.5`, leaves the plan none: on two boards it cost 77 and 126 vias of some 500.
+  Name the nets that matter.)
 - A power net, and the ties of a net with a pour, at the run's track, ground too narrow for its width costing it three
   steps more a step, and drawn at its width where that fits, narrower down to the run's track where not. The room its width
   needs is held for it: a step of another net in it, or a via, costs that net as much more. The supplies' trees are found
@@ -1222,13 +1224,17 @@ again from what it gives, a pass at a time:
   copper standing in the
   piece to the main body, or to copper of the net standing in one, negotiated with the signals as a pad's via is
   (`Plan: N of M piece(s) of a pour off its main body joined to it by the same plan`; a join is named
-  `NET at PART.PAD piece`).
+  `NET at PART.PAD piece`). Several pieces of one net are joined one after another, the nearest first, each to the
+  main body or to a piece joined before it.
 
 The run prints `Plan: pass K over the pads not joined with the plan's routes laid: ...` for each pass. The vias a pass asks
 for are placed as the routes left by the rounds are, the other routes standing.
 `KICAD_PLAN_TAPS_PADS="PART.PAD, PART.PAD"` names pads outright: each has its copper from the plan's first round.
 It is what a second run of the same step is given for the pads the first left stranded after all its routes, the
 search's too, which the plan cannot foresee.
+
+A run whose nets all have a pour -- the supplies of a finished board, laid again into their areas -- is planned for its
+pads' copper alone.
 
 **The plan gives way to a net it walls in.** The planned routes are laid first and no lap of the run rips one, so a
 net searched after them whose only way one of them takes has none. Each net still open once the run's loop is done (but a net
@@ -1268,21 +1274,11 @@ without a power width, at the run's own via.
 | `--bga-proximity-cost` | 0.2 | Cost penalty at BGA edge (mm equivalent) |
 | `--track-proximity-distance` | 2.0 | Radius around routed tracks to penalize on same layer (mm) |
 | `--track-proximity-cost` | 0.0 | Cost penalty near routed tracks (0 = disabled) |
-| `--keep-away AGG:VICTIM:GAP` | (off) | Soft keep-away between two net groups (#1146), repeatable. While a net of one side routes, cells where its track would sit closer than GAP mm (edge to edge, same layer) to the other side's copper -- pads, tracks, vias and pours (a pour's band from its zone outline, #2070) -- cost `--keep-away-cost`. `AGG:VICTIM:GAP:adjacent` also prices the other side's copper on the copper layers next to the routed one, in plan view. Each side is comma-separated net patterns as in `--nets` and/or net classes as `class=NAME` (`!class=NAME` takes one out), e.g. `class=Digital:class=Audio:0.5`. `route.py` and `route_diff.py`. The board's design brief may declare rules too (its `keep_away` list, #1253); they are added to these with no flag. See [Keep-away](api-routing-config.md#pairwise-keep-away-keep_away--keep_away_free--keep_away_cost) |
+| `--keep-away AGG:VICTIM:GAP` | (off) | Soft keep-away between two net groups (#1146), repeatable. While a net of one side routes, cells where its track would sit closer than GAP mm (edge to edge, same layer) to the other side's copper -- pads, tracks, vias and pours (a pour's band from its zone outline, #2070) -- cost `--keep-away-cost`. `AGG:VICTIM:GAP:adjacent` also prices the other side's copper on the copper layers next to the routed one, in plan view. Each side is comma-separated net patterns as in `--nets` and/or net classes as `class=NAME` (`!class=NAME` takes one out), e.g. `class=Digital:class=Audio:0.5`. `route.py` and `route_diff.py`. The board's design brief may declare rules too (its `keep_away` list, #1253); they are added to these with no flag. A net under such a rule is not in the plan of all nets (`KICAD_PLAN_TOGETHER`), so name the nets that matter and not `*`. See [Keep-away](api-routing-config.md#pairwise-keep-away-keep_away--keep_away_free--keep_away_cost) |
 | `--keep-away-free` | 1.5 | Within this distance of the routed net's own pads the keep-away band is not priced (mm) |
 | `--keep-away-cost` | 0.5 | Cost per cell inside a keep-away band (mm equivalent; 0 = measure and report only) |
 | `--vertical-attraction-radius` | 1.0 | Radius for cross-layer track attraction (mm) |
 | `--vertical-attraction-cost` | 0.0 | Cost bonus for aligning with tracks on other layers (0 = disabled) |
-
-### Bus Routing Options
-
-Detects groups of nets with clustered endpoints (buses), plans a corridor with room for each group, and routes the group first and middle-out as parallel tracks, each net attracted to the planned corridor (or, where no corridor was planned, to its already-routed neighbor). See [Bus Routing](bus-routing.md) for the detection algorithm, the strict geometric filter, corridor planning, and tuning guidance.
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `--bus` | off | Enable bus detection and routing |
-| `--bus-detection-radius` | 5.0 | Max endpoint distance for nets to form a bus (mm) |
-| `--bus-min-nets` | 2 | Minimum number of nets for a raw clique (the strict geometric filter then keeps a group only with 3 or more) |
 
 ### Guide Corridor Options (preferred route)
 
@@ -1321,8 +1317,7 @@ Notes:
   multiple corridor nets from overlapping. Draw the corridor wide enough (or use separate
   lines) if you want several nets to follow it comfortably.
 - The guide applies to every net routed in the run, so select only the nets you want it to
-  steer. Members of a detected bus (`--bus`) whose group clustered at its targets route in one
-  direction along the bus's lane and skip the guide.
+  steer.
 - The route is built by routing A* legs between the waypoints and concatenating them. A
   multi-point tap or a detour can cross an earlier leg of the **same** net. KiCad allows
   same-net copper to overlap, so the net stays connected and DRC-clean against other nets,
@@ -1380,7 +1375,7 @@ footprint's mask shapes are read from the board file and stamped as keep-outs on
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--mask-keepouts` / `--no-mask-keepouts` | on | Keep new copper out from under mask artwork (route.py; GUI: "Keep out of mask artwork") |
+| `--mask-keepouts` / `--no-mask-keepouts` | on | Keep new copper out from under mask artwork, and out of the mask openings of other nets' pads (route.py; GUI: "Keep out of mask artwork") |
 
 Notes:
 - A pad's own opening is exempt: every netted pad whose copper meets the artwork is cut out of
@@ -1393,6 +1388,13 @@ Notes:
   differential-pair routing and the plane steps. The BGA/QFN fanouts do not read it.
   `--no-mask-keepouts` is on route.py only; use it on a board whose mask art is MEANT to show
   the copper routed under it.
+- **A pad's opening, to the other nets.** Where a pad's mask expansion (its own, its footprint's
+  or the board's, plus the project's `solder_mask_to_copper_clearance`) reaches further than the
+  clearance, a track or via of another net keeps that far from the pad on the opening's side:
+  closer, it lies bare beside the pad, KiCad's `solder_mask_bridge`. Every step that lays copper
+  holds it, the fanouts too (`mask_openings.py`). A net with no other way goes through an opening;
+  the run names it, with how deep (`mask_openings` in `--json-out` and JSON_SUMMARY_MIN), and
+  `check_drc` counts such copper apart (`mask-opening`).
 - It's a non-copper User layer, so the polygon never affects manufacturing — it only steers the
   router.
 - **Don't draw a zone over a pad you need to route.** Cells inside the polygon are blocked
@@ -1603,7 +1605,7 @@ See [Length Matching](length-matching.md#time-matching) for how propagation dela
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--debug-lines` | false | Output debug geometry on User.3 (connectors), User.4 (stub dirs), User.8 (simplified), User.9 (raw A*) |
-| `--verbose` / `-v` | false | Print detailed diagnostic output (setback checks, bus routing order, etc.) |
+| `--verbose` / `-v` | false | Print detailed diagnostic output (setback checks, the search of each route, etc.) |
 | `--skip-routing` | false | Skip actual routing, only do swaps and write debug info |
 | `--debug-memory` | false | Print memory usage statistics at key points during routing |
 | `--stats` | false | `route.py`: print A* search statistics (cells expanded, heuristic efficiency) |
