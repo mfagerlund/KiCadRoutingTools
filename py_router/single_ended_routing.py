@@ -1781,6 +1781,19 @@ def _fab_track_floor(pcb_data) -> float:
 NECK_GRAZE_TOL = 1e-6
 
 
+def _point_on_pad(x, y, pad):
+    """Whether (x, y) lies on `pad`'s copper: ``point_to_pad_distance <= 1e-6``.
+    A pad drawn as a rounded rectangle lies within its half diagonal of its
+    centre, turned or not, so a point farther than that on one axis is off it
+    without the exact test. A pad of custom polygons always gets the test."""
+    from check_drc import point_to_pad_distance
+    if not getattr(pad, 'polygons', None):
+        reach = math.hypot(pad.size_x / 2.0, pad.size_y / 2.0) + 2e-6
+        if abs(x - pad.global_x) > reach or abs(y - pad.global_y) > reach:
+            return False
+    return point_to_pad_distance(x, y, pad) <= 1e-6
+
+
 def _terminal_board_edge_dist(pcb_data, net_id, s, term_pts):
     """Distance from terminal segment `s`'s centreline to the board edge, for
     the terminal neck (#1519); ``inf`` when it does not apply.
@@ -1795,7 +1808,7 @@ def _terminal_board_edge_dist(pcb_data, net_id, s, term_pts):
     own bounds are not an edge.
     """
     from check_drc import (board_edge_geometry, _segment_to_rings_distance,
-                           _point_on_board, point_to_pad_distance)
+                           _point_on_board)
     bi = getattr(pcb_data, 'board_info', None)
     if bi is None:
         return float('inf')
@@ -1807,7 +1820,7 @@ def _terminal_board_edge_dist(pcb_data, net_id, s, term_pts):
         for p in own_pads:
             if ((s.layer in p.layers or '*.Cu' in p.layers)
                     and getattr(p, 'pad_type', '') != 'np_thru_hole'
-                    and point_to_pad_distance(tx, ty, p) <= 1e-6):
+                    and _point_on_pad(tx, ty, p)):
                 return float('inf')
     rings, outer, cutouts = board_edge_geometry(bi, rect_ring=True)
     if not rings:
@@ -1899,7 +1912,7 @@ def _inflight_dist(pcb_data, net_id, s):
 
 
 @_queries_copper
-def _terminal_room(s, term_pts, pcb_data, net_id, config):
+def _terminal_room(s, term_pts, pcb_data, net_id, config, near=None):
     """The room terminal segment `s` has, for `_neck_terminal_grazes` and the
     forced-link graze test: ``(own_l, d, edge_room, sense_d)``.
 
@@ -1908,7 +1921,10 @@ def _terminal_room(s, term_pts, pcb_data, net_id, config):
     net's own protected sense copper included; `edge_room` the gap past the
     board-edge clearance; `sense_d` the distance to the sense copper and to
     the copper in flight alone (RAW: it joins the short test). A graze is ``max(own_l - (d - w/2),
-    w/2 - edge_room) > 0``."""
+w/2 - edge_room) > 0``.
+
+    With `near`, a half width, `d` is exact only below ``own_l + near`` and
+    otherwise some value at or above it (see `_terminal_short_by`)."""
     # #436: measure against the moving net's own class floor, folding each
     # foreign object's class excess, so a terminal grazing a wider
     # (controlled-impedance) neighbour is held to the pairwise
@@ -1927,12 +1943,13 @@ def _terminal_room(s, term_pts, pcb_data, net_id, config):
     # #498: a .kicad_dru layer rule replaces the pair clearance on s.layer.
     own_l = (config.layer_clearance(s.layer, own)
              if hasattr(config, 'layer_clearance') else own)
-    d = min(_seg_foreign_pad_dist(pcb_data, net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.layer,
-                                  base_clearance=own_l, net_clearances=nc,
-                                  config=config),
-            _seg_foreign_seg_dist(pcb_data, net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.layer,
-                                  net_clearances=nc, base_clearance=own_l,
-                                  config=config))
+    need = None if near is None else own_l + near
+    d = _seg_foreign_pad_dist(pcb_data, net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.layer,
+                              base_clearance=own_l, net_clearances=nc,
+                              config=config, need=need)
+    d = min(d, _seg_foreign_seg_dist(pcb_data, net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.layer,
+                                     net_clearances=nc, base_clearance=own_l,
+                                     config=config, need=None if need is None else min(need, d)))
     # #1279: the net's own protected sense copper is foreign here too,
     # except where the terminal lies on the branch's join pad.
     from sense_branch import terminal_sense_dist
@@ -1948,12 +1965,17 @@ def _terminal_room(s, term_pts, pcb_data, net_id, config):
 
 
 @_queries_copper
-def _terminal_short_by(s, term_pts, pcb_data, net_id, config):
+def _terminal_short_by(s, term_pts, pcb_data, net_id, config, grazes_only=False):
     """(short_by, own_l, d, edge_room, sense_d) of terminal segment `s`, the
     worst over the pieces it ships as (#1843: a track that leaves a tightened
     rule area is split at its edge, and each piece is the item KiCad grades;
     the distance helpers fold the area per piece). One piece, `s` itself,
-    without such an area."""
+    without such an area.
+
+    `grazes_only`: for a caller that reads the rest only when `short_by` is
+    over NECK_GRAZE_TOL. Copper too far away to make `s` graze is then not
+    measured to the digit: every value returned with a graze is the exact
+    one, and without a graze only the sign of `short_by` is meant."""
     area = getattr(config, 'area_clearance', None)
     pieces = [s]
     if area is not None:
@@ -1961,12 +1983,16 @@ def _terminal_short_by(s, term_pts, pcb_data, net_id, config):
         got = split_run_copper(area, [s])
         if got:
             pieces = got[0][1]
+    near = s.width / 2.0 + 1e-4 if grazes_only else None
     worst = None
     for p in pieces:
-        own_l, d, edge_room, sense_d = _terminal_room(p, term_pts, pcb_data, net_id, config)
+        own_l, d, edge_room, sense_d = _terminal_room(p, term_pts, pcb_data, net_id, config, near)
         short_by = max(own_l - (d - s.width / 2.0), s.width / 2.0 - edge_room)
         if worst is None or short_by > worst[0]:
             worst = (short_by, own_l, d, edge_room, sense_d)
+    if near is not None and worst[0] > NECK_GRAZE_TOL and worst[2] >= worst[1] + near:
+        # the board edge grazes, the copper does not: its distance is wanted exact
+        return _terminal_short_by(s, term_pts, pcb_data, net_id, config)
     return worst
 
 
@@ -1987,7 +2013,8 @@ def terminal_graze(segments, term_pts, pcb_data, net_id, config):
     for s in segments:
         if not _touches_terminal(s, term_pts):
             continue
-        short_by = _terminal_short_by(s, term_pts, pcb_data, net_id, config)[0]
+        short_by = _terminal_short_by(s, term_pts, pcb_data, net_id, config,
+                                      grazes_only=True)[0]
         if short_by > NECK_GRAZE_TOL and (worst is None or short_by > worst[0]):
             worst = (short_by, s)
     return worst
@@ -2171,7 +2198,7 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
         # #1843: a terminal in a rule area is held to the area's rule, per
         # piece it ships as (the helpers fold the area)
         short_by, own_l, d, edge_room, _sense_d = _terminal_short_by(
-            s, term_pts, pcb_data, net_id, config)
+            s, term_pts, pcb_data, net_id, config, grazes_only=True)
         # #1159: a graze is an edge gap BELOW the rule. Copper exactly at the
         # rule is legal (the writer emits 1 nm coordinates, so 1 nm is the
         # only tolerance the test needs); the 1e-4 margin belongs to the neck
@@ -5848,6 +5875,7 @@ def _launch_weld_test(pcb_data, net_id, config, coord, layer_names, forbid):
     gate = _keepout_gate(pcb_data)
     banned = getattr(gate, 'track_banned_at', None)
     memo = {}
+    near = floor / 2.0 + 1e-4
 
     def ok(fx, fy, li):
         if li in forbid:
@@ -5863,13 +5891,17 @@ def _launch_weld_test(pcb_data, net_id, config, coord, layer_names, forbid):
             return False
         own_l = (config.layer_clearance(layer, own)
                  if hasattr(config, 'layer_clearance') else own)
-        d = min(_seg_foreign_pad_dist(pcb_data, net_id, gx, gy, fx, fy, layer,
-                                      base_clearance=own_l, net_clearances=nc,
-                                      config=config),
-                _seg_foreign_seg_dist(pcb_data, net_id, gx, gy, fx, fy, layer,
-                                      net_clearances=nc, base_clearance=own_l,
-                                      exact=True, config=config))
+        # Only "nearer than the rule" is asked, so pads out of reach are not
+        # measured, and a pad in the way settles it without the tracks.
+        d = _seg_foreign_pad_dist(pcb_data, net_id, gx, gy, fx, fy, layer,
+                                  base_clearance=own_l, net_clearances=nc,
+                                  config=config, need=own_l + near)
         res = own_l - (d - floor / 2.0) <= NECK_GRAZE_TOL
+        if res:
+            d = _seg_foreign_seg_dist(pcb_data, net_id, gx, gy, fx, fy, layer,
+                                      net_clearances=nc, base_clearance=own_l,
+                                      exact=True, config=config)
+            res = own_l - (d - floor / 2.0) <= NECK_GRAZE_TOL
         if res and gate is not None:
             res = not _track_refused(gate, net_id, config, layer, (gx, gy),
                                      (fx, fy))
@@ -7605,11 +7637,10 @@ def _clear_launch_rows(rows, obstacles, coord, pcb_data, net_id, bounds=None):
             out.append(r)
             continue
         if own_pads is None:
-            from check_drc import point_to_pad_distance
             own_pads = [p for p in (getattr(pcb_data, 'pads_by_net', None)
                                     or {}).get(net_id, ())
                         if getattr(p, 'pad_type', '') != 'np_thru_hole']
-        if any(point_to_pad_distance(ox, oy, p) <= 1e-6 for p in own_pads):
+        if any(_point_on_pad(ox, oy, p) for p in own_pads):
             out.append(r)
             continue
         x0, y0 = math.floor(ox / step), math.floor(oy / step)

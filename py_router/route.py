@@ -13091,6 +13091,10 @@ if __name__ == "__main__":
     # the run (issue #152).
     from console_encoding import enable_utf8_console
     enable_utf8_console()
+    # The parsed board and the routing maps are millions of long-lived objects,
+    # and every full collection walks all of them. Collect less often.
+    import gc
+    gc.set_threshold(50_000, 20, 50)
     # CMD/EXIT self-echo (run-3 B1). CLI-`__main__`-only by construction: the
     # GUI imports batch_route and never runs this block.
     #
