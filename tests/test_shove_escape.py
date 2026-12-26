@@ -43,7 +43,8 @@ Rows:
  17. loose copper of the pour's net goes, but none on a pad, on the pour or
      locked.
  18. a pad of the pour that is still off it after its join is tried again.
-  In rows 2, 3, 11 to 15 and 18 kicad-cli's own DRC under the board's project finds nothing
+ 19. a join that can go under the pour does not cut it; at no cost it does.
+  In rows 2, 3, 11 to 15, 18 and 19 kicad-cli's own DRC under the board's project finds nothing
   open and nothing wrong (skipped, said so, where there is no kicad-cli).
 
     python3 tests/test_shove_escape.py [row number ...]
@@ -591,9 +592,16 @@ def row13_wide_track(tmp):
             check(got == (0, []), f'{tag}: kicad-cli DRC (open, errors) {got}')
 
 
-def _pour_case(tmp, tag, r, want, said):
-    """Row 14's board: `want` = (pads joined, nets with track, opens left)."""
-    n, log, same, path = _stage(tmp, r=r, text=_board(r, twice=True, gnd=True))
+def _pour_case(tmp, tag, r, want, said, cost=0.0):
+    """Row 14's board: `want` = (pads joined, nets with track, opens left).
+    `cost`: of a cell on the pour; at 0 A's way down goes through it."""
+    import shove_escape as sh
+    real, sh.POUR_COST = sh.POUR_COST, cost
+    try:
+        n, log, same, path = _stage(tmp, r=r,
+                                    text=_board(r, twice=True, gnd=True))
+    finally:
+        sh.POUR_COST = real
     nets = {s[0] for s in _copper(path)[0]} & {'A', 'C'}
     check(n == want[0] and not same and nets == want[1] and said in log
           and not _left(tmp),
@@ -733,12 +741,27 @@ def row18_again(tmp):
         check(bool(idle), f'{tag}: the first join did nothing')
 
 
+def row19_under_the_pour(tmp):
+    """Row 14 without any mending: A changes layer and passes under."""
+    print('19. under the pour')
+    import routing_defaults as rd
+    import shove_escape as sh
+    rounds, rd.SHOVE_MEND_ROUNDS = rd.SHOVE_MEND_ROUNDS, 0
+    try:
+        for tag, r in (('fine', FINE), ('coarse', COARSE)):
+            _pour_case(tmp, tag, r, (2, {'A', 'C'}, 0), '', sh.POUR_COST)
+            _pour_case(tmp, f'{tag}, no cost', r, (1, {'C'}, 1), 'GND worse')
+    finally:
+        rd.SHOVE_MEND_ROUNDS = rounds
+
+
 def main():
     rows = (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
                 row9_files, row10_settle, row11_order,
                 row12_exit_lane, row13_wide_track, row14_cut_pour,
-                row15_moved_pour, row16_weld, row17_loose, row18_again)
+                row15_moved_pour, row16_weld, row17_loose, row18_again,
+                row19_under_the_pour)
     want = set(sys.argv[1:])            # row numbers; none = all
     for n, row in enumerate(rows, 1):
         if not want or str(n) in want:

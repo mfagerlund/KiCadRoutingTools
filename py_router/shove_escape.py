@@ -32,6 +32,8 @@ NEAR = 1.0                 # mm of clearance the exact check looks for, at least
 STEP = 0.05                # mm, raster
 STEP_FINE = 0.025          # mm, raster of a small window
 FINE_WINDOW = 7.0          # mm, largest side of a window searched at STEP_FINE
+import os
+POUR_COST = float(os.environ.get('KICAD_SHOVE_POUR_COST', 1.0))
 VIA_COST = 1.5             # mm of track one via is worth
 RING_COST = 6.0            # extra cost per mm at full shortfall of a clearance
 CORE_COST = 25.0           # extra cost per mm on top of a foreign centreline
@@ -45,7 +47,7 @@ MAX_JOINS = 14             # joins in one attempt (the target and its victims)
 MAX_TRIES = 8              # attempts for one open connection
 MARGIN = 4.0               # mm round the two ends that is searched
 MAX_NODES = 3_000_000      # raster nodes of one search
-FIXED_MAPS = 32            # windows whose fixed walls are kept
+FIXED_MAPS = 64            # windows whose fixed walls are kept
 MAX_REFUSED = 12           # searches again round steps the exact check refuses
 
 
@@ -178,6 +180,7 @@ class Board:
         self.stuck = []           # the pads of the last join without a way
         self.li = {n: i for i, n in enumerate(self.layers)}
         self.pours = pour_islands or {}
+        self.poured = self.pours  # as they were when the board came
         hold = hold or set()
         # An arc track is parsed into chords that share its uuid; the file
         # holds no (segment ...) for them, so they cannot be taken out.
@@ -671,10 +674,32 @@ def _maps(bd: Board, net, win: _Win, walls):
             d = win.dist_seg(sl, x1, y1, x2, y2)
             T[l][sl][d < nt + hw - S] += LANE_COST
             V[sl][d < nt + vr - S] += LANE_COST * vr
+    T[_pour_map(bd, net, win)] += POUR_COST
     shut_t, shut_v = _fixed_map(bd, net, win, hw, vr, dr, S)
     T[shut_t] = np.inf
     V[shut_v] = np.inf
     return T, V
+
+
+def _pour_map(bd, net, win):
+    """Mask per layer of the cells on the main body of another net's pour,
+    which a track there would cut. The pours of the board as it came, so it
+    is kept like the fixed walls."""
+    key = ('pour', net if net in bd.poured else None,
+           win.step, win.x0, win.y0, win.nx, win.ny)
+    if key in bd.fixed_maps:
+        return bd.fixed_maps[key]
+    M = np.zeros((len(bd.layers), win.ny, win.nx), bool)
+    for n, isl in bd.poured.items():
+        for layer, poly in isl if n != net else ():
+            sl = win.slab(poly[:, 0].min(), poly[:, 1].min(),
+                          poly[:, 0].max(), poly[:, 1].max())
+            if sl is not None:
+                M[layer][sl] |= win.inside(sl, poly)
+    while len(bd.fixed_maps) >= FIXED_MAPS:
+        del bd.fixed_maps[next(iter(bd.fixed_maps))]
+    bd.fixed_maps[key] = M
+    return M
 
 
 def _fixed_map(bd, net, win, hw, vr, dr, S):
