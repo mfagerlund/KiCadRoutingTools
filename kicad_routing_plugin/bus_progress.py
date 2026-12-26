@@ -21,8 +21,10 @@ it is tested on its own:
                            RunModel (the Autorouter tab's bus step row)
   plan_bus_line            autoroute's plan record of the bus step as a line
 
-Nothing here estimates: a gauge is a count of things that ended out of things
-that will run (a group's stages, a group's buses), and a solve shows its
+Nothing here estimates a time: a gauge is a count of things that ended out of
+things that will run (a group's stages, a group's buses), the stage at work
+bringing it on by what it says itself (its buses' stages ended; else the longer
+it goes on reporting the nearer to its end, never at it), and a solve shows its
 elapsed time, never a percentage.
 """
 
@@ -41,6 +43,9 @@ EVENTS_NAME = 'events.jsonl'
 # of their boards and its grade. A group laid again (a rung down the fab ladder)
 # runs them all again.
 GROUP_STAGES = ('capture', 'ends', 'route', 'merge', 'grade')
+
+# ...and a bus's own on the field.
+BUS_STAGES = ('fanout', 'solve', 'loop', 'lay')
 
 _STAGE_NAMES = {
     'capture': "captured",
@@ -331,7 +336,10 @@ def progress_text(ev):
     plan proved best. The gap is the solver's own measure, not a share of the
     time: a solve can stand at a gap a long while and then close it.
     The search of the group's ends says instead what it is doing and how many
-    lanes and balls still wait, one order of them beside the others."""
+    lanes and balls still wait, one order of them beside the others; a tool the
+    step runs says its own progress in its own words (`said`)."""
+    if ev.get('said'):
+        return str(ev['said'])
     if ev.get('left') is not None:
         t = f", {_fmt_secs(ev['secs'])}" if ev.get('secs') is not None else ''
         return f"{ev.get('label') or 'the search'}: {ev.get('doing')}, {ev['left']} of {ev.get('of')} still to go{t}"
@@ -413,8 +421,7 @@ def describe(ev):
             return f"{g('nets')} nets, K={g('k')}"
         if kind == 'graded':
             return (f"on the board: vias {g('vias')}, copper {g('copper_mm')} mm, "
-                    f"{'connected' if ev.get('connected') else 'NOT connected'}, DRC {g('drc')}, "
-                    f"{g('walled')} walled")
+                    f"{'connected' if ev.get('connected') else 'NOT connected'}, DRC {g('drc')}")
         if kind == 'end':
             if ev.get('phase') == 'capture':
                 return 'capture run ended'
@@ -464,6 +471,7 @@ class RunModel:
         self.out = None
         self.plan = None            # {'buses', 'left'} when the step found them
         self.planned = {}           # group -> stages it will run
+        self.after = None           # (when the step's own work after its groups began, how much of it is done)
         self.events = 0
 
     # ---- rows
@@ -492,12 +500,18 @@ class RunModel:
         return [self.rows[k] for k in self.children.get(owner['key'], ())
                 if self.rows[k]['level'] == 2]
 
+    @staticmethod
+    def _own(owner):
+        """OWNER's own result again, in place of what was said between two of its stages."""
+        owner['result'] = owner.pop('own', owner['result'])
+
     def _open(self, owner, stage, ev, label=None):
         n = len(self.children.get(owner['key'], ()))
         if label is None:
             label = (_STAGE_NAMES.get(stage, stage)
                      + (f" r{ev['round']}" if ev.get('round') else '')
                      + (f" (again, on {ev['again']})" if ev.get('again') else ''))
+        self._own(owner)
         r = self._row((owner['key'], stage, n), 2, label, owner['key'])
         r.update(stage=stage, state='running', t0=ev.get('t'), log=ev.get('log'))
         return r
@@ -529,6 +543,11 @@ class RunModel:
                 r['t1'] = t
                 r['result'] = r['result'] or why
 
+    @staticmethod
+    def _part(t0, t):
+        """How much of a stage at work since T0 that still reports at T counts as done: half after a minute, never all."""
+        return 1.0 - 60.0 / (60.0 + max(0.0, t - t0)) if t and t0 else 0.0
+
     # ---- events
     def feed_all(self, events):
         for ev in events:
@@ -540,9 +559,14 @@ class RunModel:
         if self.t_first is None:
             self.t_first = t
         self.t_last = t
-        self.latest = ev
         st, kind = ev.get('stage'), ev.get('kind')
         grp, bus = ev.get('group'), ev.get('bus')
+        if kind == 'progress' and not (bus or grp):
+            # (the step itself, or a tool it runs: for the group at work -- its router's stage comes after its end)
+            grp = next((k[1] for k in reversed(self.order)
+                        if any(r['state'] == 'running' for r in [self.rows[k], *self._stage_rows(self.rows[k])])), None)
+            ev = dict(ev, group=grp)
+        self.latest = ev
         if st == 'step':
             if kind == 'start':
                 self.step = 'running'
@@ -566,14 +590,21 @@ class RunModel:
         elif grp:
             owner = self._group(grp)
         else:
+            if kind == 'progress' and self.order:
+                t0 = self.after[0] if self.after else t
+                self.after = t0, self._part(t0, t)
             return
         if kind == 'progress':
             # (a long solve's best and bound: the running row of its stage -- a re-solve inside a bus's loop, the
             # loop's -- shows them until its next event; never its details, which would fill with them)
             rows = [r for r in self._stage_rows(owner) if r['state'] == 'running']
             r = next((r for r in reversed(rows) if r.get('stage') == st), rows[-1] if rows else None)
-            if r is not None and ev.get('phase') != 'capture':
-                r['result'] = progress_text(ev)
+            if r is not None:
+                r['result'], r['part'] = progress_text(ev), self._part(r['t0'], t)
+            elif ev.get('phase') != 'capture':
+                # (between two stages: on the owner's own row, until the next begins: _own)
+                owner.setdefault('own', owner['result'])
+                owner['result'] = progress_text(ev)
             return
         if st == 'group':
             g = self._group(grp)
@@ -582,6 +613,7 @@ class RunModel:
                 for spec in ev.get('buses') or ():
                     self._bus(spec)
             elif kind == 'end':
+                self._own(g)
                 g['result'] = describe(ev)
                 self._finish_group(g, t, 'the group ended', ok=ev.get('exit') in (0, 1))
             return
@@ -657,13 +689,14 @@ class RunModel:
                 b.update(state='running', nets=ev.get('nets'), work=ev.get('work'))
                 b['details'].append(describe(ev))
             elif kind == 'graded':
-                b['grade'] = {k: ev.get(k) for k in ('vias', 'copper_mm', 'connected', 'drc', 'walled')}
+                b['grade'] = {k: ev.get(k) for k in ('vias', 'copper_mm', 'connected', 'drc')}
                 b['details'].append(describe(ev))
             elif kind == 'end':
                 b['exit'] = ev.get('exit')
                 b['why'] = ev.get('why')
                 b['details'].append(describe(ev))
             elif kind == 'exit':
+                self._own(b)
                 self._cut_off(b, t, 'its process ended')
                 b['t1'] = t
                 code = b.get('exit', ev.get('exit'))
@@ -735,7 +768,7 @@ class RunModel:
         gr = b.get('grade') or {}
         if gr:
             parts.append(f"vias {gr.get('vias')}, copper {gr.get('copper_mm')} mm, "
-                         f"open {lay.get('open', '?')}, DRC {gr.get('drc')}, walled {gr.get('walled')}")
+                         f"open {lay.get('open', '?')}, DRC {gr.get('drc')}")
         elif lay:
             parts.append(f"vias {lay.get('vias')}, copper {lay.get('copper_mm')} mm, "
                          f"open {lay.get('open')}, DRC {lay.get('drc')}")
@@ -780,6 +813,26 @@ class RunModel:
                     route = r
         buses = (len(route['exited']), len(route['buses'])) if route else (0, 0)
         return {'stages': (done, max(total, done)), 'buses': buses}
+
+    def fraction(self):
+        """How far the run is, 0..1: the groups' stages ended of those that will
+        run and one more for the step's own work after them, and the part of the
+        ones at work that is done -- of the routing stage, its buses' own stages
+        ended; of another, what its progress events brought it on (_part)."""
+        if self.step == 'done':
+            return 1.0
+        done, total = self.fractions()['stages']
+        done += self.after[1] if self.after else 0.0
+        for r in (r for k in self.order for r in self._stage_rows(self.rows[k])):
+            if r['state'] != 'running':
+                continue
+            if r.get('stage') == 'route' and r.get('buses'):
+                own = [x['state'] != 'running' for spec in r['buses'] for x in self._stage_rows(self._bus(spec))
+                       if x.get('stage') in BUS_STAGES]
+                done += min(1.0, sum(own) / (len(BUS_STAGES) * len(r['buses'])))
+            else:
+                done += r.get('part', 0.0)
+        return min(1.0, done / (total + 1)) if total else 0.0
 
     def status_line(self, now):
         if self.latest is None:
