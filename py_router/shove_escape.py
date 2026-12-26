@@ -430,13 +430,7 @@ class Board:
         items = ([(0, s) for s in self.segs if s.net == net]
                  + [(1, v) for v in self.vias if v.net == net]
                  + [(2, p) for p in self.pads if p.net == net and p.layers])
-        parent = list(range(len(items)))
-
-        def find(i):
-            while parent[i] != i:
-                parent[i] = parent[parent[i]]
-                i = parent[i]
-            return i
+        root = np.arange(len(items))    # the group each item is in so far
         boxes = []
         for k, o in items:
             if k == 0:
@@ -454,13 +448,13 @@ class Board:
             js = np.nonzero((B[i + 1:, 0] <= b[2]) & (B[i + 1:, 2] >= b[0])
                             & (B[i + 1:, 1] <= b[3])
                             & (B[i + 1:, 3] >= b[1]))[0] + i + 1
-            for j in js:
-                if find(i) != find(j) and _touch(items[i], items[j]):
-                    parent[find(i)] = find(j)
+            for j in js[root[js] != root[i]].tolist():
+                if root[i] != root[j] and _touch(items[i], items[j]):
+                    root[root == root[j]] = root[i]
         out = {}
-        for i, (k, o) in enumerate(items):
-            g = out.setdefault(find(i), {'segs': [], 'vias': [], 'pads': [],
-                                         'pour': False})
+        for r, (k, o) in zip(root.tolist(), items):
+            g = out.setdefault(r, {'segs': [], 'vias': [], 'pads': [],
+                                   'pour': False})
             g[('segs', 'vias', 'pads')[k]].append(o)
         isl = self.pours.get(net) or []
         if isl:
@@ -1601,10 +1595,20 @@ def _weld(bd, net):
         if v.net == net:
             for l in range(1, len(bd.layers)):
                 ends[at(v.x, v.y, l)] = at(v.x, v.y, 0)
+    # (which tracks come near enough to an end at all, asked of all at once)
+    M = np.array([(s.x1, s.y1, s.x2 - s.x1, s.y2 - s.y1, s.w, s.layer)
+                  for s in mine], float).reshape(-1, 6).T
+    d2 = M[2] ** 2 + M[3] ** 2
+    d2[d2 == 0] = 1.0
     for s in mine:
         for x, y in ((s.x1, s.y1), (s.x2, s.y2)):
             best = None
-            for o in mine:
+            t = np.clip(((x - M[0]) * M[2] + (y - M[1]) * M[3]) / d2, 0, 1)
+            close_by = np.nonzero(
+                (M[5] == s.layer)
+                & (np.hypot(M[0] + t * M[2] - x, M[1] + t * M[3] - y)
+                   < (s.w + M[4]) / 2 + 1e-6))[0].tolist()
+            for o in map(mine.__getitem__, close_by):
                 # (never its own next piece, which may well be the nearest)
                 if o is s or o.layer != s.layer or \
                         at(o.x1, o.y1, o.layer) == at(x, y, s.layer):

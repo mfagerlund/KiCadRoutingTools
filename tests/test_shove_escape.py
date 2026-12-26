@@ -760,13 +760,50 @@ def row19_width_per_layer(tmp):
                 check(got == (0, []), f'{t}: kicad-cli DRC (open, errors) {got}')
 
 
+def row20_groups(_tmp):
+    """Board.groups gives the groups, in the order, a plain search finds."""
+    print('20. connected groups')
+    import random
+    import types
+    import shove_escape as sh
+    rnd = random.Random(1)
+    sizes = set()
+    for _ in range(20):
+        segs = []
+        for _k in range(60):
+            x, y = rnd.uniform(0, 7), rnd.uniform(0, 7)
+            segs.append(sh.Seg(1, x, y, x + rnd.uniform(-2, 2),
+                               y + rnd.uniform(-2, 2), 0.2, rnd.randrange(2)))
+        vias = [sh.Via(1, rnd.uniform(0, 7), rnd.uniform(0, 7), 0.5, 0.3)
+                for _k in range(8)]
+        items = [(0, s) for s in segs] + [(1, v) for v in vias]
+        left, want = list(range(len(items))), []
+        while left:
+            group, edge = set(), [left[0]]
+            while edge:
+                i = edge.pop()
+                group.add(i)
+                left.remove(i) if i in left else None
+                edge += [j for j in left if j not in edge
+                         and sh._touch(items[i], items[j])]
+            want.append([id(items[i][1]) for i in sorted(group)])
+        bd = types.SimpleNamespace(segs=segs, vias=vias, pads=[], pours={})
+        got = [[id(o) for o in g['segs'] + g['vias']]
+               for g in sh.Board.groups(bd, 1)]
+        sizes.add(len(want))
+        if got != want:
+            check(False, f'{len(got)} groups, a plain search {len(want)}')
+            return
+    check(len(sizes) > 3, f'20 random nets, {min(sizes)}-{max(sizes)} groups')
+
+
 def main():
     rows = (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
                 row9_files, row10_settle, row11_order,
                 row12_exit_lane, row13_wide_track, row14_cut_pour,
                 row15_moved_pour, row16_weld, row17_loose, row18_again,
-                row19_width_per_layer)
+                row19_width_per_layer, row20_groups)
     want = set(sys.argv[1:])            # row numbers; none = all
     for n, row in enumerate(rows, 1):
         if not want or str(n) in want:
