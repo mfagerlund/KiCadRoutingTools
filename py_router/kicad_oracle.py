@@ -2443,6 +2443,41 @@ def oracle_custom_rules(config, pcb, rules_src) -> bool:
         return False
 
 
+def links_on_the_board(board_file: str) -> Optional[Dict[str, int]]:
+    """{net: how many links KiCad's own check finds unconnected} on
+    `board_file`, its pours filled by KiCad: what a user opening the board in
+    KiCad is told. Left out are the links no copper can join: those that end
+    off the board (#1544), and those from one board of a panel to another
+    (check_connected.between_boards_test); and the pins the design leaves
+    unconnected, which KiCad lists where two parts name theirs alike, as our
+    own check leaves them out. None where there is no KiCad or its check gave
+    no answer."""
+    from collections import Counter
+    from check_connected import between_boards_test
+    from connectivity import make_off_board_link_end_test
+    from kicad_exact_fill import refill_islands
+    from kicad_parser import parse_kicad_pcb
+    cli = find_kicad_cli()
+    links = kicad_unconnected(board_file, cli) if cli else None
+    if not links:
+        return links if links is None else {}
+    pcb = parse_kicad_pcb(board_file)
+    ids = {n.name: i for i, n in pcb.nets.items()}
+    off = make_off_board_link_end_test(pcb)
+    between = between_boards_test(pcb, lambda: refill_islands(board_file))
+    out = Counter()
+    for link in links:
+        net, *ends = link[:3]
+        if net.lower().startswith('unconnected-'):
+            continue
+        if net in ids and (between(ids[net], link) or off is not None and any(
+                # (a zone's end is its outline's first corner)
+                off(ids[net], e[0], e[1]) for e in ends if e[3] != 'zone')):
+            continue
+        out[net] += 1
+    return dict(out)
+
+
 def oracle_reconnect(board_file: str, net_names, config,
                      track_via_clearance: float,
                      hole_to_hole_clearance: float,

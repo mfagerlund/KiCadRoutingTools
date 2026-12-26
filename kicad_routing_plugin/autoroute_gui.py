@@ -992,6 +992,9 @@ class AutorouteTab(wx.Panel):
                  + (f" ({', '.join(open_nets[:8])}{' ...' if len(open_nets) > 8 else ''})"
                     if open_nets else "")
                  + f", {_drc_text(s)}" + (f"; {s['note']}" if s.get('note') else "")]
+        unseen = [n for n in s.get('kicad_links') or () if n not in open_nets]
+        if unseen:
+            lines.append(f"KiCad's own check finds unconnected what ours calls whole: {', '.join(unseen[:8])}.")
         for net, why in (s.get('no_way') or {}).items():
             lines.append(f"No order of routing closes {net}: {why}.")
         if counts:
