@@ -380,6 +380,8 @@ RESCUE_EXCHANGE_WINDOW = 1.5      # mm past a failed gap's box: the other nets'
 STRANDED_LAP_NOT_KEPT_BUDGET = 3  # stranded-pad unit lap: units not kept, then stop
 SHOVE_NOT_CLOSED_BUDGET = 8       # shove escape: pads with no way found, then stop
 SHOVE_ORDER_ROUNDS = 2            # shove escape: orders tried after a kept result
+SHOVE_MEND_ROUNDS = 8             # shove escape: joins laid to mend a pour the joins cut
+SHOVE_MEND_PADS = 3               # shove escape: pads tried for each of them
 EXCHANGE_NOT_KEPT_BUDGET = 8      # rescue exchange: pocket asks not kept, then
                                   # no more pockets (the whole box is always asked)
 EXCHANGE_MAX_NETS = 8             # rescue exchange: ask pockets only when no end of
