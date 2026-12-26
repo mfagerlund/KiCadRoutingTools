@@ -4281,16 +4281,28 @@ def get_chip_pad_positions(pcb_data: PCBData, net_ids: List[int], min_pads: int 
         _apm = pcb_data._attach_pts_memo = (
             (_epoch, _rk),
             {nid: _np.array(pts, dtype=_np.float64)
-             for nid, pts in _raw.items()})
+             for nid, pts in _raw.items()},
+            {})
     attach_points = _apm[1]
+    # Each pad's answer at this copper, by (retire gate, ref, place in the
+    # footprint, net): the same pads are asked about many times per epoch.
+    _retire = env_knobs.PSEUDO_STUB_RETIRE
+    _answers = _apm[2].setdefault(bool(_retire), {})
 
     chip_pads = []
     for ref in chip_refs:
         footprint = pcb_data.footprints[ref]
-        for pad in footprint.pads:
+        for _pi, pad in enumerate(footprint.pads):
             # Only include pads for nets we're tracking
             if pad.net_id not in net_id_set:
                 continue
+            _ak = (ref, _pi, pad.net_id)
+            _known = _answers.get(_ak, False)
+            if _known is not False:
+                if _known is not None:
+                    chip_pads.append(_known)
+                continue
+            _answers[_ak] = None
             # Use first copper layer from pad's layers
             pad_layer = None
             for layer in pad.layers:
@@ -4301,7 +4313,7 @@ def get_chip_pad_positions(pcb_data: PCBData, net_ids: List[int], min_pads: int 
                 continue
             # Skip pads that already have an escape (stub end / via in reach)
             pts = (attach_points.get(pad.net_id)
-                   if env_knobs.PSEUDO_STUB_RETIRE else None)
+                   if _retire else None)
             if pts is not None and len(pts):
                 reach = max(pad.size_x, pad.size_y) / 2.0 + 0.05
                 reach_sq = reach * reach
@@ -4310,7 +4322,8 @@ def get_chip_pad_positions(pcb_data: PCBData, net_ids: List[int], min_pads: int 
                 dy = pts[:, 1] - py
                 if bool((dx * dx + dy * dy <= reach_sq).any()):
                     continue
-            chip_pads.append((pad.global_x, pad.global_y, pad_layer))
+            _answers[_ak] = (pad.global_x, pad.global_y, pad_layer)
+            chip_pads.append(_answers[_ak])
 
     return chip_pads
 
