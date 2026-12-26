@@ -8,14 +8,14 @@ pieces of the shape along the covered pad are lifted for the pad's net
 (check_drc.graphic_own_pad_nets, from forced_pad_windows, which the obstacle
 map reads). forced_pad_windows remembers its answer on the PCBData, holding
 the very piece objects it lifts. The GUI keeps one PCBData across its steps
-and re-reads the copper before each (kicad_parser.resync_live_copper), which
-replaces every piece with a new object; the windows were not among the memos
-it drops, so from the second step on they lifted pieces that were no longer
-on the board and the covered pad was sealed on the GUI only (the CLI runs
-each step in a fresh process).
+and re-reads the board before each (kicad_parser.refresh_from_board), which
+replaces every piece with a new object; the windows once outlived it, so from
+the second step on they lifted pieces that were no longer on the board and the
+covered pad was sealed on the GUI only (the CLI runs each step in a fresh
+process).
 
 In KiCad's bundled python: the live build lifts the pieces along the covered
-pad, as the text parser's board does; after resync_live_copper the live board
+pad, as the text parser's board does; after refresh_from_board the live board
 still lifts as many of its CURRENT pieces, and none it no longer holds.
 
 Exits 77 (SKIP) only when KiCad's bundled python cannot be found.
@@ -81,7 +81,7 @@ import contextlib, io, json, sys
 sys.path.insert(0, sys.argv[1])
 import pcbnew
 import check_drc as CD
-from kicad_parser import parse_kicad_pcb, build_pcb_data_from_board, resync_live_copper
+from kicad_parser import parse_kicad_pcb, build_pcb_data_from_board, refresh_from_board
 
 path = sys.argv[2]
 
@@ -100,7 +100,7 @@ with contextlib.redirect_stdout(io.StringIO()):
     live = build_pcb_data_from_board(board)
     t = windowed(text)
     first = windowed(live)
-    resync_live_copper(live, board)
+    refresh_from_board(live, board)
     second = windowed(live)
 print('RESULT ' + json.dumps({'text': t, 'first': first, 'second': second}))
 '''
@@ -137,7 +137,7 @@ def main():
         t, first, second = got['text'], got['first'], got['second']
         ck('the fixture: the text path lifts the pieces along the covered pad', t[0] > 0, str(t))
         ck('the live build lifts as many, all of them on the board', first == t, f'{first} vs {t}')
-        ck('after resync_live_copper the live board lifts as many of its current pieces',
+        ck('after refresh_from_board the live board lifts as many of its current pieces',
            second[0] == t[0], f'{second[0]} vs {t[0]}')
         ck('   ...and none it no longer holds', second[1] == 0, f'{second[1]} stale')
         print(f'{4 - len(fails)}/4 checks passed')

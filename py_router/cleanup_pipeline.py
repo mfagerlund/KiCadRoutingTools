@@ -96,12 +96,6 @@ def strict_collapse_deferred() -> bool:
     return _STRICT_COLLAPSE_DEFERRED[0] > 0
 
 
-def _lane_net_ids(config):
-    """the nets routed along a way of their own at a price (global_plan.lane_net_ids): not smoothed"""
-    from global_plan import lane_net_ids
-    return lane_net_ids(config)
-
-
 def _smooth_skip_net_ids(pcb_data):
     """Nets the #536 octolinear smoothing pass must never touch: protected
     nets (length/time-matched groups, coupled diff pairs, KiCad-locked
@@ -559,7 +553,12 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     # same landing-site erosion the sweep guard exists for (a fragment
     # graded "redundant"/"orphan" today is the copper the next chain step
     # welds to). Restrict their scope instead of threading a new parameter
-    # through each pass.
+    # through each pass. Octolinear smoothing is the exception: it keeps
+    # every chain end (pad, via, junction, loose end) and refuses a rewrite
+    # that leaves the net less connected, so it removes no landing site.
+    # Unfinished nets are smoothed too; skipped, a plane net left open by a
+    # fine-pitch step kept its grid staircase until a later step routed it
+    # again.
     _sub_scope = scope_net_ids
     if protect_net_ids:
         if scope_net_ids is None:
@@ -646,7 +645,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     _de_segs, _de_vias, _de_strip = sweep_dead_ends(
         results, pcb_data, scope_net_ids,
         protect_net_ids=protect_net_ids,
-        keep_input_copper=keep_input_copper)
+        keep_input_copper=keep_input_copper, cut_tails=True)
     counts['dead_ends_swept'] = _de_segs
     counts['dead_end_vias'] = _de_vias
     _trace('sweep')
@@ -703,11 +702,11 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     if _sm_on:
         _prog("octolinear smoothing")
         _sm_n, _sm_nets, _sm_strip, _sm_added, _sm_stats = smooth_octolinear_chains(
-            results, pcb_data, _sub_scope, clearance=config.clearance,
+            results, pcb_data, scope_net_ids, clearance=config.clearance,
             keep_input_copper=keep_input_copper,
             net_clearances=_nc, board_edge_clearance=_bec,
             config=config,
-            skip_net_ids=_smooth_skip_net_ids(pcb_data) | _lane_net_ids(config))
+            skip_net_ids=_smooth_skip_net_ids(pcb_data))
         counts['smoothed_spans'] = _sm_stats.get('spans', 0)
         counts['smoothed_saved_mm'] = _sm_stats.get('saved_mm', 0.0)
         counts['smoothed_pour_kept'] = _sm_stats.get('chains_pour_kept', 0)
@@ -721,6 +720,9 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         if 'pour_check_s' in _sm_stats:
             print(f"{label}Octolinear smoothing: pour check {_sm_stats['pour_check_s']:.2f} s "
                   f"on the {_sm_stats.get('pour_fill')} fill")
+        if _sm_stats.get('nets_skipped_large'):
+            print(f"{label}Octolinear smoothing: skipped "
+                  f"{_sm_stats['nets_skipped_large']} net(s) over the segment cap")
         strip.extend(_sm_strip)
         if _sm_n:
             print(f"{label}Octolinear smoothing: collapsed "

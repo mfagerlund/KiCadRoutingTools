@@ -200,7 +200,7 @@ def apply_copper(board, result_pcb, pcbnew, dry_run=False, order_board=None):
             removed.append(it)
     add_segs = [s for segs in want_segs.values() for s in segs]
     add_vias = [v for vias in want_vias.values() for v in vias]
-    out = {'kept': len(kept), 'removed': len(removed),
+    out = {'kept': len(kept), 'removed': len(removed), 'resized': len(widths),
            'arcs_removed': sum(1 for it in removed if it.GetClass() == 'PCB_ARC'),
            'tracks_added': len(add_segs), 'vias_added': len(add_vias), 'nets': []}
     if dry_run:
@@ -291,9 +291,15 @@ def apply_copper(board, result_pcb, pcbnew, dry_run=False, order_board=None):
             uuids.add(uuid)
         _append(board, made, pcbnew)
         out['nets'].append((made, made.GetNetCode()))
-    print(f"Apply: {len(kept)} unchanged track(s)/via(s) kept, {len(removed)} "
-          f"removed, {len(add_segs)} track(s) and {len(add_vias)} via(s) added")
+    print(f"Apply: {len(kept) - len(widths)} unchanged track(s)/via(s) kept, "
+          + applied_copper(out))
     return out
+
+
+def applied_copper(c):
+    """What an apply did to the tracks and vias, in words: C is run_apply's `copper` count."""
+    return (f"{c.get('tracks_added', 0)} track(s) and {c.get('vias_added', 0)} via(s) added, {c.get('removed', 0)} removed"
+            + (f", {c['resized']} track(s) given another width" if c.get('resized') else ''))
 
 
 def _append(board, item, pcbnew):
@@ -740,12 +746,14 @@ class ApplyPlan:
     @property
     def has_changes(self):
         """Does Apply change the board: a part moved, locked or unlocked, a
-        track or via removed or added, a zone removed or added? Design rules
-        alone do not count: they are only-lowered to the result's, and a run
-        that changes no copper has no new floor to bring."""
+        track or via removed or added, a track made wider or narrower where it
+        lies, a zone removed or added? Design rules alone do not count: they
+        are only-lowered to the result's, and a run that changes no copper has
+        no new floor to bring."""
         c, z = self.copper or {}, self.zones or {}
         return bool(self.moves or self.locks
                     or c.get('removed') or c.get('tracks_added') or c.get('vias_added')
+                    or c.get('resized')
                     or z.get('remove') or z.get('add')
                     or (self.classes and self.fix_drc))
 
@@ -783,8 +791,9 @@ class ApplyPlan:
             what = counts([(c['removed'], "removed (live items the result does not have)"),
                            (c['tracks_added'], "track(s) added"),
                            (c['vias_added'], "via(s) added"),
-                           (c['kept'], "unchanged kept")])
-            if c['removed'] or c['tracks_added'] or c['vias_added']:
+                           (c['resized'], "track(s) given another width"),
+                           (c['kept'] - c['resized'], "unchanged kept")])
+            if c['removed'] or c['tracks_added'] or c['vias_added'] or c['resized']:
                 line = f"Tracks and vias: {what}."
                 if c.get('arcs_removed'):
                     line += (f" {c['arcs_removed']} of the removed items are arcs; "

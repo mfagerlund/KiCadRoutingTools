@@ -1267,24 +1267,6 @@ def composed_builder(layers_of=None, via_band: bool = False):
     return deco
 
 
-def compose_route_stamp(fn, obstacles, config, layers, clearance, **kwargs):
-    """`fn(obstacles, ..., clearance=..., config=...)` -- a stamp priced at an
-    explicit ``clearance`` (a plane connector's routed connection) -- composed
-    over the area rules: ``clearance`` outside the areas, each area's rule
-    value inside it. ``layers`` names the map's layer indices."""
-    area = getattr(config, 'area_clearance', None)
-    if area is None:
-        return fn(obstacles, clearance=clearance, config=config, **kwargs)
-    names = list(layers)
-    fcfg = config if names == list(config.layers) else replace(config, layers=names)
-    fn(area.outside(obstacles, fcfg), clearance=clearance,
-       config=area.outside_config(config), **kwargs)
-    for i, r in enumerate(area.regions):
-        fn(area.inside(obstacles, fcfg, i),
-           clearance=clearance if r.value is None else r.value,
-           config=area.region_config(config, i), **kwargs)
-
-
 def compose_via_placement(area, config, layers, outer, inner):
     """#1843: `obstacle_cache.ViaPlacementObstacleData` composed as
     `build_via_obstacle_map` / `build_routing_obstacle_map` compose their
@@ -2459,9 +2441,8 @@ _PART_FLOORS = {}
 def _part_floors_stamp(pcb_data, footprint):
     """What `part_region_floors`' answer reads besides its arguments: the
     part's pose (its pads follow it) and the rules file as it stands now. The
-    GUI keeps one PCBData across its steps and moves a part in it in place
-    (gui_utils.sync_footprint_positions_from_board), and the rules file can be
-    edited between them, so neither may be read from a cached answer."""
+    GUI keeps one PCBData across its steps, in which a part is moved and the
+    rules file can be edited, so neither may be read from a cached answer."""
     import os
     try:
         pose = tuple(round(float(getattr(footprint, k, 0.0) or 0.0), 6)

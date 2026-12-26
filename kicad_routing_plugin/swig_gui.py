@@ -4,6 +4,7 @@ KiCad Routing Tools - wxPython GUI for SWIG plugin
 Provides a wx-based dialog for routing configuration.
 """
 
+import collections
 import os
 import re
 import sys
@@ -32,6 +33,7 @@ for _sib in ('py_placer', 'py_tools'):
 import routing_defaults as defaults
 from kicad_parser import mm_to_iu
 from keep_away_specs import split_keep_away_specs
+from routing_exceptions import RoutingCancelled
 
 # What a failed startup check can look like coming out of `import route`.
 # SystemExit is the historical form; StartupCheckError is what the checks raise
@@ -45,7 +47,8 @@ except ImportError:  # pragma: no cover - stale checkout
 
 
 from .fanout_gui import NetSelectionPanel
-from .gui_utils import (StdoutRedirector, apply_track_mask,
+from .gui_utils import (CANCELLING, StdoutRedirector, WorkerReports, apply_status,
+                        apply_track_mask, discard_run,
                         board_minima_from_live, note_for_the_log)
 from .settings_persistence import get_dialog_settings, restore_dialog_settings
 from .tab_names import AUTO_PAGE, AUTO_SUBTABS, page_index
@@ -260,6 +263,8 @@ class RoutingDialog(wx.Dialog):
         self.pcb_data = pcb_data
         self.board_filename = board_filename
         self._cancel_requested = False
+        self._reports = WorkerReports(self)
+        self._log_waiting, self._log_due = collections.deque(), False
         self._routing_thread = None
         self._connectivity_cache = {}  # Cache: net_id -> is_connected
         self._saved_settings = saved_settings  # Settings to restore after init
@@ -281,82 +286,21 @@ class RoutingDialog(wx.Dialog):
         wx.CallAfter(self._deferred_init)
 
     def _sync_pcb_data_from_board(self):
-        """Sync pcb_data's copper, zones, footprints, paste openings and
-        `sense:` branches from pcbnew's in-memory board.
-
-        This is necessary because pcb_data is parsed from the file on disk,
-        but tracks added during previous routing sessions only exist in pcbnew's
-        memory until the file is saved.
-
-        The tracks and vias are read by the extractor build_pcb_data_from_board
-        uses (kicad_parser.resync_live_copper, #1279), so a step after the
-        first sees what a fresh build sees -- KiCad locks (#521), uuids, arc
-        pieces, via types -- and the `sense:` groups are re-resolved against
-        that copper once pads and zones are current.
+        """Read the live board again, whole, into pcb_data
+        (kicad_parser.refresh_from_board): the tracks laid, the parts moved,
+        turned or flipped and the pours drawn since it was last read are only
+        in pcbnew's memory until the user saves.
         """
-        # Clear connectivity cache since board state is changing
-        self._connectivity_cache = {}
-
+        self._connectivity_cache = {}         # (what was joined is asked anew)
         try:
             import pcbnew
-            from kicad_parser import (pcbnew_layer_maps, resync_live_copper,
-                                      resync_live_paste_apertures,
-                                      resolve_live_sense_branches)
-
+            from kicad_parser import refresh_from_board
             board = pcbnew.GetBoard()
-            if board is None:
-                return
+            if board is not None:
+                refresh_from_board(self.pcb_data, board)
         except Exception as e:
-            print(f"Warning: Could not sync from board: {e}")
-            return
-
-        try:
-            # Replace pcb_data segments and vias with what's in pcbnew
-            resync_live_copper(self.pcb_data, board)
-
-            # Also sync zones - the connectivity check uses pcb_data.zones to
-            # determine which nets are connected via copper pours. Without
-            # this, a freshly-created plane is invisible to "hide connected"
-            # until the GUI reopens. Layers are named as a fresh build names
-            # them (#1279).
-            try:
-                from kicad_parser import _extract_zones_from_pcbnew
-                self.pcb_data.zones = _extract_zones_from_pcbnew(
-                    board, pcbnew.ToMM, pcbnew_layer_maps(board)[2])
-            except Exception as e:
-                print(f"Warning: Error syncing zones from board: {e}")
-
-            # Sync FOOTPRINT and PAD positions too (#362) so a later route step
-            # sees caps where optimize_caps actually moved them, not their
-            # load-time positions. See gui_utils.sync_footprint_positions_from_board.
-            try:
-                from .gui_utils import sync_footprint_positions_from_board
-                sync_footprint_positions_from_board(board, self.pcb_data)
-            except Exception as e:
-                print(f"Warning: Error syncing footprint positions from board: {e}")
-
-            # #962: the paste openings follow the parts just synced, or the
-            # via-in-paste keep-out and Type VII stamping read them where a
-            # moved part used to be.
-            try:
-                resync_live_paste_apertures(self.pcb_data, board)
-            except Exception as e:
-                print(f"Warning: Error syncing paste openings from board "
-                      f"({type(e).__name__}: {e}); via-in-paste checks (#962) "
-                      f"read the openings as they were")
-
-            # #1279: the board's `sense:` groups, against the copper, pads and
-            # zones just read -- a group drawn or edited in this session
-            # counts at the next step.
-            try:
-                resolve_live_sense_branches(self.pcb_data, board)
-            except Exception as e:
-                print(f"Warning: Error resolving sense: groups from board "
-                      f"({type(e).__name__}: {e}); sense branches (#1279) are "
-                      f"not protected this step")
-                self.pcb_data.sense_branches = []
-        except Exception as e:
-            print(f"Warning: Error syncing tracks from board: {e}")
+            print(f"Warning: the board could not be read again "
+                  f"({type(e).__name__}: {e}); this step works on it as last read")
 
     def _create_ui(self):
         """Create the dialog UI with tabs for Configure, Advanced, and Log."""
@@ -1327,11 +1271,10 @@ class RoutingDialog(wx.Dialog):
 
         # Ordering strategy
         grid.Add(wx.StaticText(parent, label="Ordering Strategy:"), 0, wx.ALIGN_CENTER_VERTICAL)
-        self.ordering_strategy = wx.Choice(parent, choices=["mps", "inside_out", "original", "bus"])
+        self.ordering_strategy = wx.Choice(parent, choices=["mps", "inside_out", "original"])
         self.ordering_strategy.SetSelection(0)
         self.ordering_strategy.SetToolTip("Net ordering strategy: mps (minimum planar subset), "
-                                          "inside_out, original order, or bus (detected bus groups "
-                                          "first, members middle-out, rest by mps)")
+                                          "inside_out, or original order")
         grid.Add(self.ordering_strategy, 0, wx.EXPAND)
 
         # Direction dropdown
@@ -1581,7 +1524,8 @@ class RoutingDialog(wx.Dialog):
         self.mask_keepouts.SetValue(defaults.MASK_KEEPOUTS)
         self.mask_keepouts.SetToolTip(
             "Keep new copper out from under F.Mask/B.Mask graphics and footprint mask "
-            "shapes on the same side (pad openings excepted). On by default; the artwork "
+            "shapes on the same side (pad openings excepted), and out of the mask openings "
+            "of other nets' pads where a net has another way. On by default; the artwork "
             "is read from the saved board file.")
         options_inner.Add(self.mask_keepouts, 0, wx.ALL, 3)
 
@@ -1774,13 +1718,10 @@ class RoutingDialog(wx.Dialog):
         layer_sizer = wx.BoxSizer(wx.HORIZONTAL)
         layer_sizer.Add(wx.StaticText(options_scroll, label="Layer Costs:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
         self.layer_costs_ctrl = wx.TextCtrl(options_scroll)
-        # Generate default layer costs: 1.0 for F.Cu, 3.0 for others
-        default_costs = []
-        for layer in self.pcb_data.board_info.copper_layers:
-            default_costs.append("1.0" if layer == "F.Cu" else "3.0")
-        self.layer_costs_ctrl.SetValue(" ".join(default_costs))
         self.layer_costs_ctrl.SetToolTip("Per-layer cost multipliers 1.0-1000, or any negative value "
                                          "(e.g. -1) = forbidden (obstacle/via-span only, no routed copper). "
+                                         "Empty: 1.0 everywhere on 4 and more layers but on an inner layer that is a "
+                                         "plane (a ground's 3.0, supplies' alone 2.5); below, 1.0 on F.Cu and 3.0 on the others. "
                                          "Order: " + " ".join(self.pcb_data.board_info.copper_layers))
         layer_sizer.Add(self.layer_costs_ctrl, 1, wx.EXPAND)
         options_inner.Add(layer_sizer, 0, wx.EXPAND | wx.ALL, 3)
@@ -1876,7 +1817,7 @@ class RoutingDialog(wx.Dialog):
             options_scroll, label="Relax non-routing DRC severities in the project")
         self.relax_drc_severities_check.SetValue(False)
         self.relax_drc_severities_check.SetToolTip(
-            "When 'Fix DRC settings after routing' runs (Basic tab), ALSO lower the "
+            "When 'Fix DRC settings after routing' runs (Route tab), ALSO lower the "
             "project's DRC severities for categories routing cannot fix: courtyard "
             "shapes, solder-mask bridges and footprint/library issues (incl. "
             "annular_width) -> ignore; starved_thermal and courtyards_overlap -> "
@@ -1903,36 +1844,6 @@ class RoutingDialog(wx.Dialog):
         self.mps_segment_intersection = wx.CheckBox(options_scroll, label="MPS segment intersection")
         self.mps_segment_intersection.SetToolTip("Force MPS to use segment intersection for crossing detection")
         options_inner.Add(self.mps_segment_intersection, 0, wx.ALL, 3)
-
-        options_inner.AddSpacer(10)
-
-        # Bus routing options
-        bus_label = wx.StaticText(options_scroll, label="Bus Routing:")
-        bus_label.SetFont(bus_label.GetFont().Bold())
-        options_inner.Add(bus_label, 0, wx.LEFT | wx.TOP, 3)
-
-        self.bus_enabled = wx.CheckBox(options_scroll, label="Enable bus routing")
-        self.bus_enabled.SetToolTip("Auto-detect and route parallel groups of nets together")
-        options_inner.Add(self.bus_enabled, 0, wx.ALL, 3)
-
-        bus_detect_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        bus_detect_sizer.Add(wx.StaticText(options_scroll, label="Detection radius:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
-        r = defaults.PARAM_RANGES['bus_detection_radius']
-        self.bus_detection_radius = wx.SpinCtrlDouble(options_scroll, min=r['min'], max=r['max'],
-                                                       initial=defaults.BUS_DETECTION_RADIUS, inc=r['inc'])
-        self.bus_detection_radius.SetDigits(r['digits'])
-        self.bus_detection_radius.SetToolTip("Max endpoint distance to form bus group (mm)")
-        bus_detect_sizer.Add(self.bus_detection_radius, 1, wx.EXPAND)
-        options_inner.Add(bus_detect_sizer, 0, wx.EXPAND | wx.ALL, 3)
-
-        bus_min_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        bus_min_sizer.Add(wx.StaticText(options_scroll, label="Min nets:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
-        r = defaults.PARAM_RANGES['bus_min_nets']
-        self.bus_min_nets = wx.SpinCtrl(options_scroll, min=r['min'], max=r['max'],
-                                         initial=defaults.BUS_MIN_NETS)
-        self.bus_min_nets.SetToolTip("Minimum number of nets to form a bus group")
-        bus_min_sizer.Add(self.bus_min_nets, 1, wx.EXPAND)
-        options_inner.Add(bus_min_sizer, 0, wx.EXPAND | wx.ALL, 3)
 
         options_inner.AddSpacer(10)
 
@@ -2090,11 +2001,8 @@ class RoutingDialog(wx.Dialog):
         if self._routing_thread and self._routing_thread.is_alive():
             # Routing is running - cancel it
             self._cancel_requested = True
-            self.status_text.SetLabel("Cancelling...")
-            # Also notify the differential tab if it has a routing operation running
-            if hasattr(self, 'differential_tab'):
-                self.differential_tab.request_cancel()
-        else:
+            self.status_text.SetLabel(CANCELLING)
+        elif self.route_btn.IsEnabled():
             # Not routing - close the modal dialog
             self.EndModal(wx.ID_CANCEL)
 
@@ -2499,7 +2407,7 @@ class RoutingDialog(wx.Dialog):
             closure used to hand-maintain a ~30-key subset that had fallen 53
             keys behind _build_routing_config: 25 same-named controls (crossing
             penalty, the MPS ordering toggles, proximity/attraction costs,
-            length/time-match tolerances, bus routing, ...) plus a dozen more
+            length/time-match tolerances, ...) plus a dozen more
             behind differently-named controls (keepout, length_match_groups,
             time_matching, schematic_dir, direction, swappable nets, ...) were
             silently ignored for diff pairs while route_diff.py passed all of
@@ -2884,27 +2792,36 @@ class RoutingDialog(wx.Dialog):
             traceback.print_exc()
             return False
 
-    def _check_connectivity_with_progress(self):
-        """Check connectivity for all nets with progress display."""
+    def _check_connectivity_with_progress(self, bar=True):
+        """Check connectivity for all nets with progress display. BAR False:
+        after a run, whose bar stands where the run left it."""
         # Check which nets need connectivity check (not in cache)
         uncached_nets = [(name, net_id) for name, net_id in self.all_nets
                          if net_id not in self._connectivity_cache]
 
         if uncached_nets:
-            self.progress_bar.SetRange(len(uncached_nets))
-            self.progress_bar.SetValue(0)
+            if bar:
+                self.progress_bar.SetRange(len(uncached_nets))
+                self.progress_bar.SetValue(0)
 
+            shown = 0.0
             for i, (name, net_id) in enumerate(uncached_nets):
                 is_connected = self._is_net_connected(net_id)
                 self._connectivity_cache[net_id] = is_connected
 
-                self.progress_bar.SetValue(i + 1)
+                # (the window's turn, twenty times a second at most: one a net took longer than the check)
+                if time.monotonic() - shown < 0.05 and i + 1 < len(uncached_nets):
+                    continue
+                shown = time.monotonic()
+                if bar:
+                    self.progress_bar.SetValue(i + 1)
                 self.status_text.SetLabel(f"Checking connectivity... {i + 1}/{len(uncached_nets)}")
                 wx.Yield()
 
         # Note: Don't refresh here - caller (refresh_from_board) will do it
         # after restoring selections
-        self.progress_bar.SetValue(0)
+        if bar:
+            self.progress_bar.SetValue(0)
 
     def _update_net_list(self):
         """Update the net list - delegates to panel and updates status."""
@@ -3310,9 +3227,6 @@ class RoutingDialog(wx.Dialog):
         self.class_track_widths.SetValue(False)
         self.smoothing.SetValue(True)
         self.mps_segment_intersection.SetValue(False)
-        self.bus_enabled.SetValue(False)
-        self.bus_detection_radius.SetValue(defaults.BUS_DETECTION_RADIUS)
-        self.bus_min_nets.SetValue(defaults.BUS_MIN_NETS)
         self.no_crossing_layer_check.SetValue(False)
         self.can_swap_to_top.SetValue(False)  # match creation default + CLI/engine (off)
         self.crossing_penalty.SetValue(defaults.CROSSING_PENALTY)
@@ -3459,17 +3373,31 @@ class RoutingDialog(wx.Dialog):
         self.status_text.SetLabel("Settings reset to defaults")
 
     def _append_log(self, text):
-        """Append text to the log (thread-safe via CallAfter).
+        """Append text to the log, from any thread.
 
-        Main-thread callers append DIRECTLY: a UI-thread step (fanout, the
-        apply phases) blocks the loop, so a CallAfter'd append would queue
-        until the step ENDED and the log would arrive in one burst. Direct
-        append + the ui_thread_status UI-category pump makes it live.
+        A worker's text waits and goes in a few times a second, in one piece:
+        an append a printed line filled the window's queue and froze it (see
+        gui_utils.WorkerReports). Main-thread callers append DIRECTLY: a
+        UI-thread step (the apply phases) blocks the loop, so a CallAfter'd
+        append would queue until the step ENDED and the log would arrive in
+        one burst. Direct append + the ui_thread_status UI-category pump makes
+        it live.
         """
+        self._log_waiting.append(text)
         if wx.IsMainThread():
-            self._do_append_log(text)
-        else:
-            wx.CallAfter(self._do_append_log, text)
+            self._flush_log()
+        elif not self._log_due:
+            self._log_due = True
+            wx.CallAfter(wx.CallLater, 200, self._flush_log)
+
+    def _flush_log(self):
+        """Put what waits into the log (main thread)."""
+        self._log_due = False
+        waiting = []
+        while self._log_waiting:
+            waiting.append(self._log_waiting.popleft())
+        if self and waiting:
+            self._do_append_log(''.join(waiting))
 
     def _do_append_log(self, text):
         """Actually append text to log (must be called on main thread).
@@ -3532,8 +3460,8 @@ class RoutingDialog(wx.Dialog):
         SELECTED layers (what batch_route/generate_bga_fanout expect).
 
         The control's documented order is the board's full copper stack (its
-        defaults are generated per copper layer, and AI plans emit costs
-        "in board layer order") -- but the engines want one value per selected
+        tooltip names it, and AI plans emit costs "in board layer order") --
+        but the engines want one value per selected
         layer. With a subset of layers checked on a >N-layer board, the raw
         list crashed the fanout ("--layer-costs needs one value per layer").
         Translate by name: board-ordered input is subset to the checked
@@ -3739,10 +3667,6 @@ class RoutingDialog(wx.Dialog):
             'smoothing': self.smoothing.GetValue(),
             'force_reroute': self.force_reroute.GetValue(),
             'mps_segment_intersection': self.mps_segment_intersection.GetValue(),
-            # Bus routing options
-            'bus_enabled': self.bus_enabled.GetValue(),
-            'bus_detection_radius': self.bus_detection_radius.GetValue(),
-            'bus_min_nets': self.bus_min_nets.GetValue(),
             # Crossing/swap options
             'no_crossing_layer_check': self.no_crossing_layer_check.GetValue(),
             'can_swap_to_top_layer': self.can_swap_to_top.GetValue(),
@@ -3970,6 +3894,9 @@ class RoutingDialog(wx.Dialog):
         # executor start the NEXT step before this one's tracks landed
         # (Andy's 'tracks don't all appear, rerun fixes it').
         self._apply_pending = True
+        self._reports = WorkerReports(self)
+        self.status_text.SetLabel(f"Routing {len(selected_nets)} net(s)...")
+        self.progress_bar.SetValue(0)
         # (no App Nap while it runs: app_nap; ended in _poll_routing)
         from . import app_nap
         app_nap.hold(self, 'KiCad Routing Tools: routing')
@@ -4061,14 +3988,6 @@ class RoutingDialog(wx.Dialog):
                     raise RuntimeError(captured_output.strip())
                 raise RuntimeError(f"Startup check failed: {e}")
 
-            def check_cancel():
-                return self._cancel_requested
-
-            def on_progress(current, total, net_name=""):
-                wx.CallAfter(self._update_progress, current, total, net_name)
-                # Brief sleep releases GIL, allowing main thread to process CallAfter events
-                time.sleep(0.01)
-
             # Build net_clearances for ALL nets on the PCB
             # This ensures obstacles from nets with larger clearance (e.g., Wide class pads)
             # are properly expanded even when routing nets from a different class
@@ -4152,71 +4071,24 @@ class RoutingDialog(wx.Dialog):
                     print(f"Warning: could not read keepout zones from board: {e}")
 
             def _stage_live_board():
-                """Temp-save the LIVE board for the finalize's oracle leg.
-
-                Returns a path the engine owns and deletes, or None so the
-                engine falls back to the post-apply oracle. Never raises: the
-                oracle leg is an earner, never a blocker.
+                """A copy of the LIVE board for the finalize's oracle leg
+                (ui_thread.copy_live_board). Returns a path the engine owns
+                and deletes, or None so the engine falls back to the post-apply
+                oracle. Never raises: the oracle leg is an earner, never a
+                blocker.
                 """
                 try:
-                    import tempfile
                     import pcbnew
-                    _b = pcbnew.GetBoard()
-                    if _b is None:
+                    from ui_thread import copy_live_board
+                    board = pcbnew.GetBoard()
+                    if board is None:
                         return None
-                    with tempfile.NamedTemporaryFile(
-                            suffix='.kicad_pcb', delete=False) as _f:
-                        _p = _f.name
-                    # #688: this runs on the ROUTING WORKER thread, and
-                    # SaveBoard is a wx-backed C++ call -- calling it from
-                    # here deadlocked the whole plugin on Windows (py-spy
-                    # caught the worker inside SaveBoard while the UI thread
-                    # sat in ShowModal). save_board_via_ui_thread marshals it
-                    # to the main thread and, if that thread is not pumping,
-                    # times out so we degrade to the post-apply oracle instead
-                    # of hanging the session. #828: the status beside the bool
-                    # says WHICH refusal it was, and this site used to say
-                    # nothing at all -- the one the #688 py-spy dump named.
-                    #
-                    # aSkipSettings (inside the helper): the oracle leg needs
-                    # the copper, not a .kicad_pro. KiCad 10's implicit
-                    # project-settings save merges the pre-migration on-disk
-                    # project JSON with its migrated in-memory view and throws
-                    # on any key whose type changed (KiCad 9 wrote
-                    # sheet_component_classes as [], 10 holds an object) --
-                    # and with no C++ handler above this worker thread, that
-                    # throw aborts ALL of KiCad. Snapshots must always skip
-                    # the settings save.
-                    from .gui_utils import save_board_via_ui_thread_ex
-                    _ok688, _sst688 = save_board_via_ui_thread_ex(_p, _b)
-                    if not _ok688:
+                    path, status = copy_live_board(board)
+                    if path is None:
                         print(f"(plane-finalize oracle: live board not staged "
-                              f"-- {_sst688.why()}; degrading to the "
+                              f"-- {status.why()}; degrading to the "
                               f"post-apply oracle)")
-                        # NamedTemporaryFile already created the file; the
-                        # engine only cleans up paths we hand back, so drop
-                        # it here rather than leaking one temp per run.
-                        try:
-                            os.unlink(_p)
-                        except OSError:
-                            pass
-                        return None
-                    # #627 (audit finding): aSkipSettings above means the
-                    # snapshot carries NO sibling .kicad_pro, so the oracle's
-                    # exact-fill refill of it falls back to pcbnew's STOCK
-                    # rules -- not the clamps this session applied in memory
-                    # via update_live_drc_floors. The GUI then prices its A*
-                    # off a different fill than the CLI does on the same
-                    # copper. gui_utils does this on the FALLBACK oracle path
-                    # already; the PRIMARY staging path (this one, the normal
-                    # case) was missing it.
-                    try:
-                        from kicad_parser import stage_live_project_rules
-                        stage_live_project_rules(_p, _b)
-                    except Exception as _e627:
-                        print(f"(could not stage live project rules for the "
-                              f"plane-finalize oracle: {_e627})")
-                    return _p
+                    return path
                 except Exception as e:
                     print(f"(could not stage the live board for the "
                           f"plane-finalize oracle: {e})")
@@ -4301,9 +4173,6 @@ class RoutingDialog(wx.Dialog):
                     class_track_widths=config.get('class_track_widths', False),
                     smoothing=config.get('smoothing', True),
                     mps_segment_intersection=config.get('mps_segment_intersection', False),
-                    bus_enabled=config.get('bus_enabled', False),
-                    bus_detection_radius=config.get('bus_detection_radius', 5.0),
-                    bus_min_nets=config.get('bus_min_nets', 2),
                     guide_corridor_enabled=config.get('guide_corridor_enabled', False),
                     guide_corridor_layer=config.get('guide_corridor_layer', 'User.1'),
                     guide_corridor_spacing=config.get('guide_corridor_spacing', 0.0),
@@ -4336,8 +4205,8 @@ class RoutingDialog(wx.Dialog):
                     debug_memory=config.get('debug_memory', False),
                     collect_stats=config.get('stats', False),
                     debug_lines=config['debug_lines'],
-                    cancel_check=check_cancel,
-                    progress_callback=on_progress,
+                    cancel_check=self._reports.cancelled,
+                    progress_callback=self._reports.progress,
                     return_results=True,
                     pcb_data=self.pcb_data,
                     net_clearances=net_clearances,
@@ -4375,6 +4244,8 @@ class RoutingDialog(wx.Dialog):
                              self._apply_results_to_board, results_data,
                              successful, failed, wall_time, config)
 
+        except RoutingCancelled:
+            wx.CallAfter(self._routing_finished, self._routing_cancelled)
         except Exception as e:
             wx.CallAfter(self._routing_finished, self._routing_error, str(e))
         finally:
@@ -4384,7 +4255,9 @@ class RoutingDialog(wx.Dialog):
     def _routing_finished(self, handler, *args):
         """Main-thread completion wrapper: run the apply/cancel/error
         handler, then clear _apply_pending so _poll_routing may re-enable
-        the button (the plan executor's busy signal)."""
+        the button (the plan executor's busy signal). The run is over: it can
+        no longer be cancelled, and the dialog not yet be closed."""
+        self.cancel_btn.Disable()
         try:
             handler(*args)
             # The apply handler returned: this step's result is on the board.
@@ -4399,48 +4272,19 @@ class RoutingDialog(wx.Dialog):
         """Poll for routing thread completion AND results application."""
         if (self._routing_thread and self._routing_thread.is_alive()) \
                 or getattr(self, '_apply_pending', False):
-            if self._routing_thread and self._routing_thread.is_alive() \
-                    and not self._cancel_requested:
-                from .gui_utils import tick_stage_clock
-                tick_stage_clock(self, self.status_text)
+            if self._routing_thread and self._routing_thread.is_alive():
+                self._reports.show()
             wx.CallLater(100, self._poll_routing)
         else:
             from . import app_nap
             app_nap.release(self)
             self.route_btn.Enable()
             self.cancel_btn.SetLabel("Close")
-
-    def _update_progress(self, current, total, step_name):
-        """Update progress bar and status."""
-        if total > 0:
-            # Range first, then a clamped value (#1751): wx asserts on a
-            # position past the range, and this bar's range is the net count
-            # after a cache pass.
-            from .gui_utils import progress_view
-            pct, text = progress_view(current, total, step_name)
-            self.progress_bar.SetRange(100)
-            self.progress_bar.SetValue(pct)
-            self.status_text.SetLabel(text)
-        else:
-            # Setup phase - no count, just show the step name
-            self.progress_bar.Pulse()  # Indeterminate progress
-            self.status_text.SetLabel(step_name)
+            self.cancel_btn.Enable()
 
     def _apply_status(self, message):
-        """Status update for the APPLY phase, which runs on the UI thread.
-
-        _update_progress is fed by the engine thread through wx.CallAfter, so
-        the main loop paints it. Apply runs ON the main thread and blocks it,
-        so a bare SetLabel would not repaint until apply finished -- leaving
-        the engine's LAST message ("Plane finalize: ...", "Cleanup: ...") on
-        screen for the whole apply and reading as a hang. Force the repaint.
-        Guarded: a status update must never be able to break the apply. See
-        gui_utils.ui_thread_status for why the repaint is deliberately narrow
-        (no Gauge.Pulse) inside an action plugin.
-        """
-        from .gui_utils import ui_thread_status
-        ui_thread_status(getattr(self, 'status_text', None),
-                         getattr(self, 'progress_bar', None), message)
+        """The APPLY phase runs on the UI thread: gui_utils.apply_status."""
+        apply_status(self, message)
 
     def _clear_user_layer_graphics(self, board, layer_name):
         """Remove graphic shapes (lines/polys/rects) on a User layer from the board.
@@ -4764,6 +4608,13 @@ class RoutingDialog(wx.Dialog):
             except Exception as e:
                 print(f"(plane-finalize oracle skipped: {e})")
 
+        # Teardrops, if the "Add teardrops" checkbox is on: the engine sets
+        # them in the file it writes, and here it writes none. After every via
+        # of this step, the oracle's included.
+        if config.get('add_teardrops'):
+            from .gui_utils import apply_teardrops_to_board
+            apply_teardrops_to_board(board)
+
         # Make the live board's DRC constraints consistent with what we just
         # routed to (issue #160), the GUI counterpart of the CLI's
         # fix_kicad_drc_settings: loosen the Board Setup floors + Default net
@@ -4865,12 +4716,11 @@ class RoutingDialog(wx.Dialog):
         self._sync_pcb_data_from_board()
 
         # Update UI and show completion message
-        self.progress_bar.SetValue(100)
-        self.status_text.SetLabel(f"Complete: {successful} routed, {failed} failed")
+        done = f"Complete: {successful} routed, {failed} failed"
 
         _rails = results_data.get('rail_widths') if config.get('rails_only') else None
         if _rails is not None:
-            self.status_text.SetLabel(f"Complete: {_rails['mm']:.1f} mm of power track widened")
+            done = f"Complete: {_rails['mm']:.1f} mm of power track widened"
             msg = (f"Power tracks widened: {_rails['mm']:.1f} mm on {len(_rails['nets'])} net(s)\n"
                    f"Under the width asked for: {_rails['under_mm_before']:.1f} -> "
                    f"{_rails['under_mm']:.1f} mm\n")
@@ -4902,6 +4752,7 @@ class RoutingDialog(wx.Dialog):
                 print(f"Warning: failed to build routing suggestions: {e}")
         msg += "\nUse Edit -> Undo to revert changes."
 
+        self.status_text.SetLabel(done)
         if getattr(getattr(self, 'GetTopLevelParent', lambda: self)(), '_suppress_completion_popups', False):
             print(msg)  # unattended plan run: no per-step OK dialog
         else:
@@ -4919,11 +4770,13 @@ class RoutingDialog(wx.Dialog):
                     check_list.Check(i, False)
 
         # Check connectivity after dialog is dismissed
-        self._check_connectivity_with_progress()
+        self._check_connectivity_with_progress(bar=False)
 
         # Refresh net list to hide newly connected nets (don't sync from visible since we just cleared)
         self.net_panel.refresh(sync_from_visible=False)
         self._update_status_bar()
+        self.status_text.SetLabel(done)
+        self.progress_bar.SetValue(100)
 
         # The finishing step routed nothing: no landing to pull back, no floor
         # to state (as route.py --rails-only carries the project through).
@@ -5076,15 +4929,13 @@ class RoutingDialog(wx.Dialog):
 
     def _routing_cancelled(self):
         """Handle routing cancellation."""
-        self.route_btn.Enable()
-        self.cancel_btn.SetLabel("Close")
+        discard_run(self._sync_pcb_data_from_board)
         self.progress_bar.SetValue(0)
         self.status_text.SetLabel("Cancelled")
 
     def _routing_error(self, error_msg):
         """Handle routing error."""
-        self.route_btn.Enable()
-        self.cancel_btn.SetLabel("Close")
+        discard_run(self._sync_pcb_data_from_board)
         self.progress_bar.SetValue(0)
         self.status_text.SetLabel("Error")
         wx.MessageBox(

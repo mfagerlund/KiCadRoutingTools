@@ -17,10 +17,12 @@ from kicad_parser import PCBData, Segment, Via, Pad, pad_drill_circles, pad_dril
     plated_drill_exposed, flush_drill_peg
 from routing_config import GridRouteConfig, GridCoord, extra_on_layer, extra_layer_groups
 import routing_defaults as defaults
+from mask_openings import keep as mask_keep
 from routing_utils import build_layer_map, iter_pad_blocked_cells, pad_blocked_cells_array, \
     circle_offsets, segment_blocked_cells_array, segment_blocked_spans, GRID_TIE_EPS, \
     capsule_axis_gap_cells
 from net_queries import expand_pad_layers
+from progress_stages import tick
 
 # Import Rust router
 import sys
@@ -302,7 +304,9 @@ def _obstacle_progress_reporter(progress_callback, label: str = ""):
         if phase != cur[0]:
             _close(now)
             cur[0], cur[1] = phase, now
-        if progress_callback and (force or now - last_cb[0] >= 0.25):
+        if not progress_callback:
+            tick()          # (a map a pass deep in a run builds: a rescue's window)
+        elif force or now - last_cb[0] >= 0.25:
             last_cb[0] = now
             progress_callback(i, n, f"Obstacles: {phase}")
         if now - last_print[0] >= 5.0:
@@ -693,8 +697,14 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
                       if _only_copper is None else {})
     _tie_partner_pad_ids = {pid for c in _tie_corridors.values()
                             for pid in c['partner_pad_ids']}
+    # ... and the pads of other parts that a net's own pads lie on as the board
+    # is given (PCBData.overlaid_pads): recorded whole, and stamped where a
+    # lift can reach them (`_lift_target`).
+    _overlaid_nets = ({nid for nid in pcb_data.pads_by_net if pcb_data.overlaid_pads(nid)}
+                      if _only_copper is None else set())
+    _overlaid_pad_ids = {pid for nid in _overlaid_nets for pid in pcb_data.overlaid_pads(nid)}
     _tie_recorded: List[tuple] = []  # ('pad', pad_id, cells array)
-    if _only is not None and _only & set(_tie_corridors):
+    if _only is not None and _only & (set(_tie_corridors) | _overlaid_nets):
         raise DeltaIneligible('net-tie corridor')
 
     # #556: sub-phase progress (GUI percentage + throttled log lines) so a
@@ -1040,10 +1050,11 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
         if _skip(net_id) or not stamp_pads:
             continue
         for pad in pads:
-            if _only is not None and id(pad) in _tie_partner_pad_ids:
+            _shared = id(pad) in _overlaid_pad_ids
+            if _only is not None and (_shared or id(pad) in _tie_partner_pad_ids):
                 raise DeltaIneligible('net-tie partner pad')
-            if id(pad) in _tie_partner_pad_ids:
-                _rec = _RecordingObstacles(obstacles)
+            if _shared or id(pad) in _tie_partner_pad_ids:
+                _rec = _RecordingObstacles(_lift_target if _shared else obstacles)
                 _add_pad_obstacle(_rec, pad, coord, layer_map, config, extra_clearance,
                                   clearance_override=_obstacle_clearance(net_id, pad))
                 if _rec.cell_batches:
@@ -1112,6 +1123,11 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
         for _arr in pcb_data._net_tie_lift.get(next(iter(nets_to_route_set)), []):
             if len(_arr):
                 obstacles.remove_blocked_cells_batch(_arr)
+    # The same record carries, under ('overlaid', the pad's id), the stamp of
+    # each pad that a net's own lies on. Lifted nowhere here: each path that
+    # routes a net lifts it on the map it routes on (obstacle_cache.overlaid_cells).
+    pcb_data._net_tie_lift.update({('overlaid', _pid): [_arr] for _kind, _pid, _arr in _tie_recorded
+                                   if _pid in _overlaid_pad_ids})
 
     # #908 own-pad lift rows, per net. A footprint's own copper carries no
     # net, so the loops above stamp it as foreign copper to EVERY net --
@@ -5980,7 +5996,7 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
     # board without rules or overrides takes exactly the old single-margin path.
     def _layer_clr(layer_name):
         return config.pad_override_clearance(
-            config.layer_clearance(layer_name, clearance, pad=pad), pad)
+            config.layer_clearance(layer_name, clearance, pad=pad), pad, layer=layer_name)
 
     def _clr_groups(expanded):
         # keyed by the track keep-out's two per-layer terms: its reach past
@@ -6001,9 +6017,11 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
         # it -> stack max of the per-layer resolution; its DRILL keeps the
         # board's copper-to-hole floor off the pad even where the pad's own
         # override relaxes copper clearance (_via_hole_copper_floor).
+        # (and it reaches both outer sides, where the pad's mask may open,
+        # whichever layers the run routes)
         return max(max((_layer_clr(l) for l in expanded if l.endswith('.Cu')),
                        default=max(clearance, lc)),
-                   _via_hole_copper_floor(config))
+                   _via_hole_copper_floor(config), mask_keep(pad))
 
     if lc > clearance:
         clearance = lc

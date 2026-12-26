@@ -1,4 +1,88 @@
-29e79e41e957bed9b1e13b98e01f79c287abf1b5 2026-12-25 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+8a3c8d201f7756e58645e194d47acd8a05482bdb 2026-12-26 -- FIRST TOKEN OF THIS FILE MUST BE THE AUDITED SHA.
+Follow-up through 8a3c8d201: e6215f336..HEAD is nine outside pull requests (2215, 2233, 2250, 2255, 2256, 2257, 2267, 2269, 2271) and
+ten faults mended, most of them the plugin's.
+(A) Flags: check_impedance.py --min-run-mm, a grader's, has no control. route_bus.py --find follows --escalation; the Bus tab hands its
+  Escalation choice to the finder as to the step.
+(B) Engine params: repair_planes(stage_board_fn=), the board as it stands for the repair's last question to KiCad: batch_route's
+  finalize gives it in the plugin, the command line has its file. PCBData.live_copy_provider does the same for the via stitching.
+  Pad.thermal_gap, thermal_bridge_width and thermal_bridge_angle are read by both parse paths and compared by compare_pcb_data.
+(C) Results: the apply step counts tracks given another width (`resized`), and the Autorouter, Bus and Placement tabs say it.
+  AUTOROUTE_SUMMARY has `kicad_links`, the nets KiCad finds unconnected on the finished board; the Autorouter tab names them.
+In the plugin alone: the live board is read whole before every step (kicad_parser.refresh_from_board) where four functions re-read
+  parts of it; "Add teardrops" is applied on the Route and Differential tabs too; a pin swap moves every pad of a number.
+GATES RUN on this code: tests/gui_parity/run_gui_parity.py, all 108: 106 pass on the Macs of the queue, the two that ask git in a
+  checkout; 0 failed, 0 skipped. Suite on Macs with KiCad: 1996 pass, the 18 that ask git in a checkout; 0 failed.
+  tests/release/check_docs.py: 0 findings. tests/release/check_obstacle_balance.py: PASS.
+e6215f336974ed7bc78ef4a42e6dda01382839bd 2026-12-26
+Follow-up through e6215f336: a885ed7bc..HEAD is the fill model of issue 2272: a pour ends where KiCad ends it, at any minimum width.
+(A) Flags: none.
+(B) Engine params: none. The model is plane_fill_model.ZoneFillModel, which both fronts build from their own board data; the grade's
+  new question, query_pad, is asked inside check_net_connectivity.
+(C) Results: none.
+GATES RUN: tests/gui_parity/run_gui_parity.py, all 106, on the change before its last speed-up: 106 pass, 0 failed, 0 skipped; the 16 that
+  touch pours and progress again on this code: 16 pass. The labeller without scipy, which KiCad's Python uses, is part of the change's
+  own tests. Suite on Macs with KiCad: all pass, the tests that ask git run apart, but for test_1432_kicad_release_length.py, which
+  wavers without this change too.
+a885ed7bc1c1312401d35b969b1d1290cd52ea92 2026-12-26
+Follow-up through a885ed7bc: 92d39f614..HEAD is pull request 2265: a track's end stays well inside its pad.
+(A) Flags: none.
+(B) Engine params: none. The rule is in StrictRemovalModel, which the route step's clean-up, the straightening, the last widening
+  and check_weird ask on either front.
+(C) Results: none.
+GATES RUN on this code: tests/gui_parity/run_gui_parity.py, all 106: 106 pass, 0 failed, 0 skipped. Suite on Macs with KiCad: 2001
+  test files, all pass but test_1432_kicad_release_length.py, which wavers without this change too (KiCad lists other nets each
+  run). tests/release/check_obstacle_balance.py: PASS.
+92d39f6140aaa7e63a99021b1c79fb06e9489042 2026-12-26
+Follow-up through 92d39f614: 3f1ef3f05..HEAD is round 51: every run's nets planned together inside route.py, the chain's last steps as one
+command for an agent's chain, progress and Cancel in every step, the movies and the documents brought up to date.
+(A) Flags: autoroute.py --given BOARD, with --finish: the board the chain started from. The plan has a step `finish` for it
+  (manifest_to_plan, ai_plan), run as a child as the Autorouter tab runs autoroute.py; the plan's own verifying route goes before
+  it. autoroute.py without --finish stays refused in a plan.
+(B) Engine params: none at a GUI call site. The joint plan is the standard inside batch_route (KICAD_PLAN_TOGETHER=0 turns it off
+  for either front). With no layer costs given the engine prices the plane layers itself, so the dialog no longer writes 1 and 3
+  into its Layer Costs field, and leaves out those of a settings file saved by an older version. Every engine takes
+  progress_callback and answers a Cancel (progress_stages.RoutingCancelled) from inside its long loops; each tab catches it and
+  leaves the board as it was.
+(C) Results: quick.skipped names plan_at_full_width. The last widening (rails_only) takes out the bits of widened tracks that
+  joined nothing any more: on the GUI by segments_to_remove, as every pass does.
+GATES RUN on this code: tests/gui_parity/run_gui_parity.py, all 106: 106 pass, 0 failed, 0 skipped. Suite: on Modal 1953 passed, 0 failed (without
+  KiCad, before the last mends), and on Macs with KiCad on this tree: 2000 test files,
+  0 failed (12 of them in a real checkout, for they ask git). tests/release/check_movies.py: every movie shows what
+  its run did. tests/release/check_docs.py: 0 findings.
+3f1ef3f05518f8463cfbc6f4f3df7f4f08d821bd 2026-12-25
+Follow-up through 3f1ef3f05: e9df6aa7e..HEAD is the router's crate 0.25.0 (the search behind the joint plan and two loops of the bus step
+compiled, the same copper) and the joint plan's price of crossing another route.
+(A) Flags: none.
+(B) Engine params: none. plan_together calls the crate's plan_search with tables where it wrote prices before; the plan runs inside
+  route.py's step for both fronts (autoroute.py, which the Autorouter tab runs, turns it on).
+(C) Results: none new. autoroute.py says at its start that the router must be built again, where it ran on into refusing steps.
+GATES RUN on this code: tests/gui_parity/run_gui_parity.py, all 104: 104 pass, 0 failed, 0 skipped (two of them in a real
+  checkout, for they ask git). Suite on Modal: 1947 passed, 0 failed. tests/release/check_obstacle_balance.py: PASS.
+e9df6aa7edb17cbd062d879bf323c1ddbd9f6027 2026-12-25
+Follow-up through e9df6aa7e: aa27eaa40..HEAD is round 50 (eighteen pieces, listed in the merge's message).
+(A) Flags: --bus and its companions are taken by route.py / route_diff.py, do nothing and say so; the plugin's box "Enable bus
+  routing", its two fields and the fourth ordering are gone, ai_plan and manifest_to_plan drop them, a saved settings file or plan
+  with them loads as before (an ordering saved as the fourth comes back as the default).
+(B) Engine params: none new. batch_route and batch_route_diff_pairs no longer take bus_enabled, bus_detection_radius and
+  bus_min_nets, and neither front passes them. A pad's opening in the solder mask, the pair in an open net's way and the
+  small supplies are read from the board inside the engine, for both fronts.
+(C) Results: results_data and JSON_SUMMARY have `mask_openings`, the nets that lie in another pad's opening; the engine names them on
+  the console of either front. The pair step's message of a pair taken up for a shut-in net is the engine's too.
+GATES RUN on the merged tree: tests/gui_parity/run_gui_parity.py, all 104: 104 pass, 0 failed, 0 skipped (two of
+  them in a real checkout, for they ask git). Suite on Modal: 1943 passed, 0 failed.
+aa27eaa40b3ea7a2fd31e5384d882d8b2f7390c1 2026-12-25
+Follow-up through aa27eaa40: 29e79e41e..HEAD is round 49 (thirteen pieces over the joint plan: a track across the
+one foreign pad its pad lies on, supply areas, a converter's short ways, pours out of foreign mask openings, the
+joins of a cut pour, pairs pulled straight, three mends of the checks) and the bus set (awx/ alone).
+(A) Flags: none on the routing CLIs. supply_blocks.py alone has --leave NET.. (supplies that stay in tracks),
+  handed over by autoroute.py; the GUI's Autoroute tab runs autoroute.py, so both fronts have it.
+(B) Engine params: none new at a GUI call site. The ways held free at a converter ride on the board object
+  (net_keepouts), set inside the engine for both fronts; the pair's pull is a part of autoroute.py's last step.
+(C) Results: zones the Planes tab lays carry their holes now (planes_gui, zone_data 'holes'): a pour kept out of
+  a mask opening that lies inside it has one. Contacts with a foreign pad are named by both fronts' summaries.
+GATES RUN on the merged tree: tests/gui_parity/run_gui_parity.py, all 104: 104 pass, 0 failed, 0 skipped (two of
+  them in a real checkout, for they ask git). Suite on Modal: 1931 passed, 0 failed.
+29e79e41e957bed9b1e13b98e01f79c287abf1b5 2026-12-25
 Follow-up through 29e79e41e: b5dffac02..HEAD is every-pass-planned (plan_together: the autorouter plans all
 nets of a board before it lays one, in every pass; the ground pads' vias from the plan; supplies first).
 (A) Flags: none on the routing CLIs. KICAD_PLAN_TOGETHER alone now stands for the four settings the steps

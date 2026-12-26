@@ -31,6 +31,7 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from kicad_parser import Segment as _Seg, Via as _Via, is_immutable_copper
+from progress_stages import doing, run_child
 
 KICAD_CLI_CANDIDATES = [
     shutil.which('kicad-cli'),
@@ -224,7 +225,7 @@ def _warn_no_kicad_cli() -> None:
     return None
 
 
-def _fast_connectivity_project(board_file: str):
+def _fast_connectivity_project(board_file: str, project_from: Optional[str] = None):
     """Stage `board_file` in a temp dir beside a .kicad_pro whose DRC rule
     severities are all 'ignore' except unconnected_items (#420), so kicad-cli
     skips the pathological silk/copper-clearance polygon triangulation and
@@ -234,16 +235,18 @@ def _fast_connectivity_project(board_file: str):
     classes (only severities are flipped), and the board's .kicad_dru is
     staged beside it (#1494), so `--refill-zones` produces the same fill
     geometry -- the connectivity result is identical, just fast.
-    When the board has no sibling .kicad_pro yet (mid-chain, before the
-    project is written), a minimal ignore-only project is synthesized, which
-    matches kicad-cli's own default-rule fill it would have used anyway.
+    When the board has no sibling .kicad_pro yet, nor `project_from` (the
+    board it was written from: the plugin's check runs on a file of its own),
+    a minimal ignore-only project is synthesized, which matches kicad-cli's
+    own default-rule fill it would have used anyway.
 
     Returns (staged_board_path, tempdir) on success, or (board_file, None) if
     staging fails (caller runs kicad-cli directly on the original board)."""
     try:
-        sibling_pro = os.path.splitext(board_file)[0] + '.kicad_pro'
+        from kicad_exact_fill import _effective_sibling
+        sibling_pro = _effective_sibling(board_file, '.kicad_pro', project_from)
         proj = {}
-        if os.path.exists(sibling_pro):
+        if sibling_pro:
             with open(sibling_pro, 'r', encoding='utf-8') as f:
                 proj = json.load(f)
         ds = proj.setdefault('board', {}).setdefault('design_settings', {})
@@ -265,8 +268,8 @@ def _fast_connectivity_project(board_file: str):
         # #1494: the board's custom rules move the pour `--refill-zones`
         # makes, so they are staged too, or the opens are read off a fill
         # the board will not ship with
-        sib_dru = os.path.splitext(board_file)[0] + '.kicad_dru'
-        if os.path.isfile(sib_dru):
+        sib_dru = _effective_sibling(board_file, '.kicad_dru', project_from)
+        if sib_dru:
             shutil.copyfile(sib_dru, os.path.join(tmpdir, stem + '.kicad_dru'))
         return staged_pcb, tmpdir
     except Exception:
@@ -297,6 +300,21 @@ def _parse_item(item: dict) -> Optional[Tuple[str, float, float, Optional[str]]]
             lm.group(1) if lm else None, kind)
 
 
+_ESCAPED_NAME_RE = re.compile(rb'\(net (?:\d+ )?"((?:[^"\\]|\\.)*\{slash\}(?:[^"\\]|\\.)*)"')
+
+
+def _spelled_names(board_text: bytes) -> Dict[str, str]:
+    """{a name as KiCad's report prints it: as the board file spells it}, the
+    names with an escaped slash: the file writes a pin function's slash as
+    `{slash}`, to keep it apart from a sheet's, and the report as `/`. Read by
+    the file's name alone, "this net is open" was said of a net nobody had, and
+    the net passed for whole."""
+    from kicad_parser import _unescape_kicad_string
+    names = {_unescape_kicad_string(m.decode('utf-8', 'replace'))
+             for m in set(_ESCAPED_NAME_RE.findall(board_text))}
+    return {n.replace('{slash}', '/'): n for n in names}
+
+
 # Content-keyed memo for kicad_unconnected (audit finding): one full
 # kicad-cli DRC is seconds, and the re-audit path pays for two identical ones.
 _UNCONNECTED_MEMO: Dict[Tuple, Optional[List[Tuple]]] = {}
@@ -306,7 +324,8 @@ _UNCONNECTED_MEMO_CAP = 8
 def kicad_unconnected(board_file: str, kicad_cli: str,
                       timeout: int = ORACLE_DRC_TIMEOUT,
                       timed_out: Optional[set] = None,
-                      again: bool = False) -> Optional[List[Tuple]]:
+                      again: bool = False,
+                      project_from: Optional[str] = None) -> Optional[List[Tuple]]:
     """[(net, (x,y,layer|None), (x,y,layer|None)), ...] per kicad-cli DRC
     unconnected item, after a zone refill. None on tool failure.
 
@@ -323,7 +342,8 @@ def kicad_unconnected(board_file: str, kicad_cli: str,
     MEMOIZED on the board's CONTENT (audit finding): the #589/#659 re-audit
     runs this for its scope-widen and then oracle_reconnect immediately runs
     it again on the same unchanged file -- measured at 5.1s per call on
-    daisho, paid twice for one answer. Keyed on the file bytes, so the moment
+    daisho, paid twice for one answer. Keyed on the bytes of the file and of
+    the project and rules its pours are filled by, so the moment
     the oracle rewrites the board between rounds the memo misses and a fresh
     DRC runs; there is no staleness window. refill_islands memoizes the same
     way for the same reason. `again` asks KiCad anew whatever the memo holds."""
@@ -338,24 +358,31 @@ def kicad_unconnected(board_file: str, kicad_cli: str,
         print(f"  KiCad-oracle recheck: kicad-cli DRC already timed out on "
               f"this board earlier in THIS call; not re-paying {timeout}s")
         return None
-    _memo_key = None
+    _memo_key, _text = None, b''
     try:
         with open(board_file, 'rb') as _bf:
-            _memo_key = (hashlib.sha1(_bf.read()).hexdigest(),
-                         kicad_cli, timeout)
+            _text = _bf.read()
+        from kicad_exact_fill import _FILL_SIBLINGS, _effective_sibling
+        _said = hashlib.sha1(_text)
+        for _ext in _FILL_SIBLINGS:
+            _sib = _effective_sibling(board_file, _ext, project_from)
+            with open(_sib or os.devnull, 'rb') as _bf:
+                _said.update(_ext.encode() + _bf.read())
+        _memo_key = _said.hexdigest(), kicad_cli, timeout
         if _memo_key in _UNCONNECTED_MEMO and not again:
             return _UNCONNECTED_MEMO[_memo_key]
     except OSError:
         _memo_key = None
     with tempfile.NamedTemporaryFile(suffix='.json', delete=False) as f:
         out = f.name
-    staged, tmpdir = _fast_connectivity_project(board_file)
+    staged, tmpdir = _fast_connectivity_project(board_file, project_from)
+    doing('KiCad checks what is joined')
     t0 = time.monotonic()
     try:
-        r = subprocess.run(
+        r = run_child(
             [kicad_cli, 'pcb', 'drc', staged, '--format', 'json',
              '-o', out, '--severity-all', '--refill-zones'],
-            capture_output=True, text=True, timeout=timeout)
+            timeout=timeout)
         if r.returncode not in (0, 5):  # 5 = violations exist, still wrote json
             return None
         with open(out) as f:
@@ -382,6 +409,7 @@ def kicad_unconnected(board_file: str, kicad_cli: str,
         print(f"  KiCad-oracle recheck: WARNING kicad-cli DRC took {dt:.0f}s "
               f"on {os.path.basename(board_file)}")
     links = []
+    spelled = _spelled_names(_text)
     for u in data.get('unconnected_items', []):
         items = u.get('items', [])
         if len(items) < 2:
@@ -389,7 +417,7 @@ def kicad_unconnected(board_file: str, kicad_cli: str,
         a = _parse_item(items[0])
         b = _parse_item(items[1])
         if a and b and a[0] == b[0]:
-            links.append((a[0], (a[1], a[2], a[3], a[4]),
+            links.append((spelled.get(a[0], a[0]), (a[1], a[2], a[3], a[4]),
                           (b[1], b[2], b[3], b[4])))
     if _memo_key is not None:
         if len(_UNCONNECTED_MEMO) >= _UNCONNECTED_MEMO_CAP:
@@ -925,9 +953,9 @@ def _island_seed_points(cells, step, pcb_data, net_id, layer,
     # it stats the project file each time, which was most of this function's
     # cost when it ran per fill cell. Same comparison, same arithmetic.
     _floor = max(defaults.NPTH_TO_TRACK_CLEARANCE,
-                 resolve_hole_clearance(pcb_data, None)) + track_half
-    _holes = [(hx, hy, hdia / 2.0 + _floor)
-              for hx, hy, hdia in _npth_holes(pcb_data)]
+                 resolve_hole_clearance(pcb_data, None))
+    _holes = [(hx, hy, hdia / 2.0 + (max(_floor, own) + track_half))
+              for hx, hy, hdia, own in _npth_holes(pcb_data)]
 
     def floor_ok(x, y):
         for hx, hy, lim in _holes:
@@ -1175,11 +1203,15 @@ def widen_link_legs(route_points, used_width, pcb_data, net_id, config,
     return out
 
 
-def off_policy_neck_refusal(legs, extra_conn, used_width, pcb_data, net_id,
+def neck_refusal(legs, extra_conn, used_width, pcb_data, net_id,
                             config) -> str:
-    """Why ``--escalation off`` forbids this link's copper, else ''.
+    """Why this link's copper may not be as narrow as it is, else ''.
 
-    Under ``off`` a net's copper keeps its own width (get_net_track_width on
+    No piece of it goes below the track width a rule of the board asks of the
+    net on its layer (rule_width_bounds): the link stays open instead, as a net
+    of the route step does.
+
+    Under ``--escalation off`` a net's copper keeps its own width (get_net_track_width on
     each layer), with the one exception fab_tiers documents: a neck of at
     most PAD_ENTRY_NECK_MM of path at a pad entry. A link's under-width
     copper must therefore total no more than that and lie within it of one
@@ -1188,11 +1220,15 @@ def off_policy_neck_refusal(legs, extra_conn, used_width, pcb_data, net_id,
     ``(x1, y1, x2, y2, layer, width)``; ``extra_conn`` ``(p1, p2, layer)``
     at ``used_width``."""
     from fab_tiers import may_narrow
-    if may_narrow():
-        return ''
     from routing_defaults import PAD_ENTRY_NECK_MM
     pieces = list(legs) + [(p1[0], p1[1], p2[0], p2[1], l, used_width)
                            for p1, p2, l in extra_conn]
+    for *_ends, l, w in pieces:
+        least = config.rule_width_bounds(net_id, l, w)
+        if w < least - 1e-6:
+            return f"{w:g} mm wide on {l}, where a rule of the board asks for {least:g} mm"
+    if may_narrow():
+        return ''
     narrow = []
     for x1, y1, x2, y2, l, w in pieces:
         try:
@@ -1246,7 +1282,7 @@ def emitted_copper_clear(route_points, extra_conn, width, pcb_data, net_id,
     return True
 
 
-def rescue_copper_clear(segments, pcb_data, net_id, config, vias=()):
+def rescue_copper_clear(segments, pcb_data, net_id, config, vias=(), in_mask=False):
     """True when a rescue-ladder result's segments, each at its own width,
     clear foreign copper, the board edge, NPTH drills and keep-outs --
     `wide_route_clear`, the measurement `emitted_copper_clear` makes for the
@@ -1266,7 +1302,14 @@ def rescue_copper_clear(segments, pcb_data, net_id, config, vias=()):
     on any net and the board's hole rules (check_drc.new_copper_refusal),
     filled footprint copper (filled_graphic_refusal) and the outline
     (BoardEdgeGate). A rescue via's clearance was judged on the same grid
-    map as its tracks."""
+    map as its tracks.
+
+    `in_mask`: the rescue found its way without the mask openings of the other
+    nets' pads (net_rescue.attempt_edge_at_last), so it is judged without."""
+    if in_mask:
+        from mask_openings import lifted
+        with lifted(pcb_data):
+            return rescue_copper_clear(segments, pcb_data, net_id, config, vias)
     from plane_region_connector import wide_route_clear
     bec = getattr(config, 'board_edge_clearance', 0.0)
     by_width = {}
@@ -2400,6 +2443,41 @@ def oracle_custom_rules(config, pcb, rules_src) -> bool:
         return False
 
 
+def links_on_the_board(board_file: str) -> Optional[Dict[str, int]]:
+    """{net: how many links KiCad's own check finds unconnected} on
+    `board_file`, its pours filled by KiCad: what a user opening the board in
+    KiCad is told. Left out are the links no copper can join: those that end
+    off the board (#1544), and those from one board of a panel to another
+    (check_connected.between_boards_test); and the pins the design leaves
+    unconnected, which KiCad lists where two parts name theirs alike, as our
+    own check leaves them out. None where there is no KiCad or its check gave
+    no answer."""
+    from collections import Counter
+    from check_connected import between_boards_test
+    from connectivity import make_off_board_link_end_test
+    from kicad_exact_fill import refill_islands
+    from kicad_parser import parse_kicad_pcb
+    cli = find_kicad_cli()
+    links = kicad_unconnected(board_file, cli) if cli else None
+    if not links:
+        return links if links is None else {}
+    pcb = parse_kicad_pcb(board_file)
+    ids = {n.name: i for i, n in pcb.nets.items()}
+    off = make_off_board_link_end_test(pcb)
+    between = between_boards_test(pcb, lambda: refill_islands(board_file))
+    out = Counter()
+    for link in links:
+        net, *ends = link[:3]
+        if net.lower().startswith('unconnected-'):
+            continue
+        if net in ids and (between(ids[net], link) or off is not None and any(
+                # (a zone's end is its outline's first corner)
+                off(ids[net], e[0], e[1]) for e in ends if e[3] != 'zone')):
+            continue
+        out[net] += 1
+    return dict(out)
+
+
 def oracle_reconnect(board_file: str, net_names, config,
                      track_via_clearance: float,
                      hole_to_hole_clearance: float,
@@ -2530,8 +2608,7 @@ def oracle_reconnect(board_file: str, net_names, config,
     _w_by_name = {f: dict(m) for f, m in (net_widths_by_name or {}).items()}
     # #1135: the .kicad_dru track-to-track rules. Read from the rules source
     # the caller names (`project_from`: the real project, as the exact-fill
-    # refill stages it -- a GUI staged save has no .kicad_dru sibling) and
-    # resolved on each parse below, so the map is keyed by THAT board's ids
+    # refill stages it) and resolved on each parse below, so the map is keyed by THAT board's ids
     # whichever front staged it. No rules file: nothing is installed.
     # #1602: the same install carries the class/type-scoped rules (#1491),
     # so a board whose .kicad_dru has only those installs it too -- the
@@ -2716,7 +2793,8 @@ def oracle_reconnect(board_file: str, net_names, config,
         if links is not None and _links_from_exact \
                 and env_knobs.ORACLE_UNION:
             _cli648 = kicad_unconnected(board_file, kicad_cli,
-                                       timed_out=_timed_out)
+                                       timed_out=_timed_out,
+                                       project_from=project_from)
             if _cli648 is not None:
                 _union = union_links(links, _cli648, names, _clusters)
                 if _union[2]:
@@ -2727,7 +2805,8 @@ def oracle_reconnect(board_file: str, net_names, config,
                     # Ask again; the answer with fewer of them stands.
                     _cli648 = kicad_unconnected(board_file, kicad_cli,
                                                 timed_out=_timed_out,
-                                                again=True)
+                                                again=True,
+                                                project_from=project_from)
                     if _cli648 is not None:
                         _union = min(_union, union_links(
                             links, _cli648, names, _clusters),
@@ -2746,7 +2825,8 @@ def oracle_reconnect(board_file: str, net_names, config,
                           f"link(s) added (unseen by the exact source)")
         if links is None and kicad_cli:
             links = kicad_unconnected(board_file, kicad_cli,
-                                       timed_out=_timed_out)
+                                       timed_out=_timed_out,
+                                       project_from=project_from)
         if links is None and env_knobs.RASTER_ORACLE:
             # THIRD BRANCH (#648): our own fill-aware model, no KiCad at all.
             # OPT-IN, and deliberately not a silent fallback: making the leg
@@ -3183,9 +3263,9 @@ def oracle_reconnect(board_file: str, net_names, config,
                 for _vs, _vd in oracle_via_rungs(config, pcb_data, net_id):
                     # #658: the tier routes with the same per-net power
                     # layer discipline as the main ladder (closure over
-                    # _pw_cfg, bound per link before any tier call).
-                    _ecfg = _pw_cfg if _vs == config.via_size else \
-                        replace(_pw_cfg, via_size=_vs, via_drill=_vd)
+                    # config, bound per link before any tier call).
+                    _ecfg = config if _vs == config.via_size else \
+                        replace(config, via_size=_vs, via_drill=_vd)
                     _eobst = base_obstacles
                     if _vs != config.via_size:
                         _eobst, _ = build_base_obstacles(
@@ -3210,9 +3290,9 @@ def oracle_reconnect(board_file: str, net_names, config,
                         return 'route', (_eres, _ecfg, _eobst)
                 # Rescue-ladder the approach gap (scoped window, fine grid,
                 # fab-floor escalation).
-                _esc2 = None
+                _esc2, _in_mask = None, False
                 try:
-                    from net_rescue import _attempt_edge
+                    from net_rescue import attempt_edge_at_last
                     _gap2 = (math.hypot(_pb[0] - _pa[0], _pb[1] - _pa[1]),
                              _pa[0], _pa[1], _pb[0], _pb[1])
                     # #1137: the round's re-keyed class map (None when there
@@ -3224,7 +3304,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                     # the gap -- never the fill a plane link must reach --
                     # and joined whatever lay there on any layer (on one
                     # board, 17 B.Cu GND segments for an F.Cu ball island).
-                    _esc2, _esc2_cfg = _attempt_edge(
+                    _esc2, _esc2_cfg, _in_mask = attempt_edge_at_last(
                         pcb_data, net_id, _gap2, config,
                         config.net_clearances or None,
                         strict_endpoints=True, endpoints=(_esrc, _etgt))
@@ -3232,7 +3312,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                     _esc2 = None
                 if _esc2 and not _esc2.get('failed'):
                     _fl2 = {i for i, _c in
-                            enumerate(_pw_cfg.layer_costs or [])
+                            enumerate(config.layer_costs or [])
                             if _c is not None and _c < 0}
                     if _fl2 and any(
                             layer_map.get(_s.layer) in _fl2
@@ -3258,12 +3338,12 @@ def oracle_reconnect(board_file: str, net_names, config,
                         _esc2 = None
                 if _esc2 and not _esc2.get('failed') and not rescue_copper_clear(
                         _esc2.get('new_segments'), pcb_data, net_id, _esc2_cfg,
-                        vias=_esc2.get('new_vias') or ()):
+                        vias=_esc2.get('new_vias') or (), in_mask=_in_mask):
                     print(f"    {net_name}: exact-fill strap REJECTED "
                           f"(copper would violate clearance, #2004)")
                     _esc2 = None
                 if _esc2 and not _esc2.get('failed'):
-                    _off2 = off_policy_neck_refusal(
+                    _off2 = neck_refusal(
                         [(_s.start_x, _s.start_y, _s.end_x, _s.end_y,
                           _s.layer, _s.width)
                          for _s in (_esc2.get('new_segments') or [])],
@@ -3487,27 +3567,14 @@ def oracle_reconnect(board_file: str, net_names, config,
                                     routing_layers, (ax, ay),
                                     track_half=config.track_width / 2)
             anchor_layer = layer_map.get(al or bl or routing_layers[0], 0)
-            # #658: per-net POWER layer discipline reaches the weld leg --
-            # the oracle config carries the chain's base layer costs
-            # (73a1b15b); a power net's KICAD_POWER_LAYER_COSTS multipliers
-            # apply on top here, exactly as at the four routing hook sites.
-            # Helper lives in the plan module; guarded for trees without it.
-            # Layer costs are router-side only, so the obstacle-map memo and
-            # rung rebuilds key off the VIA SIZE as before.
-            _pw_cfg = config
-            try:
-                from global_plan import power_layer_config
-                _pw_cfg = power_layer_config(config, config, net_id)
-            except Exception:
-                _pw_cfg = config
             result = None
             used_via_size, used_via_drill = config.via_size, config.via_drill
             # Via-size ladder: a 0.5 via has nowhere to drop in a QFN pocket
             # (lumenpnp U5); the descent rung is the escalation policy's
             # (#1170), as at the fine-pitch tap escalation.
             for vs, vd in oracle_via_rungs(config, pcb_data, net_id):
-                rung_cfg = _pw_cfg if vs == config.via_size else \
-                    replace(_pw_cfg, via_size=vs, via_drill=vd)
+                rung_cfg = config if vs == config.via_size else \
+                    replace(config, via_size=vs, via_drill=vd)
                 rung_obstacles = base_obstacles
                 if vs != config.via_size:
                     rung_obstacles, _ = build_base_obstacles(
@@ -3542,12 +3609,21 @@ def oracle_reconnect(board_file: str, net_names, config,
                 # #1033: the NET's own requested width is a rung too -- a
                 # 0.3 power net used to land at 0.2 whenever 0.4 did not
                 # fit, below what it asked for. Same validated upgrade path.
+                # Up to that width a wider way is taken whatever it costs: it
+                # is what the net's current needs. Beyond it, only where it
+                # asks for no via and no length more (asks_no_more).
                 try:
                     _net_w = float(config.get_net_track_width(
                         net_id, config.layers[0]))
                 except Exception:                           # noqa: BLE001
                     _net_w = used_width
-                for w in sorted({0.2, 0.4, 0.8, round(_net_w, 4)}):
+                # (nor less than a rule of the board asks for: neck_refusal)
+                _least = max(config.rule_width_bounds(net_id, l, 0.0)
+                             for l in config.layers)
+                _net_w = max(_net_w, _least)
+                narrow = result
+                for w in sorted({0.2, 0.4, 0.8, round(_net_w, 4),
+                                 round(_least, 4)}):
                     if w <= used_width:
                         continue
                     # +1.0 = the #268 stamp-shell quantization guard (see the
@@ -3575,10 +3651,13 @@ def oracle_reconnect(board_file: str, net_names, config,
                     # -- verify the wide route's real geometry and refuse the
                     # upgrade on any conflict (orangecrab RAM-via overlaps,
                     # crkbd edge band). Narrow validated copper always wins.
-                    from plane_region_connector import wide_route_clear
+                    from plane_region_connector import asks_no_more, wide_route_clear
                     if not wide_route_clear(
                             wider[0], w, pcb_data, net_id, rung_cfg,
                             board_edge_clearance=rung_cfg.board_edge_clearance):
+                        break
+                    if w > _net_w and not asks_no_more(
+                            wider, narrow, w - config.track_width, rung_cfg.grid_step):
                         break
                     result, used_width = wider, w
             if not result:
@@ -3591,14 +3670,14 @@ def oracle_reconnect(board_file: str, net_names, config,
                 # window machinery verbatim: bounded map, fenced A*, its own
                 # rung ladder. Below-nominal clearance goes to the ledger so
                 # check_drc grades at the true floor (#226).
-                _esc = None
+                _esc, _in_mask = None, False
                 try:
-                    from net_rescue import _attempt_edge
+                    from net_rescue import attempt_edge_at_last
                     _gap = (math.hypot(bx - ax, by - ay), ax, ay, bx, by)
                     # #1137: the round's re-keyed class map (see above)
                     # Cluster mode already holds the exact clusters' seeds:
                     # route them to each other (see the exact tier).
-                    _esc, _esc_cfg = _attempt_edge(
+                    _esc, _esc_cfg, _in_mask = attempt_edge_at_last(
                         pcb_data, net_id, _gap, config,
                         config.net_clearances or None,
                         strict_endpoints=True,
@@ -3634,7 +3713,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                     _esc = None
                 if _esc and not _esc.get('failed') and not rescue_copper_clear(
                         _esc.get('new_segments'), pcb_data, net_id, _esc_cfg,
-                        vias=_esc.get('new_vias') or ()):
+                        vias=_esc.get('new_vias') or (), in_mask=_in_mask):
                     print(f"    {net_name}: weld escalation REJECTED "
                           f"(copper would violate clearance, #2004)")
                     _esc = None
@@ -3646,7 +3725,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                 # is trunk-scale copper, which the main ladder now prices.
                 if _esc and not _esc.get('failed'):
                     _fl658 = {i for i, _c in
-                              enumerate(_pw_cfg.layer_costs or [])
+                              enumerate(config.layer_costs or [])
                               if _c is not None and _c < 0}
                     if _fl658 and any(
                             layer_map.get(_s.layer) in _fl658
@@ -3819,7 +3898,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                               f"({_ws.end_x:.2f},{_ws.end_y:.2f}) on {al} "
                               f"(#648)")
                 if _esc and not _esc.get('failed'):
-                    _off3 = off_policy_neck_refusal(
+                    _off3 = neck_refusal(
                         [(_s.start_x, _s.start_y, _s.end_x, _s.end_y,
                           _s.layer, _s.width)
                          for _s in (_esc.get('new_segments') or [])],
@@ -4127,7 +4206,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                       f"apart, #572)")
                 failed += 1
                 continue
-            _off = off_policy_neck_refusal(_legs, _extra_conn, used_width,
+            _off = neck_refusal(_legs, _extra_conn, used_width,
                                            pcb_data, net_id, config)
             if _off:
                 print(f"    {net_name}: ({ax:.2f},{ay:.2f})<->({bx:.2f},{by:.2f})"
@@ -4233,7 +4312,8 @@ def oracle_reconnect(board_file: str, net_names, config,
             links = None
         if links is None:
             links = kicad_unconnected(board_file, kicad_cli,
-                                       timed_out=_timed_out)
+                                       timed_out=_timed_out,
+                                       project_from=project_from)
         if links is not None:
             remaining = len([l for l in links if l[0] in names])
         else:
