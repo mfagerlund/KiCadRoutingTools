@@ -2573,8 +2573,7 @@ def oracle_reconnect(board_file: str, net_names, config,
     _w_by_name = {f: dict(m) for f, m in (net_widths_by_name or {}).items()}
     # #1135: the .kicad_dru track-to-track rules. Read from the rules source
     # the caller names (`project_from`: the real project, as the exact-fill
-    # refill stages it -- a GUI staged save has no .kicad_dru sibling) and
-    # resolved on each parse below, so the map is keyed by THAT board's ids
+    # refill stages it) and resolved on each parse below, so the map is keyed by THAT board's ids
     # whichever front staged it. No rules file: nothing is installed.
     # #1602: the same install carries the class/type-scoped rules (#1491),
     # so a board whose .kicad_dru has only those installs it too -- the

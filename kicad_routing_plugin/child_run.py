@@ -110,7 +110,7 @@ def snapshot_board(workdir, board_filename, name='input.kicad_pcb'):
         board = None
     if board is not None:
         # aSkipSettings: a snapshot; writing a .kicad_pro beside it crashes
-        # on pre-KiCad-10 projects (see swig_gui._stage_live_board). The
+        # on pre-KiCad-10 projects (see ui_thread.save_board_on_ui_thread_ex). The
         # siblings come from the board's own files, as the AI tabs stage.
         import pcbnew
         # tool_records.save_board keeps the record on the file (#1906)

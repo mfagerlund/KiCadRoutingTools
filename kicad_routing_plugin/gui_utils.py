@@ -46,28 +46,6 @@ def mark_plan_step_produced(owner):
 _LAST_UI_YIELD = 0.0
 
 
-def save_board_via_ui_thread(path, board, timeout_s=None):
-    """Plugin-side alias for :func:`ui_thread.save_board_on_ui_thread` (#688).
-
-    The implementation is ENGINE-side because the engine makes worker-thread
-    pcbnew calls of its own (the live-fill provider in
-    ``kicad_parser.build_pcb_data_from_board``), so the guard cannot live only
-    here. See that module for the py-spy evidence and the reasoning.
-    """
-    return save_board_via_ui_thread_ex(path, board, timeout_s)[0]
-
-
-def save_board_via_ui_thread_ex(path, board, timeout_s=None):
-    """Plugin-side alias for :func:`ui_thread.save_board_on_ui_thread_ex`
-    (#828): ``(ok, SaveStatus)``, so a caller can tell the 120 s expiry
-    (this machine, this moment -- retryable) from a ``SaveBoard`` exception
-    (this board -- it will throw again) instead of one bare ``False``."""
-    from ui_thread import save_board_on_ui_thread_ex, SAVE_BOARD_UI_TIMEOUT_S
-    return save_board_on_ui_thread_ex(
-        path, board,
-        SAVE_BOARD_UI_TIMEOUT_S if timeout_s is None else timeout_s)
-
-
 def apply_track_mask(track, seg):
     """Give a live track made from `seg` its exposed copper and that opening's
     own margin (Segment.mask_exposed): the GUI twin of the writer's
@@ -1987,8 +1965,6 @@ def run_kicad_oracle_on_live_board(board, net_names, *, clearance,
     live board's own rule and vias may land in same-net pads, as before.
     """
     try:
-        import os
-        import tempfile
         import pcbnew
         from kicad_parser import mm_to_iu
         from kicad_oracle import oracle_reconnect, find_kicad_cli
@@ -1999,9 +1975,8 @@ def run_kicad_oracle_on_live_board(board, net_names, *, clearance,
         if not nets:
             return None
         from routing_config import GridRouteConfig
-        # #338: the temp save has no sibling .kicad_pro, so oracle_reconnect
-        # cannot resolve the board's copper-to-edge rule itself -- read it
-        # from the live board's design settings (nm -> mm).
+        # #338: the board's copper-to-edge rule, from the live board's design
+        # settings (nm -> mm).
         try:
             _edge_mm = (board.GetDesignSettings().m_CopperEdgeClearance
                         or 0) / 1e6
@@ -2030,9 +2005,8 @@ def run_kicad_oracle_on_live_board(board, net_names, *, clearance,
             clearance=clearance, track_width=track_width,
             via_size=via_size, via_drill=via_drill, grid_step=grid_step,
             board_edge_clearance=_edge_mm, **_cfg_kw)
-        # #498: the temp save has no sibling .kicad_dru, so the oracle's own
-        # auto-read finds nothing -- install the map explicitly (caller's
-        # resolved map when given, else read the LIVE board's project file).
+        # #498: the per-layer clearances: the caller's resolved map when given,
+        # else the live board's rules file.
         try:
             from kicad_dru import install_layer_clearances
             install_layer_clearances(
@@ -2041,26 +2015,13 @@ def run_kicad_oracle_on_live_board(board, net_names, *, clearance,
                 else None, None)
         except Exception:
             pass
-        with tempfile.NamedTemporaryFile(suffix='.kicad_pcb',
-                                         delete=False) as f:
-            tmp = f.name
-        # aSkipSettings: the implicit settings save aborts KiCad on worker
-        # threads for pre-KiCad-10 projects (uncaught C++ type_error in the
-        # .kicad_pro merge; see _stage_live_board in swig_gui.py). But the
-        # sibling .kicad_pro it used to write carried the session's LIVE
-        # rules to the oracle's exact-fill refill -- project_from below only
-        # stages the on-disk project, which is missing every clamp
-        # update_live_drc_floors applied in memory (#627). Re-author the
-        # sibling from the live board instead, crash-free.
-        # tool_records.save_board keeps the record on the file (#1906)
-        import tool_records
-        tool_records.save_board(pcbnew.SaveBoard, tmp, board,
-                                aSkipSettings=True)
-        try:
-            from kicad_parser import stage_live_project_rules
-            stage_live_project_rules(tmp, board)
-        except Exception:
-            pass
+        # The live board with the session's rules beside it: project_from below
+        # only stages the on-disk project, which is missing every clamp
+        # update_live_drc_floors applied in memory (#627).
+        from ui_thread import copy_live_board, drop_board_copy
+        tmp, _saved = copy_live_board(board)
+        if tmp is None:
+            raise RuntimeError(_saved.why())
         # #490: stage the REAL project's netclasses for the refill, or the
         # exact-fill link source runs at stock rules.
         try:
@@ -2087,13 +2048,7 @@ def run_kicad_oracle_on_live_board(board, net_names, *, clearance,
             net_clearances_by_name=net_clearances_by_name,
             net_widths_by_name=net_widths_by_name,
             net_ids_by_name=_live_ids)
-        from copy_board import SIBLING_EXTS as _sib_exts
-        for _p in (tmp,) + tuple(os.path.splitext(tmp)[0] + _e
-                                 for _e in _sib_exts):
-            try:
-                os.unlink(_p)
-            except OSError:
-                pass
+        drop_board_copy(tmp)
         # #713 item 3: this front never inspected `available`, so an oracle
         # that COULD NOT RUN was byte-for-byte indistinguishable here from one
         # that ran and found everything already connected -- both are an empty

@@ -4132,71 +4132,24 @@ class RoutingDialog(wx.Dialog):
                     print(f"Warning: could not read keepout zones from board: {e}")
 
             def _stage_live_board():
-                """Temp-save the LIVE board for the finalize's oracle leg.
-
-                Returns a path the engine owns and deletes, or None so the
-                engine falls back to the post-apply oracle. Never raises: the
-                oracle leg is an earner, never a blocker.
+                """A copy of the LIVE board for the finalize's oracle leg
+                (ui_thread.copy_live_board). Returns a path the engine owns
+                and deletes, or None so the engine falls back to the post-apply
+                oracle. Never raises: the oracle leg is an earner, never a
+                blocker.
                 """
                 try:
-                    import tempfile
                     import pcbnew
-                    _b = pcbnew.GetBoard()
-                    if _b is None:
+                    from ui_thread import copy_live_board
+                    board = pcbnew.GetBoard()
+                    if board is None:
                         return None
-                    with tempfile.NamedTemporaryFile(
-                            suffix='.kicad_pcb', delete=False) as _f:
-                        _p = _f.name
-                    # #688: this runs on the ROUTING WORKER thread, and
-                    # SaveBoard is a wx-backed C++ call -- calling it from
-                    # here deadlocked the whole plugin on Windows (py-spy
-                    # caught the worker inside SaveBoard while the UI thread
-                    # sat in ShowModal). save_board_via_ui_thread marshals it
-                    # to the main thread and, if that thread is not pumping,
-                    # times out so we degrade to the post-apply oracle instead
-                    # of hanging the session. #828: the status beside the bool
-                    # says WHICH refusal it was, and this site used to say
-                    # nothing at all -- the one the #688 py-spy dump named.
-                    #
-                    # aSkipSettings (inside the helper): the oracle leg needs
-                    # the copper, not a .kicad_pro. KiCad 10's implicit
-                    # project-settings save merges the pre-migration on-disk
-                    # project JSON with its migrated in-memory view and throws
-                    # on any key whose type changed (KiCad 9 wrote
-                    # sheet_component_classes as [], 10 holds an object) --
-                    # and with no C++ handler above this worker thread, that
-                    # throw aborts ALL of KiCad. Snapshots must always skip
-                    # the settings save.
-                    from .gui_utils import save_board_via_ui_thread_ex
-                    _ok688, _sst688 = save_board_via_ui_thread_ex(_p, _b)
-                    if not _ok688:
+                    path, status = copy_live_board(board)
+                    if path is None:
                         print(f"(plane-finalize oracle: live board not staged "
-                              f"-- {_sst688.why()}; degrading to the "
+                              f"-- {status.why()}; degrading to the "
                               f"post-apply oracle)")
-                        # NamedTemporaryFile already created the file; the
-                        # engine only cleans up paths we hand back, so drop
-                        # it here rather than leaking one temp per run.
-                        try:
-                            os.unlink(_p)
-                        except OSError:
-                            pass
-                        return None
-                    # #627 (audit finding): aSkipSettings above means the
-                    # snapshot carries NO sibling .kicad_pro, so the oracle's
-                    # exact-fill refill of it falls back to pcbnew's STOCK
-                    # rules -- not the clamps this session applied in memory
-                    # via update_live_drc_floors. The GUI then prices its A*
-                    # off a different fill than the CLI does on the same
-                    # copper. gui_utils does this on the FALLBACK oracle path
-                    # already; the PRIMARY staging path (this one, the normal
-                    # case) was missing it.
-                    try:
-                        from kicad_parser import stage_live_project_rules
-                        stage_live_project_rules(_p, _b)
-                    except Exception as _e627:
-                        print(f"(could not stage live project rules for the "
-                              f"plane-finalize oracle: {_e627})")
-                    return _p
+                    return path
                 except Exception as e:
                     print(f"(could not stage the live board for the "
                           f"plane-finalize oracle: {e})")

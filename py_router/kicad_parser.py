@@ -18,6 +18,7 @@ import os
 import re
 import math
 import json
+import shutil
 import sys
 import routing_defaults as defaults  # fab-floor outline width for 0-stroke copper polys (#337/M2)
 from swig_compat import patch_swig_iterators as _patch_swig_iterators
@@ -1290,6 +1291,11 @@ class PCBData:
     # match the copper the engine is routing against. Not a file path on
     # purpose: the GUI never needs to save to be priced correctly.
     exact_fill_provider: object = None
+    # Callable returning (path, status) of a temporary copy of the LIVE board
+    # with the rules it is held to beside it (ui_thread.copy_live_board): what
+    # a check hands to KiCad's own tools in the plugin, where the file on disk
+    # is the board as last SAVED. None = the data was read from a file.
+    live_copy_provider: object = None
     # #1187: callable returning the LIVE board's design-settings rules,
     # {rule key: mm} in the .kicad_pro's own keys (min_track_width,
     # min_connection), which the floor readers (fix_kicad_drc_settings.
@@ -9206,7 +9212,7 @@ def stage_live_project_rules(board_path: str, board):
     classes, assignments, and every key we do not own survive verbatim),
     then overwrites the design-settings rule floors and the Default net
     class with the live in-memory values -- the only values the GUI mutates
-    mid-session. Serializing plain values cannot re-trigger the KiCad 10
+    mid-session. The board's .kicad_dru is copied beside it. Serializing plain values cannot re-trigger the KiCad 10
     settings-save merge crash. Best-effort: returns the written path, or
     None (callers refill bare, exactly today's behavior).
     """
@@ -9289,6 +9295,11 @@ def stage_live_project_rules(board_path: str, board):
         with open(tmp, 'w', encoding='utf-8') as fh:
             json.dump(proj, fh, indent=2)
         os.replace(tmp, pro)
+        # KiCad fills to the custom rules too, and reads them from the file
+        # beside the board it loads (#1494)
+        src_dru = os.path.splitext(src)[0] + '.kicad_dru' if src else ''
+        if src_dru and os.path.isfile(src_dru):
+            shutil.copyfile(src_dru, os.path.splitext(board_path)[0] + '.kicad_dru')
         return pro
     except Exception:
         return None
@@ -10961,8 +10972,8 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
     def _live_fill(_board=board, _memo=_live_fill_memo, _dead=_live_fill_dead):
         import copy as _copy
         import hashlib
-        import tempfile
         from kicad_exact_fill import live_fill_islands, refill_islands_ex
+        from ui_thread import copy_live_board, drop_board_copy
         tmp = None
         # #831: the provider's own account of WHICH fill it returned, read by
         # plane_fragility (`provider.last_status`) so an in-process fallback
@@ -10986,29 +10997,16 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                          'why': f"{_dead['why']} (not retried, #828)",
                          'machine_dependent': False}
                 return live_fill_islands(_board)
-            import pcbnew as _pcbnew
-            fd, tmp = tempfile.mkstemp(suffix='.kicad_pcb')
-            os.close(fd)
-            # aSkipSettings: the implicit settings save aborts KiCad on
-            # pre-KiCad-10 projects (uncaught type_error merging the
-            # pre-migration file with the migrated in-memory settings).
-            # The sibling .kicad_pro that save used to write is what made
-            # the refill run at the session's LIVE rules -- losing it was
-            # #627's GUI-only copper drift (the refill fell back to stock
-            # rules; project_from=tmp resolved nothing). stage_live_
-            # project_rules re-authors it from the live board, crash-free.
-            # #688: this provider is invoked BY THE ENGINE (exact_unconnected,
-            # plane_fragility -- every oracle round), which in the GUI means the
-            # routing WORKER thread. A worker-thread SaveBoard is what deadlocked
-            # the plugin on Windows, so marshal it to the wx main thread; on the
-            # CLI (no wx) the helper calls straight through. A refusal falls
-            # through to the in-process fill below, which is exactly the
-            # documented fallback -- and (#828) the warning names WHICH refusal:
-            # a timeout is this machine not pumping right now (retry next
-            # round), a save exception is this board (never retry).
-            from ui_thread import save_board_on_ui_thread_ex as _save688
-            _ok688, _sst688 = _save688(tmp, _board, label=" live-fill")
-            if not _ok688:
+            # A copy of the live board with the session's rules beside it, and
+            # the board's custom rules: a bare one refills at stock rules
+            # (#627, #1494). The engine asks from the routing WORKER thread, so
+            # the save goes to the wx main thread (#688). A refusal falls
+            # through to the in-process fill below, and the warning names WHICH
+            # one it was (#828): a timeout is this machine not pumping right
+            # now (retry next round), a save exception is this board (never
+            # retry).
+            tmp, _sst688 = copy_live_board(_board, label=" live-fill")
+            if tmp is None:
                 if _sst688.reason == 'save_failed':
                     _dead['why'] = _sst688.why()
                 _warn_live_fill_fallback(f"{_sst688.why()} (#688 guard)")
@@ -11019,16 +11017,14 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                          'why': f"{_sst688.why()} (#688 guard)",
                          'machine_dependent': _sst688.reason == 'timeout'}
                 return live_fill_islands(_board)
-            _pro = stage_live_project_rules(tmp, _board)
+            # The fill depends on the staged rules too: a step boundary can
+            # change the live floors on an unchanged board, and the memo must
+            # miss then.
             _h = hashlib.sha256()
-            with open(tmp, 'rb') as _fh:
-                _h.update(_fh.read())
-            if _pro:
-                # The fill depends on the staged rules too: a step boundary
-                # can change the live floors on an unchanged board, and the
-                # memo must miss then.
-                with open(_pro, 'rb') as _fh:
-                    _h.update(_fh.read())
+            for _p in (tmp, *(os.path.splitext(tmp)[0] + _e for _e in ('.kicad_pro', '.kicad_dru'))):
+                if os.path.isfile(_p):
+                    with open(_p, 'rb') as _fh:
+                        _h.update(_fh.read())
             _key = _h.digest()
             if _key in _memo:
                 # Deep copy on hit: a caller mutating its polygons must not
@@ -11063,13 +11059,12 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
         finally:
             _live_fill.last_status = _acct
             if tmp:
-                for _p in (tmp, os.path.splitext(tmp)[0] + '.kicad_pro',
-                           os.path.splitext(tmp)[0] + '.kicad_prl'):
-                    try:
-                        os.unlink(_p)
-                    except OSError:
-                        pass
+                drop_board_copy(tmp)
         return live_fill_islands(_board)
+
+    def _live_copy(_board=board):
+        from ui_thread import copy_live_board
+        return copy_live_board(_board, label=" live-copy")
 
     # #962: the paste stencil, parity with parse_kicad_pcb. The board setup is
     # read from the LIVE design settings (the file can be stale mid-plan), and
@@ -11113,6 +11108,7 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
         source_path=os.path.abspath(board.GetFileName()) if board.GetFileName() else "",
         # #424: exact-fill consumers read the LIVE board, never a stale file
         exact_fill_provider=_live_fill,
+        live_copy_provider=_live_copy,
         # #1187: the floors the plan lowered live in memory, not in the file
         live_rules_provider=lambda _board=board: _live_design_rules(_board),
         # The board's records, as the session holds them (tool_records)
