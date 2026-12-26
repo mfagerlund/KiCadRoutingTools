@@ -62,6 +62,7 @@ def run(*argv, env=None):
     e = dict(os.environ)
     e['KICAD_FINGER_EXITS'] = '0'           # (the staged wall is a finger's way in: see the docstring)
     e['KICAD_SHOVE_ESCAPE'] = '0'           # (that stage moves the wall aside and closes VCC before any rip-up)
+    e['KICAD_STRANDED_UNIT_LAP'] = '0'      # (that lap strips the wall with VCC's unit and closes it before any rip-up)
     e.update(env or {})
     r = subprocess.run([sys.executable, '-X', 'utf8'] + list(argv), cwd=ROOT,
                        capture_output=True, text=True, encoding='utf-8',
