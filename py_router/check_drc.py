@@ -16,7 +16,7 @@ import re
 import numpy as np
 from collections import defaultdict, namedtuple
 from typing import List, Tuple, Set, Optional, Dict, Any
-from kicad_parser import parse_kicad_pcb, Segment, Via, Pad, PCBData
+from kicad_parser import parse_kicad_pcb, pad_on_layer, Segment, Via, Pad, PCBData
 from geometry_utils import (
     point_to_segment_distance,
     closest_point_on_segment,
@@ -2435,10 +2435,11 @@ def _forced_contact(g, net, geom, need):
     return next((w.pad for w in mine if geom.intersects(w.poly.buffer(need))), None)
 
 
-def _forced_contact_row(pcb_data, pad, net, layer, loc, contact, copper):
+def _forced_contact_row(pcb_data, pad, net, layer, loc, contact, copper, own=None):
     """The accepted row of a forced contact (`_forced_contact`), once per copper item and pad. KiCad reports it:
     where the copper overlaps the shape as `shorting_items`, or as `clearance` at actual 0 when it tests the net's
-    copper first (measured, both on one board); short of the shape as `clearance`."""
+    copper first (measured, both on one board); short of the shape as `clearance`. `own`: `pad` is another part's, and
+    this pad of the track's net lies on it as the board is given (PCBData.overlaid_pads)."""
     k = (id(copper), id(pad))
     if k in _FORCED_SEEN:
         return None
@@ -2449,6 +2450,7 @@ def _forced_contact_row(pcb_data, pad, net, layer, loc, contact, copper):
             'pad_ref': f"{pad.component_ref}.{pad.pad_number}",
             'layer': layer, 'loc1': loc,
             'kicad_class': 'shorting_items' if contact else 'clearance',
+            **({'own_pad_ref': f"{own.component_ref}.{own.pad_number}"} if own is not None else {}),
             'accepted': 'forced-contact'}
 
 
@@ -3169,6 +3171,9 @@ def check_pad_segment_overlap(pad: Pad, seg: Segment, clearance: float,
     # Check if segment is on a layer the pad is on
     if seg.layer not in expanded_layers:
         return False, 0.0, None
+    # A padstack's copper on that layer, as KiCad measures it: the pad's own
+    # model is the largest over its layers.
+    pad = pad_on_layer(pad, seg.layer)
 
     # Custom comb/finger pads: measure against the real copper polygon(s), not the
     # bounding box, so a track legitimately threading a finger channel is not
@@ -3544,6 +3549,10 @@ def hole_rule_grade(pcb_data, dr, board_copper, clearance: float = 0.0,
     measured when ``pcb_data`` is a view of it that carries none (a gate's
     copper near its candidates), else ``pcb_data``.
 
+    A track against the hole of the one foreign pad that a pad of its net lies
+    on as the board is given (PCBData.overlaid_pads) has no row here: that
+    contact is one, named by the copper grade (`forced-contact`).
+
     A part's own net-less copper graphic against the hole of a pad of the
     SAME part, whatever nets the shape touches, is the part's drawing: its row
     is published `accepted: 'own-part-hole'` rather than as a violation.
@@ -3788,6 +3797,11 @@ def hole_rule_grade(pcb_data, dr, board_copper, clearance: float = 0.0,
                 continue
             if ckind == 'track' and getattr(cobj, 'graphic', False) and _tie_excluded(
                     hnet, cobj, h1x, h1y, h2x, h2y):
+                continue
+            # a track on the pad that one of its net's own lies on as the board
+            # is given: the copper grade names that contact, this hole with it
+            if ckind == 'track' and hkind == 'pad' and id(hobj) in getattr(
+                    pcb_data, 'overlaid_pads', lambda _n: ())(cobj.net_id):
                 continue
             # the part's own drawing: its net-less copper against its own pad's
             # hole, whatever nets the copper touches (published accepted below,
@@ -6788,8 +6802,9 @@ def _keepout_pass(pcb_data, routing_layers, matching_net_ids, baseline_pd,
 
     check_drc's own class: kicad-cli 10.0.0 reported no `items_not_allowed`
     for a track through a tracks-not-allowed rule area when we measured it
-    (10.0.3 and 10.0.7 report one row per track inside, #1591), so
-    kicad_drc_compare keeps these on a labelled channel of their own."""
+    (10.0.3 and 10.0.7 report one row per track inside, #1591).
+    kicad_drc_compare counts these rows and pairs them with KiCad's, where its
+    release lists any."""
     _finger_pass(pcb_data, routing_layers, matching_net_ids, baseline_pd,
                  violations, accepted, tol, quiet)
     _finger_band_pass(pcb_data, routing_layers, matching_net_ids, baseline_pd,
@@ -6888,6 +6903,54 @@ def _finger_band_pass(pcb_data, routing_layers, matching_net_ids, baseline_pd,
               n_viol, ', '.join(f"{n} {k}" for k, n in sorted(by.items())), n_inh,
               '; pass --baseline <input board> to accept the copper the board '
               'already had there' if n_viol and baseline_pd is None else ''))
+
+
+#: A track or via in the mask opening of another net's pad: named and counted, never a violation of ours -- or the
+#: --baseline board already had it.
+MASK_OPENING_ACCEPTED = ('mask-opening', 'inherited-mask-opening')
+
+
+def _mask_opening_pass(pcb_data, matching_net_ids, baseline_pd, accepted, quiet):
+    """A track or via in the solder-mask opening of another net's pad, where
+    it lies bare beside the pad: KiCad's `solder_mask_bridge`, measured by the
+    count the route step keeps its own copper out of them by
+    (mask_openings.rows_of). A `mask-opening` row each, published accepted: the
+    copper keeps its clearance, and a net with no other way goes through one.
+    One the `--baseline` board had at the same place is
+    `inherited-mask-opening`. KiCad's other bridges (a pour, a drawn opening,
+    two pads) are not among them."""
+    from mask_openings import rows_of
+
+    def key(pcb, r):
+        it = r['item']
+        at = ((it.start_x, it.start_y, it.end_x, it.end_y) if r['kind'] == 'track' else (it.x, it.y))
+        n = pcb.nets.get(r['net_id'])
+        return (n.name if n else r['net_id'], f"{r['pad'].component_ref}.{r['pad'].pad_number}", r['layer'],
+                *(round(v, 3) for v in at))
+    rows = rows_of(pcb_data, pcb_data.segments, pcb_data.vias)
+    if matching_net_ids is not None:
+        rows = [r for r in rows if r['net_id'] in matching_net_ids or r['pad'].net_id in matching_net_ids]
+    old = ({key(baseline_pd, r) for r in rows_of(baseline_pd, baseline_pd.segments, baseline_pd.vias)}
+           if rows and baseline_pd is not None else set())
+    counts = {k: 0 for k in MASK_OPENING_ACCEPTED}
+    for r in rows:
+        it, pad = r['item'], r['pad']
+        cls = 'inherited-mask-opening' if key(pcb_data, r) in old else 'mask-opening'
+        counts[cls] += 1
+        accepted.append({
+            'type': 'mask-opening', 'accepted': cls,
+            'net1': key(pcb_data, r)[0],
+            'net2': getattr(pcb_data.nets.get(pad.net_id), 'name', '') or f'net_{pad.net_id}',
+            'item': r['kind'], 'layer': r['layer'],
+            'pad_ref': f'{pad.component_ref}.{pad.pad_number}', 'pad_loc': (pad.global_x, pad.global_y),
+            **({'seg_loc': (it.start_x, it.start_y, it.end_x, it.end_y)} if r['kind'] == 'track'
+               else {'via_loc': (it.x, it.y)}),
+            'gap_mm': round(r['gap'], 4), 'required_mm': round(r['need'], 4),
+            'depth_mm': round(r['need'] - r['gap'], 4)})
+    if rows and not quiet:
+        print("Tracks and vias in the mask opening of another net's pad (KiCad: solder_mask_bridge): %d, "
+              "%d inherited from --baseline (accepted, counted apart)"
+              % (counts['mask-opening'], counts['inherited-mask-opening']))
 
 
 def _finger_pass(pcb_data, routing_layers, matching_net_ids, baseline_pd,
@@ -8074,9 +8137,9 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
             and ``nets_selected`` (how many nets the patterns select). The
             CLI exits 2 on either a no-net pattern or 0 nets selected; the
             return value does not change. None (default) keeps nothing.
-        via_in_paste: False skips the via-in-paste pass (#962), its rows
-            and its line: for a caller that drops every `via-in-paste` row,
-            as `fanout_drc_grazes` does.
+        via_in_paste: False skips the via-in-paste pass (#962) and the
+            mask-opening one, their rows and their lines: for a caller that
+            drops every such row, as `fanout_drc_grazes` does.
     """
     if within_margin is not None:
         # Set for this call only, as clearance_margin_mm below is.
@@ -9475,6 +9538,22 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                         _accepted_edge.append(_net_tie_order_row(
                             pcb_data, seg, seg_net, pad, contact=bool(_touch)))
                     continue
+            # A pad that one of the track's net already lies on as the board is
+            # given (PCBData.overlaid_pads) is one piece of copper with it
+            # before the track is: a contact there is named, accepted.
+            if id(pad) in pcb_data.overlaid_pads(seg_net):
+                _on_cl = _pad_pair_cl(pad, seg_net, layer=seg.layer,
+                                      other_type=_seg_rule_type(seg), other=seg)
+                if check_pad_segment_overlap(pad, seg, _on_cl, routing_layers,
+                                             clearance_margin)[0]:
+                    _touch = check_pad_segment_overlap(
+                        pad, seg, 0.0, routing_layers, 0.0)[0]
+                    _row = _forced_contact_row(
+                        pcb_data, pad, seg_net, seg.layer, (pad.global_x, pad.global_y),
+                        bool(_touch), seg, pcb_data.overlaid_pads(seg_net)[id(pad)][0][0])
+                    if _row:
+                        _accepted_edge.append(_row)
+                continue
 
             pad_net_matches = matching_net_ids is None or pad_net in matching_net_ids
             if not seg_net_matches and not pad_net_matches:
@@ -10535,6 +10614,8 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
     if via_in_paste:
         _via_in_paste_pass(pcb_data, matching_via_nets, _baseline_pd, violations,
                            _accepted_edge, quiet)
+        # (and, of the solder mask, copper in the opening of another net's pad)
+        _mask_opening_pass(pcb_data, matching_net_ids, _baseline_pd, _accepted_edge, quiet)
     _keepout_pass(pcb_data, routing_layers, matching_net_ids, _baseline_pd,
                   violations, _accepted_edge,
                   _grade_tol(clearance, clearance_margin), quiet)
@@ -10747,12 +10828,13 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
     own_copper = [a for a in _accepted_edge
                   if a.get('accepted') == 'footprint-own-copper']
     tie_order = [a for a in _accepted_edge if a.get('accepted') == 'net-tie-order']
-    forced = [a for a in _accepted_edge if a.get('accepted') == 'forced-contact']
+    forced = [a for a in _accepted_edge if a.get('accepted') == 'forced-contact' and 'own_pad_ref' not in a]
+    overlaid = [a for a in _accepted_edge if 'own_pad_ref' in a]
     own_hole = [a for a in _accepted_edge if a.get('accepted') == 'own-part-hole']
 
     def _warn_note():
         _nw = (len(warnings) + len(own_copper) + len(_sev_warn) + len(_own_gap_rows)
-               + len(tie_order) + len(forced) + len(own_hole))
+               + len(tie_order) + len(forced) + len(overlaid) + len(own_hole))
         if _nw:
             print(f"\nWARNINGS ({_nw}, not DRC failures):")
             if own_hole:
@@ -10764,6 +10846,13 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                       f"Both move with the part, so no pose can create or remove it; KiCad reports each as "
                       f"hole_clearance (behind a failing copper row of the same pair, only under "
                       f"--all-track-errors)")
+            if overlaid:
+                # PCBData.overlaid_pads: what KiCad reports where the board as given has two parts' pads on each other
+                _by = sorted({f"{a['own_pad_ref']} on {a['pad_ref']}" for a in overlaid})
+                print(f"  TWO PARTS' PADS ON EACH OTHER: {len(overlaid)} contact(s) of a track with a pad that one of "
+                      f"its own net lies on as the board is given ({', '.join(_by)}). The two are one piece of copper "
+                      f"before the track; it touches no other copper of that pad's net or part. KiCad reports each, as "
+                      f"shorting_items or as clearance at actual 0")
             if forced:
                 # forced_pad_windows: what KiCad reports at a pad the part's own copper covers
                 from collections import Counter as _Cfc
@@ -11649,8 +11738,9 @@ if __name__ == "__main__":
             # at a net-tie pad nested in its partner, reported by item order)
             'net_tie_order': sum(
                 1 for v in violations if v.get('accepted') == 'net-tie-order'),
-            # forced_pad_windows: accepted, each one an error in KiCad's own DRC (copper on a pad its part's own
-            # copper covers while touching another of the part's nets; no copper reaches the pad without it)
+            # forced_pad_windows, PCBData.overlaid_pads: accepted, each one an error in KiCad's own DRC (copper on a
+            # pad its part's own copper covers while touching another of the part's nets, no copper reaches the pad
+            # without it; a track on another part's pad that one of its net lies on as the board is given)
             'forced_contact': sum(
                 1 for v in violations if v.get('accepted') == 'forced-contact'),
             # hole_rule_grade: accepted, each one a hole_clearance error in KiCad's own DRC under
@@ -11714,6 +11804,11 @@ if __name__ == "__main__":
                 violations=sum(1 for v in _real if v.get('type') == 'via-in-paste'),
                 **{k.split('-')[0]: sum(1 for v in violations if v.get('accepted') == k)
                    for k in VIA_IN_PASTE_ACCEPTED}),
+            # tracks and vias in the mask opening of another net's pad
+            # (KiCad's solder_mask_bridge), none of them in by_type
+            'mask_openings': dict(
+                new=sum(1 for v in violations if v.get('accepted') == 'mask-opening'),
+                inherited=sum(1 for v in violations if v.get('accepted') == 'inherited-mask-opening')),
             # copper in keep-out rule areas, the inherited ones included
             'keepout': dict(
                 violations=sum(1 for v in _real if v.get('type') == 'keepout'),
