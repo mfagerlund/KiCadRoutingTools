@@ -19,7 +19,8 @@ fab floor alone on demand (#1522), the board's own rules with --board-rules.
    better ships nothing, and no rung runs once nothing is open.
 4. --board-rules: every routing step is told the board's own Default class
    as --clearance with --escalation board, never the ceiling, and every
-   route step --class-track-widths (each other class at its own width).
+   route step --class-track-widths (each other class at its own width); no
+   size below the board's own Board Setup minimum.
 """
 import os
 import sys
@@ -234,6 +235,30 @@ class OpenChain(RecordingChain):
         pass
 
 
+def test_board_minimums_hold():
+    """_board_rule_sizes: a Default class below the board's own Board Setup
+    minimum is held at that minimum, the clearance like the other sizes; a
+    class above it, or alone, is taken as it is."""
+    print("--board-rules sizes: never below the board's own minimums")
+    floor = dict(clearance=0.09, track=0.09, via=0.45, drill=0.2,
+                 pair_gap=0.1, pair_width=0.1)
+
+    def sizes(cls, con):
+        return AP._board_rule_sizes({'classes': {'Default': cls},
+                                     'constraints': con}, floor)
+    low = sizes(dict(clearance=0.1, track_width=0.1),
+                dict(min_clearance=0.1016, min_track_width=0.1016))
+    expect(low['clearance'] == 0.1016, f"clearance {low['clearance']} is the minimum 0.1016")
+    expect(low['track'] == 0.1016, f"track {low['track']} is the minimum 0.1016")
+    for cls, con, want, what in (
+            (dict(clearance=0.2), dict(min_clearance=0.1), 0.2, 'the class above the minimum'),
+            (dict(clearance=0.15), {}, 0.15, 'the class, no minimum set'),
+            ({}, dict(min_clearance=0.12), 0.12, 'the minimum, no class value'),
+            ({}, {}, 0.09, 'the fab floor, neither set')):
+        got = sizes(cls, con)['clearance']
+        expect(got == want, f"clearance {got} is {what}")
+
+
 def test_default_ladder():
     print("the default ladder: class first, narrower rungs while nets stay open")
     rungs = [dict(name='class', clearance=0.2, track=0.2),
@@ -294,6 +319,7 @@ def main():
     test_run_plan()
     test_default_ladder()
     test_board_rules_and_keep_placement()
+    test_board_minimums_hold()
     if FAILS:
         print(f"FAIL: {len(FAILS)} check(s)")
         return 1
