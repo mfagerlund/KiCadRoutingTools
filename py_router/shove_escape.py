@@ -68,10 +68,31 @@ class Rules:
     floor_of: Dict[int, float] = field(default_factory=dict)
     via_min_of: Dict[int, Tuple[float, float]] = field(default_factory=dict)
     route_layers: Optional[frozenset] = None   # layer indexes, None = all
+    # (net, layer index) -> (floor, minimum, width, maximum): the four above on
+    # a layer whose widths differ from the net's others, or have a maximum
+    width_on: Dict[Tuple[int, int], Tuple[float, float, float, float]] = \
+        field(default_factory=dict)
 
-    def track(self, net):
-        """The narrowest track the board lets `net` have."""
-        return self.track_min_of.get(net, self.track_min)
+    def track(self, net, layer=None):
+        """The narrowest track the board lets `net` have on `layer` (None: on
+        the layer that asks the widest)."""
+        on = self.width_on.get((net, layer))
+        return on[1] if on else self.track_min_of.get(net, self.track_min)
+
+    def floor(self, net, layer):
+        """The part of `track` a rule of the board sets, 0 = none."""
+        on = self.width_on.get((net, layer))
+        return on[0] if on else self.floor_of.get(net)
+
+    def width(self, net, layer, like=None):
+        """The width a track of `net` should have on `layer`: that of the
+        copper it replaces (`like`, by layer; None = the widest of it), else
+        the net's own, never over what the board allows there."""
+        like = like or {}
+        on = self.width_on.get((net, layer))
+        if on:
+            return min(like.get(layer) or on[2], on[3])
+        return like.get(None) or self.track_of.get(net) or self.track(net)
 
     def via(self, net):
         """(diameter, drill) of the smallest via the board lets `net` have."""
@@ -568,7 +589,8 @@ def _maps(bd: Board, net, win: _Win, walls):
     """(T, V): the cost factor of a track cell per layer and the cost of a via
     per cell, inf where the board forbids it."""
     R, nl = bd.rules, len(bd.layers)
-    hw, vr, dr = R.track(net) / 2, R.via(net)[0] / 2, R.via(net)[1] / 2
+    hws = [R.track(net, l) / 2 for l in range(nl)]      # per layer
+    vr, dr = R.via(net)[0] / 2, R.via(net)[1] / 2
     T = np.ones((nl, win.ny, win.nx), np.float32)
     if R.route_layers is not None:       # a layer this run may not route on
         for l in range(nl):
@@ -606,7 +628,7 @@ def _maps(bd: Board, net, win: _Win, walls):
         c = clear.get((o.net, o.layer))
         if c is None:
             c = clear[o.net, o.layer] = R.clear(net, o.net, o.layer)
-        nt = ohw + c + hw - S
+        nt = ohw + c + hws[o.layer] - S
         nv = ohw + max(c + vr, R.hole_clearance + dr) - S
         m = max(nt, nv)
         if max(o.x1, o.x2) + m < X0 or min(o.x1, o.x2) - m > X1 or \
@@ -634,11 +656,12 @@ def _maps(bd: Board, net, win: _Win, walls):
         if c is None:
             c = clear_all[o.net] = max(R.clear(net, o.net, l)
                                        for l in range(nl))
-        nt = max(o.size / 2 + c, o.drill / 2 + R.hole_clearance) + hw - S
+        nts = [max(o.size / 2 + c, o.drill / 2 + R.hole_clearance) + hw - S
+               for hw in hws]
         nv = max(o.size / 2 + c + vr, o.drill / 2 + R.hole_clearance + vr,
                  o.size / 2 + R.hole_clearance + dr) - S
         nh = o.drill / 2 + dr + R.hole_to_hole - S
-        m = max(nt, nv, nh)
+        m = max(*nts, nv, nh)
         sl = win.slab(o.x - m, o.y - m, o.x + m, o.y + m)
         if sl is None:
             continue
@@ -648,11 +671,11 @@ def _maps(bd: Board, net, win: _Win, walls):
             v[d < nh] = np.inf
             continue
         if o.locked or o.new or walled(o, o.x, o.y):
-            for l in range(nl):
+            for l, nt in enumerate(nts):
                 T[l][sl][d < nt] = np.inf
             v[d < max(nv, nh)] = np.inf
         else:
-            for l in range(nl):
+            for l, nt in enumerate(nts):
                 t = T[l][sl]
                 near = d < nt
                 t[near] += (RING_COST * (nt - d[near]) / nt).astype(np.float32)
@@ -663,21 +686,21 @@ def _maps(bd: Board, net, win: _Win, walls):
         if n == net:
             continue
         for l in on:
-            nt = R.track(n) / 2 + R.clear(net, n, l)
+            nt = R.track(n, l) / 2 + R.clear(net, n, l)
             sl = win.slab(min(x1, x2) - nt - vr, min(y1, y2) - nt - vr,
                           max(x1, x2) + nt + vr, max(y1, y2) + nt + vr)
             if sl is None:
                 continue
             d = win.dist_seg(sl, x1, y1, x2, y2)
-            T[l][sl][d < nt + hw - S] += LANE_COST
+            T[l][sl][d < nt + hws[l] - S] += LANE_COST
             V[sl][d < nt + vr - S] += LANE_COST * vr
-    shut_t, shut_v = _fixed_map(bd, net, win, hw, vr, dr, S)
+    shut_t, shut_v = _fixed_map(bd, net, win, hws, vr, dr, S)
     T[shut_t] = np.inf
     V[shut_v] = np.inf
     return T, V
 
 
-def _fixed_map(bd, net, win, hw, vr, dr, S):
+def _fixed_map(bd, net, win, hws, vr, dr, S):
     """(T, V) as masks: the cells pads, holes, the board edge and keep-outs
     forbid a track of `net` per layer and a via. Nothing a search does moves
     them and the tries of one pad ask for the same window again, so the last
@@ -688,6 +711,7 @@ def _fixed_map(bd, net, win, hw, vr, dr, S):
     R, nl = bd.rules, len(bd.layers)
     T = np.zeros((nl, win.ny, win.nx), bool)
     V = np.zeros((win.ny, win.nx), bool)
+    hw = max(hws)        # how far to look
     for p in bd.pads:
         same = p.net == net and p.net != 0
         c = max(p.clear, max((R.clear(net, p.net, l) for l in p.layers),
@@ -704,7 +728,7 @@ def _fixed_map(bd, net, win, hw, vr, dr, S):
             else:
                 d = d - p.slack
                 for l in p.layers:
-                    T[l][sl][d < c + hw - S] = True
+                    T[l][sl][d < c + hws[l] - S] = True
                 v[d < max(c + vr, R.hole_clearance + dr) - S] = True
         if p.hole:
             hx, hy, hr = p.hole
@@ -716,7 +740,7 @@ def _fixed_map(bd, net, win, hw, vr, dr, S):
             V[sl][d < dr + R.hole_to_hole - S] = True
             if not same:
                 for l in range(nl):
-                    T[l][sl][d < p.hole_t + hw - S] = True
+                    T[l][sl][d < p.hole_t + hws[l] - S] = True
                 V[sl][d < p.hole_v + vr - S] = True
     full = (slice(0, win.ny), slice(0, win.nx))
     if bd.outer:
@@ -735,7 +759,7 @@ def _fixed_map(bd, net, win, hw, vr, dr, S):
             continue
         d = win.dist_seg(sl, *e)
         for l in range(nl):
-            T[l][sl][d < R.edge_clearance + hw - S] = True
+            T[l][sl][d < R.edge_clearance + hws[l] - S] = True
         V[sl][d < R.edge_clearance + vr - S] = True
     for k in bd.keepouts:
         P = np.asarray(k['polygon'], float)
@@ -747,7 +771,7 @@ def _fixed_map(bd, net, win, hw, vr, dr, S):
         on = [l for l in range(nl) if bd.layers[l] in k['layers']]
         if not k.get('tracks_allowed', True):
             for l in on:
-                T[l][sl][d < hw] = True
+                T[l][sl][d < hws[l]] = True
         if on and not k.get('vias_allowed', True):
             V[sl][d < vr] = True
     while len(bd.fixed_maps) >= FIXED_MAPS:
@@ -969,7 +993,7 @@ def _refused(bd, net, win, nodes, asked):
         if key not in asked:
             (lu, xu, yu), (lv, xv, yv) = at(u), at(v)
             it = Via(net, xu, yu, *R.via(net)) if nl in (lu, lv) else \
-                Seg(net, xu, yu, xv, yv, R.track(net), lu)
+                Seg(net, xu, yu, xv, yv, R.track(net, lu), lu)
             asked[key] = any(o is None or o.new or o.locked
                              for o in bd.conflicts(it))
         return asked[key]
@@ -1067,7 +1091,8 @@ def _lay(bd, net, path):
             new.append(Via(net, op[1], op[2], *R.via(net), new=True))
         else:
             for a, b in zip(op[2], op[2][1:]):
-                new.append(Seg(net, *a, *b, R.track(net), op[1], new=True))
+                new.append(Seg(net, *a, *b, R.track(net, op[1]), op[1],
+                               new=True))
     bd.segs += [o for o in new if isinstance(o, Seg)]
     bd.vias += [o for o in new if isinstance(o, Via)]
     return new
@@ -1079,10 +1104,10 @@ def _tie(bd, net, path, groups):
     pad's centre: copper that only overlaps is a joint the connectivity checks
     do not count."""
     new = []
-    w = bd.rules.track(net)
     for op, k in ((path[0], 0), (path[-1], -1)):
         lay = None if op[0] == 'v' else op[1]
         x, y = op[1:3] if op[0] == 'v' else op[2][k]
+        w = bd.rules.track(net, lay)
         best = None
         for g in groups:
             pad = next((p for p in g['pads'] if lay in p.layers
@@ -1104,7 +1129,7 @@ def _tie(bd, net, path, groups):
                 if d < s.w / 2 and (best is None or d < best[0]):
                     best = (d, *_foot(x, y, s), s.layer, s)
         if best and best[0] > 1e-4 and best[3] is not None:
-            ends = [best[1:3]]
+            ends, w = [best[1:3]], bd.rules.track(net, best[3])
             if len(best) > 4:
                 ends.insert(0, _joint(x, y, best[4], w))
             for to in ends:
@@ -1395,9 +1420,13 @@ def _close(bd: Board, net, pads, name, log, max_tries, lead):
                 break
             for v, hits in hit_by.items():
                 bf = _family(bd, v)
-                widths.setdefault(v, max((o.w for _i, o in hits
-                                          if isinstance(o, Seg)),
-                                         default=bd.rules.track(v)))
+                if v not in widths:       # as wide as what is cut away
+                    cut = [(o.layer, o.w) for _i, o in hits
+                           if isinstance(o, Seg)]
+                    widths[v] = {l: max(w for k, w in cut if k == l)
+                                 for l, _w in cut}
+                    widths[v][None] = max((w for _l, w in cut),
+                                          default=bd.rules.track(v))
                 for it, _o in hits:
                     x, y = (it.x, it.y) if isinstance(it, Via) else (
                         (it.x1 + it.x2) / 2, (it.y1 + it.y2) / 2)
@@ -1597,8 +1626,9 @@ def _weld(bd, net):
                 # New copper keeps the net's minimum beside a thinner track.
                 # Where that does not fit and no rule of the board sets the
                 # net a minimum, as thin as the thinner of the two it ties.
-                wide = max(min(s.w, o.w), bd.rules.track(net))
-                thin = wide if bd.rules.floor_of.get(net) else min(s.w, o.w)
+                wide = max(min(s.w, o.w), bd.rules.track(net, s.layer))
+                thin = wide if bd.rules.floor(net, s.layer) \
+                    else min(s.w, o.w)
                 end = min(((o.x1, o.y1), (o.x2, o.y2)),
                           key=lambda p: math.dist((x, y), p))
                 for w, to in ((w, to) for w in sorted({wide, thin})[::-1]
@@ -1621,8 +1651,8 @@ def _widen(bd, widths):
     towards its net's own size, as far as the exact check allows."""
     R = bd.rules
     for s in [s for s in bd.segs if s.new]:
-        want = widths.get(s.net) or R.track_of.get(s.net) or R.track(s.net)
-        for w in (want, (want + R.track(s.net)) / 2):
+        want = R.width(s.net, s.layer, widths.get(s.net))
+        for w in (want, (want + R.track(s.net, s.layer)) / 2):
             if w <= s.w + 1e-9:
                 break
             was, s.w = s.w, round(w, 4)

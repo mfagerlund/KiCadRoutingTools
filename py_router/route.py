@@ -1499,12 +1499,23 @@ def _shove_rules(pcb, config, project_from=None):
         pair=_pair,
         route_layers=frozenset(layers.index(l) for l in used))
     for i in pcb.nets:
-        wide = max(config.get_net_track_width(i, l) for l in used)
+        own = [config.get_net_track_width(i, l) for l in used]
+        wide = max(own)
         per = [config.rule_floors(i, l) for l in used]
         w = max(f.get('track_width', 0.0) for f in per)
         r.floor_of[i] = w
         r.track_min_of[i] = w or wide
         r.track_of[i] = max(wide, r.track_min_of[i])
+        # What the board says of each layer: a net it wants wide outside and
+        # narrow inside has no one width.
+        on = []
+        for l, o, f in zip(used, own, per):
+            low = f.get('track_width', 0.0)
+            most = config.rule_width_bounds(i, l, float("inf"))
+            on.append((low, low or o, min(max(o, low), most), most))
+        if len(set(on)) > 1 or on[0][3] < float("inf"):
+            for l, v in zip(used, on):
+                r.width_on[i, layers.index(l)] = v
         size, drill = config.net_via(i)
         d = max(f.get('via_drill', 0.0) for f in per) or drill
         s = max(f.get('via_diameter', 0.0) for f in per)
@@ -1783,8 +1794,10 @@ def _shove_escape_stage(output_file, config, project_from=None,
         used_w = {}
         for s in pcb.segments:
             used_w[s.net_id] = min(s.width, used_w.get(s.net_id, s.width))
-        thin = min(rules.floor_of.get(i) or min(w, used_w.get(i, w))
-                   for i, w in rules.track_min_of.items())
+        thin = min([rules.floor_of.get(i) or min(w, used_w.get(i, w))
+                    for i, w in rules.track_min_of.items()]
+                   + [v[0] or min(v[1], used_w.get(i, v[1]))
+                      for (i, _l), v in rules.width_on.items()])
         before = kbefore = after = None
         known = {}, {}, {}      # what the searches found, for all passes
         src = output_file        # the board as it was

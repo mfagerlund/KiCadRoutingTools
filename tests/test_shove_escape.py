@@ -43,7 +43,10 @@ Rows:
  17. loose copper of the pour's net goes, but none on a pad, on the pour or
      locked.
  18. a pad of the pour that is still off it after its join is tried again.
-  In rows 2, 3, 11 to 15 and 18 kicad-cli's own DRC under the board's project finds nothing
+ 19. a board that sets one track width on F.Cu and another on B.Cu, minimum and
+     maximum, either one the wider, under fine and coarse rules: every new
+     track has the width of its layer.
+  In rows 2, 3, 11 to 15, 18 and 19 kicad-cli's own DRC under the board's project finds nothing
   open and nothing wrong (skipped, said so, where there is no kicad-cli).
 
     python3 tests/test_shove_escape.py [row number ...]
@@ -351,7 +354,7 @@ def row6_tie(_tmp):
     grp = [{'pads': [pad], 'segs': [], 'vias': []}]
     for tag, near, want in (('free', [], 1), ('blocked', ['x'], 0)):
         bd = types.SimpleNamespace(
-            rules=types.SimpleNamespace(track=lambda _n: 0.1), segs=[],
+            rules=types.SimpleNamespace(track=lambda *_n: 0.1), segs=[],
             conflicts=lambda _t, _near=near: _near)
         got = sh._tie(bd, 1, [('t', 0, [(0.4, 0.0), (0.4, 2.0)])], grp)
         ends = [(t.x2, t.y2) for t in got]
@@ -658,8 +661,7 @@ def row16_weld(_tmp):
 
     def weld(segs, floor=0.0, block=lambda s: False):
         bd = types.SimpleNamespace(
-            rules=types.SimpleNamespace(track=lambda _n: 0.2,
-                                        floor_of={1: floor}),
+            rules=sh.Rules(*[0.2] * 7, floor_of={1: floor}),
             segs=list(segs), vias=[], layers=['F', 'B'],
             conflicts=lambda s: ['x'] if block(s) else [])
         sh._weld(bd, 1)
@@ -733,12 +735,38 @@ def row18_again(tmp):
         check(bool(idle), f'{tag}: the first join did nothing')
 
 
+def row19_width_per_layer(tmp):
+    """A or B has to change layer, and each layer has a width of its own."""
+    print('19. a width per layer')
+    for tag, r in (('fine', FINE), ('coarse', COARSE)):
+        thin, wide = r['track'], round(r['track'] * 1.7, 3)
+        for front, back in ((wide, thin), (thin, wide)):
+            dru = '(version 1)\n' + ''.join(
+                f'(rule {l[0]} (layer "{l}") (condition "A.NetName == \'A\' || '
+                f'A.NetName == \'B\'") (constraint track_width (min {w}mm) '
+                f'(max {w}mm)))\n' for l, w in (('F.Cu', front), ('B.Cu', back)))
+            n, log, same, path = _stage(
+                tmp, r=dict(r, own=wide), dru=dru,
+                text=_board(dict(r, track=front), vias=True))
+            t = f'{tag}, F.Cu {front}, B.Cu {back}'
+            check(n == 1 and not same and not _left(tmp),
+                  f'{t}: closed ({n}, {log.strip()[-160:]})')
+            got = {(l, w) for m, l, w in _copper(path)[0] if m in ('A', 'B')}
+            check(got == {('F.Cu', front), ('B.Cu', back)}, f'{t}: {got}')
+            got = _referee(path)
+            if got is None:
+                print(f'SKIP {t}: no kicad-cli')
+            else:
+                check(got == (0, []), f'{t}: kicad-cli DRC (open, errors) {got}')
+
+
 def main():
     rows = (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
                 row9_files, row10_settle, row11_order,
                 row12_exit_lane, row13_wide_track, row14_cut_pour,
-                row15_moved_pour, row16_weld, row17_loose, row18_again)
+                row15_moved_pour, row16_weld, row17_loose, row18_again,
+                row19_width_per_layer)
     want = set(sys.argv[1:])            # row numbers; none = all
     for n, row in enumerate(rows, 1):
         if not want or str(n) in want:
