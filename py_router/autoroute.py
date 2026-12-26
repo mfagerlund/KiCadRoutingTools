@@ -789,7 +789,8 @@ def bus_census(board, pcb, census, clearance, track, via, drill, fine_via, fine_
             rules = rb.resolve_rules(board, log=lambda *a, **k: None, track_width=track,
                                      fanout_track_width=track, via_size=via, via_drill=drill,
                                      **sizes)
-            plan = rb.bus_plan(pcb, rules)
+            # (the policy the step gets: bus_step)
+            plan = rb.bus_plan(pcb, rules, escalation='board' if board_rules else None)
     except Exception as e:                                  # noqa: BLE001
         why = f'the buses could not be found: {type(e).__name__}: {e}'
         print(f"AUTOROUTE: {why}; the chain runs without the bus step", flush=True)

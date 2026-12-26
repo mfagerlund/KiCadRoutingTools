@@ -655,7 +655,7 @@ class BusTab(wx.Panel):
         self._found_json = os.path.join(self.find_dir, 'found.json')
         if os.path.exists(self._found_json):
             os.remove(self._found_json)
-        argv = bp.find_argv(python, staged, self._found_json, self.get_sizes())
+        argv = bp.find_argv(python, staged, self._found_json, self.get_sizes(), escalation=self.get_escalation())
         return self._start('find', argv, self.find_dir, os.path.join(self.find_dir, 'find.log'),
                            f"Finding the buses: {' '.join(shlex.quote(a) for a in argv[4:])}")
 
