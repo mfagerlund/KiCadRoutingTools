@@ -113,7 +113,8 @@ def row2_weld(_tmp):
         bd = types.SimpleNamespace(segs=[a, c], vias=[], layers=['F.Cu'],
                                    conflicts=lambda _t, _n=near: _n,
                                    rules=types.SimpleNamespace(
-                                       track=lambda _n: 0.2, floor_of={}))
+                                       track=lambda _n, _l=None: 0.2, floor_of={},
+                                       floor=lambda _n, _l: None))
         sh._weld(bd, 1)
         got = [(t.x1, t.y1, round(t.x2, 4), round(t.y2, 4), t.new)
                for t in bd.segs[2:]]
@@ -352,8 +353,9 @@ def row8_joint(_tmp):
     def board(segs, bad=(), floor=()):
         return types.SimpleNamespace(
             segs=segs, vias=[], layers=['F.Cu'],
-            rules=types.SimpleNamespace(track=lambda _n: 0.2,
-                                        floor_of=dict(floor)),
+            rules=types.SimpleNamespace(track=lambda _n, _l=None: 0.2,
+                                        floor_of=dict(floor),
+                                        floor=lambda n, _l: dict(floor).get(n)),
             conflicts=lambda t: (t.x2, t.y2) in bad)
     # the new end lies on the other track's centre line, 0.065 before its end
     for tag, x, bad, want in (

@@ -49,7 +49,9 @@ Rows:
  20. the groups of joined copper, kept up to date, are those counted anew.
  21. pads every order leaves open are joined one by one from the start; where
     that joins no more, the board the orders kept stays.
-  In rows 2, 3, 11 to 15, 18, 19 and 21 kicad-cli's own DRC under the board's project finds nothing
+ 24. an order the check refuses for one of its joins is laid again without that
+    join and kept, under fine and coarse rules.
+  In rows 2, 3, 11 to 15, 18, 19, 21 and 24 kicad-cli's own DRC under the board's project finds nothing
   open and nothing wrong (skipped, said so, where there is no kicad-cli).
 
     python3 tests/test_shove_escape.py [row number ...]
@@ -919,6 +921,49 @@ def row23_from_the_start(tmp):
         sh.close = real
 
 
+def row24_order_repaired(tmp):
+    print('24. an order the check refuses for one of its joins')
+    import route
+    import shove_escape as sh
+    from collections import Counter
+    real, kd = sh.close, route._shove_kicad_drc
+    fine = (Counter(), {}, Counter(), {})
+    bad = ('t', 'u1', 'u2')
+    new = (Counter({bad: 1}), {bad: {'E'}}, Counter(), {})
+
+    def close(bd, net, pads, name=str, **kw):
+        # C and E have no way once A has one
+        if name(net) in 'CE' and 'A' in {name(s.net) for s in bd.segs}:
+            return False
+        return real(bd, net, pads, name, **kw)
+    sh.close = close
+    try:
+        for tag, r in (('fine', FINE), ('coarse', COARSE)):
+            # A alone; C E A, refused for E; C A
+            left = [fine, new, fine]
+
+            def drc(p, _f, _c):
+                return left.pop(0) if '.shove-' in p and '.was.' not in p \
+                    else fine
+            route._shove_kicad_drc = drc
+            n, log, same, path = _stage(tmp, r=r, twice=2)
+            route._shove_kicad_drc = kd
+            nets = {s[0] for s in _copper(path)[0]} & {'A', 'C', 'E'}
+            check(n == 2 and not same and not left and nets == {'A', 'C'}
+                  and 'again without 1 of 3 pad(s)' in log
+                  and not _left(tmp),
+                  f'{tag}: C and A stay, E is left out ({n}, {sorted(nets)}, '
+                  f'{log.strip()[-200:]})')
+            got = _referee(path)
+            if got is None:
+                print(f'SKIP {tag}: no kicad-cli')
+            else:
+                check(got == (1, []),
+                      f'{tag}: kicad-cli DRC (open, errors) {got}')
+    finally:
+        sh.close, route._shove_kicad_drc = real, kd
+
+
 def main():
     rows = (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
@@ -926,7 +971,8 @@ def main():
                 row12_exit_lane, row13_wide_track, row14_cut_pour,
                 row15_moved_pour, row16_weld, row17_loose, row18_again,
                 row19_fingers, row20_blame, row21_width_per_layer,
-                row22_groups, row23_from_the_start)
+                row22_groups, row23_from_the_start,
+                row24_order_repaired)
     want = set(sys.argv[1:])            # row numbers; none = all
     for n, row in enumerate(rows, 1):
         if not want or str(n) in want:

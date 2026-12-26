@@ -380,6 +380,7 @@ RESCUE_EXCHANGE_WINDOW = 1.5      # mm past a failed gap's box: the other nets'
 STRANDED_LAP_NOT_KEPT_BUDGET = 3  # stranded-pad unit lap: units not kept, then stop
 SHOVE_NOT_CLOSED_BUDGET = 8       # shove escape: pads with no way found, then stop
 SHOVE_ORDER_ROUNDS = 2            # shove escape: orders tried after a kept result
+SHOVE_ORDER_REPAIRS = 3           # shove escape: times an order is tried again without its blamed joins
 SHOVE_PASSES = 6                  # shove escape: sets of joins tried before one by one
 SHOVE_NET_BLAME_PASS = 4          # shove escape: from here all that moved the net are blamed
 SHOVE_MEND_ROUNDS = 8             # shove escape: joins laid to mend a pour the joins cut

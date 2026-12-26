@@ -2121,14 +2121,42 @@ def _shove_escape_stage(output_file, config, project_from=None,
                           f"with {len(front)} of them first")
                     bd, won, lost, rest, none = _join_all(order, avoid, best)
                     stuck |= none
-                    last = lost + rest
+                    last, held = lost + rest, []
                     if len(last) >= best:
                         print(f"  Shove escape: that order leaves {best} or "
                               f"more open, not taken")
                         continue
                     got = _judge(bd, won)
+                    # What the check finds is mended, or the joins it blames
+                    # are left out and the others laid again, as in the first
+                    # order: one join of many is no reason to drop them all.
+                    for _again in range(defaults.SHOVE_ORDER_REPAIRS):
+                        if got is None or not got[0]:
+                            break
+                        got = _whole(_mend(bd, won, got))
+                        if got is None or not got[0]:
+                            break
+                        out = [j for j in won if j in got[1]]
+                        if (not out or len(out) == len(won)
+                                or len(last) + len(out) >= best):
+                            break
+                        held += out
+                        print(f"  Shove escape: that order not kept "
+                              f"({'; '.join(got[0][:6])}); again without "
+                              f"{len(out)} of {len(won)} pad(s)")
+                        bd, won, lost, rest, _none = _join_all(
+                            [j for j in order if j not in held], avoid,
+                            best - len(held))
+                        last = held + lost + rest
+                        if len(last) >= best:
+                            break
+                        got = _judge(bd, won)
                     if got is None:
                         break
+                    if len(last) >= best:
+                        print(f"  Shove escape: that order leaves {best} or "
+                              f"more open, not taken")
+                        continue
                     if got[0]:
                         print(f"  Shove escape: that order not taken "
                               f"({'; '.join(got[0][:6])})")
@@ -2136,6 +2164,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
                     os.replace(tmp, output_file)
                     closed, line, best = got[3], got[4], len(last)
                     kept = bd, won
+                    gated += [j for j in held if j not in gated]
                 # Those the check took out as a group, now one by one.
                 if gated:
                     print(f"  Shove escape: kept -- {line}; the "
