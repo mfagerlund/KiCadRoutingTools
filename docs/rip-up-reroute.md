@@ -4,6 +4,8 @@ This document describes what happens when a route fails: how the router figures 
 
 Implementation: `rip_up_reroute.py` (rip/restore), `blocking_analysis.py` (who is blocking, and the ranking), `single_ended_loop.py` (the main pass's N+1 ladder), `reroute_loop.py` (the reroute queue and its own ladder), `phase3_routing.py` (multipoint tap rip-ups), `obstacle_costs.py` (corridor avoidance).
 
+A net routed by the run's [plan of all nets](planning-together.md) is not ripped: the plan is one consistent set. Where such a route is all that stands in an open net's way, the plan gives way to it as a whole (`net_rescue.plan_gives_way`, described there).
+
 ## Command-Line Options
 
 | Option | Default | Description |
@@ -28,7 +30,7 @@ Two mechanisms start a rip-up:
 `analyze_frontier_blocking()` attributes the blocked frontier cells to previously-routed nets. For each routed net it computes the obstacle cells its tracks and vias occupy (path expanded by track width + clearance) and intersects them with the frontier. Blockers are then prioritized:
 
 - Nets that are the **sole blocker** of every cell they block come first — ripping one is certain to free those cells.
-- Otherwise nets are scored by `unique_cells + near_endpoint_unique + 0.5 × shared_cells`, where `near_endpoint_unique` counts uniquely-blocked cells within 3mm of the failing net's source or target (blockages near endpoints are usually the decisive ones).
+- Otherwise nets are scored by `unique_cells + near_endpoint_unique + 0.5 × shared`, where `near_endpoint_unique` counts uniquely-blocked cells within 3mm of the failing net's source or target (blockages near endpoints are usually the decisive ones).
 
 `filter_rippable_blockers()` removes candidates that can't be ripped: nets this run holds no custody of (it keeps this run's routes plus the pre-existing nets registered as rip candidates, see [Ripping Pre-Existing Routes](#ripping-pre-existing-routes)), and protected or KiCad-locked nets (#521; every other victim pick asks the same `rip_refusal`). Differential pairs are treated as one unit — P and N are always ripped and restored together.
 
