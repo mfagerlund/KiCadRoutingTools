@@ -888,7 +888,9 @@ Use the printed flags as-is:
   in `requested`; #122, #1342). A net counts in `failed`/`unescaped_nets` only
   while one of its balls/pads has NO escape copper: a multi-ball rail whose one
   given-up escape's ball is still served (another route, a strap, a via) has
-  escaped. `qfn_fanout.py` lists escaped nets it flagged -- chiefly stub tips that
+  escaped. `had_their_way` (`qfn_fanout.py`) is how many of the `escaped` it laid
+  nothing for, their pins having their way on the board already: equal to
+  `escaped`, the part needed no fanout. `qfn_fanout.py` lists escaped nets it flagged -- chiefly stub tips that
   end too close to a neighbour's (its `endpoint pairs too close` WARNING) -- as
   `flagged_escaped_nets`, not as failures. `requested` counts only the pads a
   `--nets` pattern SELECTED, so also read `unmatched` (#1641): one entry per
@@ -2779,16 +2781,8 @@ For high-speed signals with impedance requirements:
 
 A bus between a ball array and another ball array, or a fine-pitch row part,
 is the topo bus step's (Step 1a, `awx/route_bus.py`, experimental; `--find`
-lists the board's) -- a different tool from the `route.py --bus` attraction
-below, which only pulls single routes together.
-
-For parallel data/address buses with clustered endpoints:
-- `--bus` enables automatic bus detection and parallel routing
-- Routes are attracted to neighbors, creating clean parallel traces
-- **Optional, retry-and-compare only.** `--bus` has no corpus A/B on
-  record, and its single-board results are mixed: it helped one board's
-  signal step and hurt another's under the default blocker selection
-  (9ea1a18a, ec8e21a0). Keep whichever result grades better.
+lists the board's). `route.py` has no bus mode: it routes any other parallel
+nets one by one.
 
 ## Step 8: Handle Special Cases
 
@@ -3294,7 +3288,6 @@ toward ANY other net's copper on another layer, not toward its own net.
 | MPS (default) | `--ordering mps` | General routing, minimizes crossings |
 | Inside-Out | `--ordering inside_out` | BGA escape routing |
 | Original | `--ordering original` | Manual control |
-| Bus | `--ordering bus` | Detected bus groups first (members middle-out), rest by MPS. Ordering only; `--bus` implies it and adds the attraction |
 
 ### Useful Utility Scripts
 
