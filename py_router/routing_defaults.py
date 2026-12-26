@@ -219,8 +219,8 @@ DIRECTION_PREFERENCE_COST = 250  # Cost penalty per off-axis move (0 = disabled)
 # and a layer of supplies alone. Over 30 four-layer boards the signals' vias fell 10 % with the supplies' layer at 1, 8 % at 2 and
 # at 2.5 and 7 % at 3, and the typical board had 6, 2.8, 1.6 and 1.5 % of its track on inner layers; the designers' typical
 # board has 2 %
-GROUND_LAYER_COST = 3.0
-SUPPLY_LAYER_COST = 2.5
+GROUND_LAYER_COST = 1.0
+SUPPLY_LAYER_COST = 1.0
 PLANE_SHARE = 0.5             # an inner layer whose pours cover this much of the board is a plane
 
 # A pair leg's LANE, its partner's way beside it, and the price of leaving it (lane_price)
