@@ -487,6 +487,14 @@ class Pad:
     # pad_zone_connection(pad, zone) applies the zone and THT rules. Set by
     # BOTH parse paths.
     zone_connection: Optional[str] = None
+    # How a pour joins this pad by thermal spokes, where the pad has values of
+    # its own: the ring's gap and the spokes' width in mm (None = the zone's),
+    # and the angle in degrees between the first spoke and the pad's own axis
+    # (KiCad's default: 45 for a round pad, 90 for every other; None = that).
+    # Set by BOTH parse paths; plane_fill_model.thermal_relief resolves them.
+    thermal_gap: Optional[float] = None
+    thermal_bridge_width: Optional[float] = None
+    thermal_bridge_angle: Optional[float] = None
     # #1737: the pad's own KiCad uuid ('' when the file gives none). KiCad
     # 10's DRC waives a net-tie contact only when the track's uuid sorts
     # BEFORE its partner pad's (check_drc.kicad_tests_tie_waiver). Set by
@@ -6015,6 +6023,7 @@ def extract_footprints_and_pads(content: str, nets: Dict[int, Net],
                 copper_box=copper_box,
                 zone_connection=(zone_connect_from_text(pad_text)
                                  or fp_zone_connection),
+                **thermal_relief_from_text(pad_text, pad_shape, _file_version),
                 uuid=own_uuid_from_text(pad_text),
             )
             # The padstack's copper, layer by layer, and the custom pad's join
@@ -8567,6 +8576,40 @@ def zone_connect_from_pcbnew(item) -> Optional[str]:
         return None
 
 
+_THERMAL_RELIEF_RE = re.compile(
+    r'\((thermal_gap|thermal_bridge_width|thermal_width|thermal_bridge_angle)\s+([-+\d.eE]+)\)')
+
+
+def thermal_relief_from_text(pad_text: str, shape: str, file_version=None) -> dict:
+    """{thermal_gap, thermal_bridge_width, thermal_bridge_angle} of a pad
+    block (Pad's fields of those names): what the pad says itself, and KiCad's
+    own angle where it says none -- 45 degrees for a round pad and, since
+    KiCad 6, for a custom one round its anchor, else 90."""
+    # (a padstack's layers may each have their own: the pad's come first)
+    got = {}
+    for key, value in _THERMAL_RELIEF_RE.findall(pad_text.split('(padstack', 1)[0]):
+        got.setdefault('thermal_bridge_width' if key == 'thermal_width' else key,
+                       float(value))
+    if 'thermal_bridge_angle' not in got:
+        round_anchor = (shape == 'custom'
+                        and re.search(r'\(anchor\s+circle\)', pad_text)
+                        and not (file_version and file_version <= 20211014))
+        got['thermal_bridge_angle'] = 45.0 if shape == 'circle' or round_anchor else 90.0
+    return got
+
+
+def thermal_relief_from_pcbnew(pad, to_mm) -> dict:
+    """The pcbnew twin of thermal_relief_from_text."""
+    try:
+        gap, width = (pad.GetLocalThermalGapOverride(),
+                      pad.GetLocalThermalSpokeWidthOverride())
+        return {'thermal_gap': None if gap is None else to_mm(gap),
+                'thermal_bridge_width': None if width is None else to_mm(width),
+                'thermal_bridge_angle': pad.GetThermalSpokeAngle().AsDegrees()}
+    except (AttributeError, TypeError):
+        return {}
+
+
 def pad_zone_connection(pad, zone) -> str:
     """How `zone` connects to `pad`: 'none', 'thermal' or 'solid' -- KiCad's
     resolution (DRC_ENGINE::EvalZoneConnection): the pad's own override, else
@@ -10782,6 +10825,7 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                 copper_box=copper_box,
                 zone_connection=(zone_connect_from_pcbnew(pad)
                                  or fp_zone_connection),
+                **thermal_relief_from_pcbnew(pad, to_mm),
                 uuid=str(pad.m_Uuid.AsString()),        # #1737
             )
             # Per-layer padstack copper and the custom pad's join outline,
@@ -12086,6 +12130,10 @@ def compare_pcb_data(from_board: 'PCBData', from_file: 'PCBData', tolerance: flo
                 bzc = getattr(bp, 'zone_connection', None); fzc = getattr(fp, 'zone_connection', None)
                 if bzc != fzc:
                     diffs.append(f"Pad {ref}:{bp.pad_number} zone_connection: board={bzc} file={fzc}")
+                for k in ('thermal_gap', 'thermal_bridge_width', 'thermal_bridge_angle'):
+                    bt, ft = getattr(bp, k, None), getattr(fp, k, None)
+                    if (bt is None) != (ft is None) or bt is not None and not close(bt, ft):
+                        diffs.append(f"Pad {ref}:{bp.pad_number} {k}: board={bt} file={ft}")
                 # Per-layer padstack copper and the join outline: what
                 # connectivity and pad landing read (`pad_on_layer`).
                 blc = getattr(bp, 'layer_copper', None) or {}

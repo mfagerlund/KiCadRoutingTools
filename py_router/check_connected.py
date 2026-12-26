@@ -1506,13 +1506,14 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
                         not zone_credit_validator(x, y, zone.layer):
                     continue
                 if _zm is None:
-                    _c = None
+                    _on = None
                 elif point_info[pid][0] == 'pad':
                     # (as KiCad joins it: wherever the pour meets its copper)
-                    _c = _zm.query_pad(pads[point_info[pid][1]])
+                    _on = _zm.pad_pieces(pads[point_info[pid][1]])
                 else:
                     _c = _zm.query_component(x, y, size=size)
-                if _c is None:
+                    _on = None if _c is None else (_c,) if _c else ()
+                if _on is None:
                     if strict_fragments and _zm is not None:
                         # strict view: a model EXISTS but cannot vouch for
                         # this point (out of bbox) -> no credit. This is the
@@ -1524,9 +1525,10 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
                         # print a degraded-credit note off the graph flag.
                         _zone_blob_fallback = True
                     points_in_zone.append(pid)
-                elif _c > 0:
-                    points_by_comp.setdefault(_c, []).append(pid)
-                # _c == 0: fill provably does not touch this point -> no credit
+                else:
+                    # (none: the fill provably does not touch this point, no credit)
+                    for _c in _on:
+                        points_by_comp.setdefault(_c, []).append(pid)
 
         # Connect points that share a fill component
         if stable_zone_hubs:
