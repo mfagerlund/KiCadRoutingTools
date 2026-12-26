@@ -244,10 +244,11 @@ within the face's fan depth, every one nearer than a change of layer needs room)
 and that keeps its layer by order, takes no via: it gets its straight start
 alone, out of its pad, and its way straight out is kept clear of every other
 net's track on that layer and every other net's via -- the route joins it to the
-pads in front. A power net's rail way that the lattice leaves on the pads' layer
-with no via, ending short of its net's pads, is not drawn: those pins are left
-bare for the route and the planes (a way that ends at its cap is kept; on a
-board with no copper layer between its outer two every rail's way is kept).
+pads in front. A ground's way that the lattice leaves on the pads' layer with no
+via, ending short of its net's pads, is not drawn: those pins are left bare for
+the route and the ground's pour (a way that ends at its cap is kept; on a board
+with no copper layer between its outer two every ground's way is kept). Any
+other supply's way is drawn as far as it goes.
 
 The stub fanout is the backup, part by part:
 
@@ -326,7 +327,17 @@ out.
 
 A part the lattice laid is recorded (`kicad_routing_tools.qfn_lattice_parts`,
 carried down the chain with the project and the board), and a later
-`qfn_fanout` step on that part lays nothing. The stub fanout's own settings
+`qfn_fanout` step on that part lays nothing.
+
+**A pin whose way out the board carries already is left out**, whoever laid it:
+the question of the stub fanout (#1834, below) asked of the same copper
+(`pads_with_their_way`). The bus step lays a row part of its buses whole, every
+pin's way past the part's rim, and the fanout after it has nothing to do there:
+such a part is `already-laid`, with no search; one with some of its pins done
+gets lanes for the others (`fanout_paths`' `finished`: the pins left out, each
+with its net). Their copper is the board's, which every lane keeps off.
+
+The stub fanout's own settings
 (`--nets`, `--escape-method`, `--allow-via-in-pad`, `--power-nets`,
 `--layer`) are not read; the step says which it was given
 (`lattice_ignored`). `--extension` is read as a floor on how far past the pads
@@ -572,7 +583,9 @@ qfn_fanout/
 The fanned board is written to `--output` (passed through unchanged, project
 and all, when nothing was drawn), and the run ends with a `JSON_SUMMARY:` line:
 `requested` / `escaped` / `failed` / `unescaped_nets` (a stub-less via-in-pad
-escape counts as escaped), `clearance`, `track_width`, `escape_method`,
+escape counts as escaped, and so does a net whose pins had their way on the
+board already: `had_their_way`, how many of the escaped the run laid nothing
+for), `clearance`, `track_width`, `escape_method`,
 `via_size`, `via_drill`, `layer`, `drc_grazes` (a `check_drc` pass over the
 output at `--clearance`: `pad_via`, `via_segment`, `pad_segment`,
 `segment_segment`, `total`; #179), `min_clearance_used`, `allow_via_in_pad`

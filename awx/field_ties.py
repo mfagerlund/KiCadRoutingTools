@@ -414,11 +414,10 @@ def _pass(field, nets, pads, wayouts, within=None, outer=False, bare_outer=False
                 '--grid-step', str(2 * R.grid), '--track-width', str(R.fan_track),
                 '--clearance-ceiling', str(R.clearance), '--via-size', str(R.via_size),
                 '--via-drill', str(R.via_drill), '--layers', *layers]
-        env_ = awx_settings.environ()
-        if together:
-            # (the pass's nets of few pads planned together before any is routed, and a rail of the packs with them --
-            # lay_after: a pack's stubs and its rail side share a third of a millimetre)
-            env_ = dict(env_, KICAD_PLAN_TOGETHER='1', KICAD_PLAN_TAPS='0', KICAD_PLAN_MAX_PADS='64')
+        # (`together`: the pass's nets of few pads planned together before any is routed, and a rail of the packs with
+        # them -- lay_after: a pack's stubs and its rail side share a third of a millimetre)
+        env_ = dict(awx_settings.environ(), KICAD_PLAN_TOGETHER='1' if together else '0', KICAD_PLAN_TAPS='0',
+                    KICAD_PLAN_MAX_PADS='64')
         r = subprocess.run(argv, env=env_, capture_output=True, text=True)
         with open(field[:-len('.kicad_pcb')] + '.ties.log', 'w', encoding='utf-8') as f:
             f.write(' '.join(argv) + '\n' + r.stdout + r.stderr)
@@ -689,6 +688,7 @@ def way(pcb, pad, box, fills, joined=(), pours=()):
     from net_queries import pad_on_layer
     if os.path.join(HERE, '..', 'py_placer') not in sys.path:
         sys.path.insert(0, os.path.join(HERE, '..', 'py_placer'))
+    from board_rules import pad_ask
     from placement.reachability import outline_edges, rule_area_keepouts
     import route_bus as rb
     R = _rules.active()
@@ -734,10 +734,9 @@ def way(pcb, pad, box, fills, joined=(), pours=()):
             if npth or p.net_id == net:
                 continue
             shp, r_ = _pad_shape(p)
-            c_ = max(clr, getattr(p, 'local_clearance', 0.0) or 0.0)
             for k, L in enumerate(cu):
                 if pad_on_layer(p, L):
-                    walls[k].append((shp, r_ + c_))
+                    walls[k].append((shp, r_ + max(clr, pad_ask(p, L))))
     for a_, b_ in outline_edges(pcb):
         for k in range(len(cu)):
             walls[k].append((line(a_, b_), R.edge_clearance or clr))

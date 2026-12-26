@@ -318,7 +318,7 @@ and as route.py's in-run finalize: its region joins and the KiCad oracle's welds
 route with the plane net's regions blocked, a width upgrade or sub-grid via nudge
 that would reach into one is refused (`check_drc.copper_keepout_gate`, which
 also judges plain rule areas), and its pad taps refuse a site or trace inside
-one. The route step's plan (`KICAD_PLAN_TOGETHER`, below) honours them as
+one. The route step's plan (below) honours them as
 the search does: its routes and its supply pads' vias are found with the
 regions that bind their net closed, and none is kept with copper inside one.
 The run ends with an audit of the board it ships: bound-net
@@ -1082,7 +1082,7 @@ See [Power Net Analysis](power-nets.md) for automatic detection, AI-powered anal
 | `--turn-cost` | 1000 | Penalty for direction changes (encourages straighter paths) |
 | `--direction-preference-cost` | 250 | Penalty for a move off the layer's preferred direction (layers alternate horizontal / vertical, horizontal on top; 0 = off). `route.py`, `route_diff.py` |
 | `--max-ripup` | 3 | Max blockers to rip up at once during rip-up and retry |
-| `--quick [LEVEL]` | 0 (off) | Route to judge, not to ship. `--quick` (level 1), a placement review's first round: the main pass only, without the net rescue, the terminal escalation, the plane finalize and the reconciliation laps; what stays open and what costs most names what to move (`py_tools/route_review.py`). `--quick 2`, the seed judge: also skips every pass that only polishes copper for shipping (the cleanup's graze, cycle and neck passes, smoothing, the seam re-asks, the plane-fragility field, the late collapse and sweeps, the final re-grade, the improvement gate, the via-protection stamp), about half the time of level 1. `route_diff.py --quick 2` skips the cleanup polish, the seam re-asks and the plane-fragility field; level 1 changes nothing there. The board is a diagnosis, not one to ship, and `route.py`'s JSON_SUMMARY says so (`quick`: level and skipped stages) |
+| `--quick [LEVEL]` | 0 (off) | Route to judge, not to ship. `--quick` (level 1), a placement review's first round: the main pass only, without the net rescue, the terminal escalation, the plane finalize and the reconciliation laps; what stays open and what costs most names what to move (`py_tools/route_review.py`). `--quick 2`, the seed judge: also skips every pass that only polishes copper for shipping (the cleanup's graze, cycle and neck passes, smoothing, the seam re-asks, the plane-fragility field, the late collapse and sweeps, the final re-grade, the improvement gate, the via-protection stamp, the planned power nets drawn at their width), about half the time of level 1. `route_diff.py --quick 2` skips the cleanup polish, the seam re-asks and the plane-fragility field; level 1 changes nothing there. The board is a diagnosis, not one to ship, and `route.py`'s JSON_SUMMARY says so (`quick`: level and skipped stages) |
 | `--defer-audits` | off | `route.py`, for every route step of a chain but the last: skip the end-of-run passes that only report (the final re-grade, the pour-cut, pad-contact and keep-out audits, the tap-via census) and leave them to the next route step run without the flag, which runs them once over the whole board. Copper-changing passes and the improvement gate still run. See [deferred-audits.md](deferred-audits.md) |
 | `--rails-only` | off | `route.py`: the finishing step of a chain. Route nothing; draw the power nets' tracks as wide as they fit where they lie, up to the width their route steps were given. Run it once, after every step that lays copper. See [power-nets.md](power-nets.md#the-finishing-step-power-tracks-as-wide-as-they-fit) |
 | `--ripup-abandon-metric` | `stranded` | `route.py`: keep-retry vs abandon rule for multipoint tap rip-ups (see [rip-up-reroute.md](rip-up-reroute.md#abandon-metrics)) |
@@ -1100,11 +1100,11 @@ See [Rip-Up and Reroute](rip-up-reroute.md) for how failed routes trigger rip-up
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--ordering` / `-o` | mps | Net ordering: `mps`, `inside_out`, or `original`; `route.py` also takes `bus` (detected bus groups first, members middle-out, the rest by mps; ordering only, corridor attraction still needs `--bus`). See [Net Ordering](net-ordering.md) |
+| `--ordering` / `-o` | mps | Net ordering: `mps`, `inside_out`, or `original`. See [Net Ordering](net-ordering.md) |
 | `--net-priority` | - | `route.py`: per-net priority, `NET_GLOB:N` specs (N an integer, default 0; the highest matching glob wins). A higher N routes earlier (stable over the ordering strategy) and is ripped later (blockers ranked lowest priority first); rip-up stays on for every net. GUI: *Net Priority* on the Advanced tab. See [Net Ordering](net-ordering.md#after-the-strategy) |
 | `--direction` / `-d` | forward | Direction: `forward` or `backward` |
 | `--layers` / `-l` | all copper layers | Routing layers. For `route.py` the default is all of the board's copper layers; `route_diff.py` and `bga_fanout.py` default to `F.Cu B.Cu` |
-| `--layer-costs` | (see below) | Per-layer cost multipliers (1.0-1000; a negative value forbids track on that layer, which stays an obstacle vias may span), one per `--layers` entry (any other count is refused, see [Layer Costs](#layer-costs)). `route.py` default: all 1.0 when routing 4+ layers, else F.Cu=1.0 and the others 3.0; `route_diff.py` default: all 1.0 |
+| `--layer-costs` | (see below) | Per-layer cost multipliers (1.0-1000; a negative value forbids track on that layer, which stays an obstacle vias may span), one per `--layers` entry (any other count is refused, see [Layer Costs](#layer-costs)). `route.py` default: 1.0 when routing 4+ layers but on an inner layer that is a plane, else F.Cu=1.0 and the others 3.0; `route_diff.py` default: all 1.0 |
 | `--no-bga-zones [REFS...]` | (auto-detect) | Disable BGA exclusion zones. No args = all. With refs (U1 U3) = only those |
 | `--no-crossing-layer-check` | off | Count crossings between routes whatever their layers (by default only same-layer crossings count) |
 | `--mps-reverse-rounds` | off | Route the most-conflicting MPS groups first (instead of least) |
@@ -1149,13 +1149,16 @@ boards 1 -> 0, the same in three A/Bs) and none more, in 15% less time over the 
 ### Planning the nets together
 
 Routed one after another, each net takes the way
-that is best for it alone, and on a crowded board some stay open whatever the order. With `KICAD_PLAN_TOGETHER=1` `route.py`
-first finds whole routes for the run's nets with one another in view (`py_router/plan_together.py`). The autorouter
-runs every step with it (`autoroute.py`, the Autorouter tab); `route.py` by hand and the Route tab do where the variable is set.
+that is best for it alone, and on a crowded board some stay open whatever the order. So `route.py`
+first finds whole routes for the run's nets with one another in view (`py_router/plan_together.py`), by hand, on the
+Route tab and in every chain alike. It plans the nets of ONE run: name every net that is still to be routed in one
+step, not a group of them a step. `KICAD_PLAN_TOGETHER=0` routes them one after another.
 
 Every route is
 priced for the ground it shares with the others' and found again while it shares any, the price of sharing rising
-round by round. The rounds end when three in a row found no fewer routes on shared ground, and the routes left are placed
+round by round. A way across another route's track is shared ground like any other: in the first round it costs half of
+two vias, so the routes cross where they like, and the rounds settle which of the two goes under. The rounds end when three
+in a row found no fewer routes on shared ground, and the routes left are placed
 one at a time: the route in turn may stand on another's ground at a price, lifts it, and the lifted one waits for its turn,
 its ground dearer each time it has been placed. What the plan keeps is laid in place of a search, ahead
 of the nets left to the search, and no lap of the run rips it. The run prints
@@ -1165,8 +1168,13 @@ What is planned:
 
 - Every net of the run, a supply or a reference without a pour and a net of many pads among them, but for: a net with
   a pour (its pads are planned, below), a net with a clearance of its own above the run's, a
-  net held to a width along its whole route (an impedance's, or a `.kicad_dru` minimum above the run's track), a net a
-  `.kicad_dru` rule keeps off a layer, and a net a keep-away rule prices. Those are the search's.
+  net held to a width along its whole route (an impedance's, a `.kicad_dru` minimum above the run's track, a power
+  net's under `--no-power-tap-neckdown`), a net a `.kicad_dru` rule gives a larger via than the run's or keeps off a
+  layer, and a net a keep-away rule prices. Those are the search's. (So a keep-away rule
+  with every net on one side, `/CLK:*:0.5`, leaves the plan none: on two boards it cost 77 and 126 vias of some 500.
+  Name the nets that matter.) Of groups of nets a `.kicad_dru` rule keeps farther apart than the run's clearance the
+  smallest go to the search, until no two groups left are so. A run that follows a line drawn for its nets
+  (`--guide-corridor`) is not planned.
 - A power net, and the ties of a net with a pour, at the run's track, ground too narrow for its width costing it three
   steps more a step, and drawn at its width where that fits, narrower down to the run's track where not. The room its width
   needs is held for it: a step of another net in it, or a via, costs that net as much more. The supplies' trees are found
@@ -1186,6 +1194,8 @@ What is planned:
 How routes give way:
 
 - Of a net's tree the legs on shared ground are found again, the rest stands.
+- A net with a higher `--net-priority` keeps its ground: it is dearer to the others by as many times as its priority stands
+  above the lowest.
 - A net of seven pieces or more to join, and a power net of three or more, is placed when no other route waits, and gives
   way to every other: it can be kept in part, and gives up only the legs another stands on.
 - A route that has been placed twenty times (a supply pad's ten) and still needs another's ground is left, and the others
@@ -1196,9 +1206,11 @@ How routes give way:
 - A route that was left, or too close to another as drawn, is asked once more before the run routes, at a finer grid among
   the plan's routes, none of which moves for it; then it is the search's. The line says so.
 
-What it holds: the clearances and widths of rule regions, a via's keep-out at its exact reach, the drill hole-to-hole
+What it holds: the clearances and widths of rule regions, a `.kicad_dru`'s clearance on each layer and its hole
+clearances, a via's keep-out at its exact reach, `--same-net-pad-clearance`, the drill hole-to-hole
 floor, the areas the board closes to tracks or vias, and the keep-outs that bind some nets and not others (net-filtered
-keep-outs, an edge connector's finger strip, a net's own edge floor). What it keeps is judged once more as drawn, by the
+keep-outs, an edge connector's finger strip, a net's own edge floor). The ground round a net tie is open to the nets it
+joins, to each at its own pad. What it keeps is judged once more as drawn, by the
 gate the router's own ends are asked (`check_drc.copper_keepout_gate`). Two bare
 pads of a net left to the search within 2 mm of one another on one layer keep the straight way between them clear.
 
@@ -1222,13 +1234,17 @@ again from what it gives, a pass at a time:
   copper standing in the
   piece to the main body, or to copper of the net standing in one, negotiated with the signals as a pad's via is
   (`Plan: N of M piece(s) of a pour off its main body joined to it by the same plan`; a join is named
-  `NET at PART.PAD piece`).
+  `NET at PART.PAD piece`). Several pieces of one net are joined one after another, the nearest first, each to the
+  main body or to a piece joined before it.
 
 The run prints `Plan: pass K over the pads not joined with the plan's routes laid: ...` for each pass. The vias a pass asks
 for are placed as the routes left by the rounds are, the other routes standing.
 `KICAD_PLAN_TAPS_PADS="PART.PAD, PART.PAD"` names pads outright: each has its copper from the plan's first round.
 It is what a second run of the same step is given for the pads the first left stranded after all its routes, the
 search's too, which the plan cannot foresee.
+
+A run whose nets all have a pour -- the supplies of a finished board, laid again into their areas -- is planned for its
+pads' copper alone.
 
 **The plan gives way to a net it walls in.** The planned routes are laid first and no lap of the run rips one, so a
 net searched after them whose only way one of them takes has none. Each net still open once the run's loop is done (but a net
@@ -1268,21 +1284,11 @@ without a power width, at the run's own via.
 | `--bga-proximity-cost` | 0.2 | Cost penalty at BGA edge (mm equivalent) |
 | `--track-proximity-distance` | 2.0 | Radius around routed tracks to penalize on same layer (mm) |
 | `--track-proximity-cost` | 0.0 | Cost penalty near routed tracks (0 = disabled) |
-| `--keep-away AGG:VICTIM:GAP` | (off) | Soft keep-away between two net groups (#1146), repeatable. While a net of one side routes, cells where its track would sit closer than GAP mm (edge to edge, same layer) to the other side's copper -- pads, tracks, vias and pours (a pour's band from its zone outline, #2070) -- cost `--keep-away-cost`. `AGG:VICTIM:GAP:adjacent` also prices the other side's copper on the copper layers next to the routed one, in plan view. Each side is comma-separated net patterns as in `--nets` and/or net classes as `class=NAME` (`!class=NAME` takes one out), e.g. `class=Digital:class=Audio:0.5`. `route.py` and `route_diff.py`. The board's design brief may declare rules too (its `keep_away` list, #1253); they are added to these with no flag. See [Keep-away](api-routing-config.md#pairwise-keep-away-keep_away--keep_away_free--keep_away_cost) |
+| `--keep-away AGG:VICTIM:GAP` | (off) | Soft keep-away between two net groups (#1146), repeatable. While a net of one side routes, cells where its track would sit closer than GAP mm (edge to edge, same layer) to the other side's copper -- pads, tracks, vias and pours (a pour's band from its zone outline, #2070) -- cost `--keep-away-cost`. `AGG:VICTIM:GAP:adjacent` also prices the other side's copper on the copper layers next to the routed one, in plan view. Each side is comma-separated net patterns as in `--nets` and/or net classes as `class=NAME` (`!class=NAME` takes one out), e.g. `class=Digital:class=Audio:0.5`. `route.py` and `route_diff.py`. The board's design brief may declare rules too (its `keep_away` list, #1253); they are added to these with no flag. A net under such a rule is not in the [plan of all nets](#planning-the-nets-together), so name the nets that matter and not `*`. See [Keep-away](api-routing-config.md#pairwise-keep-away-keep_away--keep_away_free--keep_away_cost) |
 | `--keep-away-free` | 1.5 | Within this distance of the routed net's own pads the keep-away band is not priced (mm) |
 | `--keep-away-cost` | 0.5 | Cost per cell inside a keep-away band (mm equivalent; 0 = measure and report only) |
 | `--vertical-attraction-radius` | 1.0 | Radius for cross-layer track attraction (mm) |
 | `--vertical-attraction-cost` | 0.0 | Cost bonus for aligning with tracks on other layers (0 = disabled) |
-
-### Bus Routing Options
-
-Detects groups of nets with clustered endpoints (buses), plans a corridor with room for each group, and routes the group first and middle-out as parallel tracks, each net attracted to the planned corridor (or, where no corridor was planned, to its already-routed neighbor). See [Bus Routing](bus-routing.md) for the detection algorithm, the strict geometric filter, corridor planning, and tuning guidance.
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `--bus` | off | Enable bus detection and routing |
-| `--bus-detection-radius` | 5.0 | Max endpoint distance for nets to form a bus (mm) |
-| `--bus-min-nets` | 2 | Minimum number of nets for a raw clique (the strict geometric filter then keeps a group only with 3 or more) |
 
 ### Guide Corridor Options (preferred route)
 
@@ -1321,8 +1327,7 @@ Notes:
   multiple corridor nets from overlapping. Draw the corridor wide enough (or use separate
   lines) if you want several nets to follow it comfortably.
 - The guide applies to every net routed in the run, so select only the nets you want it to
-  steer. Members of a detected bus (`--bus`) whose group clustered at its targets route in one
-  direction along the bus's lane and skip the guide.
+  steer.
 - The route is built by routing A* legs between the waypoints and concatenating them. A
   multi-point tap or a detour can cross an earlier leg of the **same** net. KiCad allows
   same-net copper to overlap, so the net stays connected and DRC-clean against other nets,
@@ -1380,7 +1385,7 @@ footprint's mask shapes are read from the board file and stamped as keep-outs on
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--mask-keepouts` / `--no-mask-keepouts` | on | Keep new copper out from under mask artwork (route.py; GUI: "Keep out of mask artwork") |
+| `--mask-keepouts` / `--no-mask-keepouts` | on | Keep new copper out from under mask artwork, and out of the mask openings of other nets' pads (route.py; GUI: "Keep out of mask artwork") |
 
 Notes:
 - A pad's own opening is exempt: every netted pad whose copper meets the artwork is cut out of
@@ -1393,6 +1398,13 @@ Notes:
   differential-pair routing and the plane steps. The BGA/QFN fanouts do not read it.
   `--no-mask-keepouts` is on route.py only; use it on a board whose mask art is MEANT to show
   the copper routed under it.
+- **A pad's opening, to the other nets.** Where a pad's mask expansion (its own, its footprint's
+  or the board's, plus the project's `solder_mask_to_copper_clearance`) reaches further than the
+  clearance, a track or via of another net keeps that far from the pad on the opening's side:
+  closer, it lies bare beside the pad, KiCad's `solder_mask_bridge`. Every step that lays copper
+  holds it, the fanouts too (`mask_openings.py`). A net with no other way goes through an opening;
+  the run names it, with how deep (`mask_openings` in `--json-out` and JSON_SUMMARY_MIN), and
+  `check_drc` counts such copper apart (`mask-opening`).
 - It's a non-copper User layer, so the polygon never affects manufacturing — it only steers the
   router.
 - **Don't draw a zone over a pad you need to route.** Cells inside the polygon are blocked
@@ -1603,7 +1615,7 @@ See [Length Matching](length-matching.md#time-matching) for how propagation dela
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--debug-lines` | false | Output debug geometry on User.3 (connectors), User.4 (stub dirs), User.8 (simplified), User.9 (raw A*) |
-| `--verbose` / `-v` | false | Print detailed diagnostic output (setback checks, bus routing order, etc.) |
+| `--verbose` / `-v` | false | Print detailed diagnostic output (setback checks, the search of each route, etc.) |
 | `--skip-routing` | false | Skip actual routing, only do swaps and write debug info |
 | `--debug-memory` | false | Print memory usage statistics at key points during routing |
 | `--stats` | false | `route.py`: print A* search statistics (cells expanded, heuristic efficiency) |
@@ -1787,7 +1799,13 @@ The `--layer-costs` parameter controls per-layer routing preferences. Higher cos
 
 **Defaults** (`route.py`, by the number of routing layers; `route_diff.py`
 uses 1.0 on every layer):
-- 4+ layers: all 1.0 (inner layers available for balanced routing)
+- 4+ layers: 1.0, but on an inner layer that is a plane, one whose pours cover half
+  the board and more: 3.0 where a ground is among them, 2.5 where they are
+  supplies' alone (`routing_config.default_layer_costs`). A track across a plane
+  cuts it, and the nets of a run are planned together: at 1.0 the plan took the
+  planes for free signal layers, on one four-layer board for half of its signal
+  track, and a supply poured there ended in pieces; at these prices 3 % of the
+  track crossed them, the supply was whole and the step took a third less time
 - 2 layers: F.Cu=1.0, B.Cu=3.0 (prefer top layer for cleaner assembly)
 
 A negative value (e.g. `-1`) forbids the layer: it stays an obstacle and

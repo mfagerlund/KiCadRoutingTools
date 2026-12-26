@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from kicad_parser import parse_kicad_pcb, Footprint, PCBData, find_components_by_type
 from kicad_writer import add_tracks_and_vias_to_pcb
+from mask_openings import pad_asks
 from qfn_fanout.types import QFNLayout, PadInfo, FanoutStub
 from bga_fanout.constants import POSITION_TOLERANCE
 from bga_fanout import (single_pad_net_ids, net_filter_misses,
@@ -242,18 +243,23 @@ def part_pad_hull(footprint):
 def pad_has_stub_escape(pad, segments, vias, part_hull, layer, copper_layers) -> bool:
     """Does this pad already have the surface escape a stub fan on ``layer``
     would give it (#1834)? Served means same-net track copper on a layer the
-    pad has copper on, starting with a track end on the pad's copper and
+    pad has copper on, starting with a track end whose copper reaches the pad's
+    (as KiCad joins them: the end may stand a hair outside) and
     running on through tracks that touch (an end within the other's
     half-width, as KiCad joins them), either reaches a same-net via or ENDS
     outside the part's pad hull (`part_pad_hull`): a track end there that no
     other track of the net continues -- a stub's tip, a route's far end on
     its pad -- or the pad already has its via escape (`pad_has_via_escape`).
+    (A piece shorter than half its width lies under the round ends of its
+    neighbours: it leads nowhere itself, and is the last one where but one
+    track leads on from it, the one it comes from.)
     Copper that stays inside the hull without a via -- a stub cut back to the
     pad, a tie to the next pin, a track inward -- does not serve the pad, nor
     does a closed outline of tracks drawn round the pad that only crosses the
     hull, so it is escaped again. ``segments`` and ``vias`` are the pad's
     net's own (the caller filters by net)."""
     from bga_fanout.geometry import endpoint_on_pad
+    from check_drc import point_to_pad_distance
     from geometry_utils import via_on_layer, point_to_segment_distance
     from net_queries import expand_pad_layers
     from shapely.geometry import Point
@@ -269,7 +275,12 @@ def pad_has_stub_escape(pad, segments, vias, part_hull, layer, copper_layers) ->
         return point_to_segment_distance(x, y, o.start_x, o.start_y, o.end_x, o.end_y) \
             <= (getattr(o, 'width', 0.0) or 0.0) / 2 + POSITION_TOLERANCE
 
+    def _leads(o, x, y):
+        return max(math.hypot(x - a, y - b) for a, b in _ends(o)) \
+            > (getattr(o, 'width', 0.0) or 0.0) / 2 + POSITION_TOLERANCE
+
     def _escapes(s):
+        short = not _leads(s, s.start_x, s.start_y)
         for x, y in _ends(s):
             if any(via_on_layer(v, s.layer)
                    and math.hypot(x - v.x, y - v.y) <= (v.size or 0.0) / 2 + 1e-6
@@ -277,8 +288,8 @@ def pad_has_stub_escape(pad, segments, vias, part_hull, layer, copper_layers) ->
                 return True
             if part_hull is not None and not part_hull.covers(Point(x, y)) \
                     and part_hull.distance(Point(x, y)) > POSITION_TOLERANCE \
-                    and not any(o is not s and o.layer == s.layer and _on(x, y, o)
-                                for o in segs):
+                    and sum(o is not s and o.layer == s.layer and _on(x, y, o) and _leads(o, x, y)
+                            for o in segs) <= short:
                 return True
         return False
 
@@ -286,8 +297,12 @@ def pad_has_stub_escape(pad, segments, vias, part_hull, layer, copper_layers) ->
         return a.layer == b.layer and (any(_on(x, y, b) for x, y in _ends(a))
                                        or any(_on(x, y, a) for x, y in _ends(b)))
 
-    frontier = [s for s in segs
-                if any(endpoint_on_pad(pad, x, y, POSITION_TOLERANCE) for x, y in _ends(s))]
+    def _starts(s):
+        reach = (getattr(s, 'width', 0.0) or 0.0) / 2 - 1e-6
+        return any(endpoint_on_pad(pad, x, y, POSITION_TOLERANCE) or point_to_pad_distance(x, y, pad) <= reach
+                   for x, y in _ends(s))
+
+    frontier = [s for s in segs if _starts(s)]
     seen = {id(s) for s in frontier}
     while frontier:
         s = frontier.pop()
@@ -298,6 +313,24 @@ def pad_has_stub_escape(pad, segments, vias, part_hull, layer, copper_layers) ->
                 seen.add(id(o))
                 frontier.append(o)
     return False
+
+
+def pads_with_their_way(pcb_data, footprint, pads, layer) -> List:
+    """Those of a part's `pads` whose way out the board carries already
+    (`pad_has_stub_escape`, each asked of its own net's copper): the question
+    the surface fan (#1834) and the lattice ask before they lay a pad's way."""
+    hull = part_pad_hull(footprint)
+    copper = list(pcb_data.board_info.copper_layers or [layer])
+    nets = {p.net_id for p in pads if p.net_id}
+    segs, vias = defaultdict(list), defaultdict(list)
+    for s in pcb_data.segments:
+        if s.net_id in nets:
+            segs[s.net_id].append(s)
+    for v in pcb_data.vias:
+        if v.net_id in nets:
+            vias[v.net_id].append(v)
+    return [p for p in pads if p.net_id and pad_has_stub_escape(
+        p, segs[p.net_id], vias[p.net_id], hull, layer, copper)]
 
 
 #: `_underpad_via_escape`'s placement for a pad a via of the same run
@@ -364,9 +397,12 @@ def pad_counts(ref: str) -> Dict:
 
 def served_pad_net_names() -> set:
     """The nets of every pad the last run left out because it already had
-    its escape (#1804's via-drop, #1834's surface fan)."""
+    its escape (#1804's via-drop, #1834's surface fan, the lattice)."""
+    from qfn_fanout import lattice_method
     return {n for r in (LAST_UNDERPAD_REPORT, LAST_STUB_REPORT)
-            for _num, n in r.get('already_served_pads', ())}
+            for _num, n in r.get('already_served_pads', ())} \
+        | {n for r in lattice_method.LAST_PARTS.values()
+           for n in (r.get('finished') or {}).values()}
 
 
 def skipped_interior_line(pads: List[str]) -> str:
@@ -702,7 +738,9 @@ def copper_tips(pcb_data, segments, tol=1e-4):
     """THE TIPS of the tracks `segments` (Segments laid on `pcb_data`): each
     end that no other copper of its net meets on its layer -- no other
     track's end or run, no via of the net on that layer, no pad of the net
-    there. The route after takes the net on from each such end, and an end
+    there that the track's copper reaches (a stub that ends on the rounded
+    corner of its net's pad is joined to it, its end point a hair outside).
+    The route after takes the net on from each such end, and an end
     off its grid it reaches only by a connector from the grid point beside
     it. [(segment, (x, y))], a zero-length track none. Read off the copper
     itself, whatever laid it -- the fan-out method's own report aside."""
@@ -734,7 +772,8 @@ def copper_tips(pcb_data, segments, tol=1e-4):
         if any(via_on_layer(v, s.layer) and math.hypot(v.x - x, v.y - y) <= v.size / 2 + tol
                for v in vias[s.net_id]):
             return True
-        return any(pad_on_layer(p, s.layer) and _point_in_pad(x, y, p, tol) for p in pads[s.net_id])
+        reach = max(s.width / 2 - 1e-6, tol)
+        return any(pad_on_layer(p, s.layer) and _point_in_pad(x, y, p, reach) for p in pads[s.net_id])
     out = []
     for s in segments:
         if math.hypot(s.end_x - s.start_x, s.end_y - s.start_y) < tol:
@@ -1470,7 +1509,7 @@ def _underpad_via_escape(footprint, pcb_data, pad_infos, layout, layer,
     _ft = tuple(_arr(t[k] for t in foreign_tracks) for k in range(5))
     _pd_x, _pd_y, _pd_r = (_arr(d[1] for d in _pad_discs), _arr(d[2] for d in _pad_discs),
                            _arr(d[3] for d in _pad_discs))
-    _pd_lc = _arr(getattr(d[0], 'local_clearance', 0.0) or 0.0 for d in _pad_discs)
+    _pd_lc = _arr(pad_asks(d[0]) for d in _pad_discs)
     _pd_net = _np.asarray([d[0].net_id for d in _pad_discs], dtype=_np.int64)
     _pd_nocu = _np.asarray([_pad_has_no_copper(d[0]) for d in _pad_discs], dtype=bool)
     _pd_hole = _np.asarray([d[4] is not None for d in _pad_discs], dtype=bool)
@@ -1486,7 +1525,7 @@ def _underpad_via_escape(footprint, pcb_data, pad_infos, layout, layer,
            _arr(s.width for s in _erased_mount_segs))
     _ep = (_arr(p.global_x for p in _erased_pads), _arr(p.global_y for p in _erased_pads),
            _arr(pad_reach(p) for p in _erased_pads),
-           _arr(getattr(p, 'local_clearance', 0.0) or 0.0 for p in _erased_pads))
+           _arr(pad_asks(p) for p in _erased_pads))
     # (what each list is priced at, per other net: the pair clearance's
     # arguments as the loop passes them)
     _priced_against = {
@@ -1664,7 +1703,7 @@ def _underpad_via_escape(footprint, pcb_data, pad_infos, layout, layer,
             # so an SMD pad on any one layer still conflicts. A pad override
             # RAISES the floor, as the stub half prices it.
             _pcl = _pc(net_id, pad.net_id, (('via',), (('pad', pad.pad_type or 'smd'),)))
-            _eff = max(_pcl, getattr(pad, 'local_clearance', 0.0) or 0.0)
+            _eff = max(_pcl, pad_asks(pad))
             if math.hypot(vx - gx, vy - gy) - reach >= via_size / 2 + _eff:
                 continue        # the pad's copper lies inside `reach` of its centre
             if check_pad_via_overlap(pad, _cand, _eff, _via_cu, 0.0)[0]:
@@ -1798,7 +1837,7 @@ def _underpad_via_escape(footprint, pcb_data, pad_infos, layout, layer,
                     continue
                 # local_clearance is per-PAD and RAISES the floor, exactly as
                 # check_drc's `_pad_pair_cl = max(local_clearance, pair)`.
-                _eff = max(_pcl, getattr(p, 'local_clearance', 0.0) or 0.0)
+                _eff = max(_pcl, pad_asks(p, seg.layer))
                 if check_pad_segment_overlap(p, seg, _eff, _board_cu)[0]:
                     return False
         return True
@@ -3020,19 +3059,8 @@ def _generate_qfn_fanout_all(footprint: Footprint,
     # (`_fanned_existing_segs`, #257). The row's end above is that of every
     # selected pad, served or not, so a pad still to escape gets the stub a
     # first run would have given it.
-    _hull = part_pad_hull(footprint)
-    _cu_1834 = list(pcb_data.board_info.copper_layers or [layer])
-    _fan_nets = {pi.pad.net_id for pi in pad_infos}
-    _net_segs, _net_vias = defaultdict(list), defaultdict(list)
-    for s in pcb_data.segments:
-        if s.net_id in _fan_nets:
-            _net_segs[s.net_id].append(s)
-    for v in pcb_data.vias:
-        if v.net_id in _fan_nets:
-            _net_vias[v.net_id].append(v)
-    _stub_served = [pi for pi in pad_infos if pad_has_stub_escape(
-        pi.pad, _net_segs[pi.pad.net_id], _net_vias[pi.pad.net_id], _hull,
-        layer, _cu_1834)]
+    _have = {id(p) for p in pads_with_their_way(pcb_data, footprint, [pi.pad for pi in pad_infos], layer)}
+    _stub_served = [pi for pi in pad_infos if id(pi.pad) in _have]
     LAST_STUB_REPORT.update({'pads_tried': 0, 'dropped_pads': [],
                              'already_served_pads': [
                                  (pi.pad.pad_number, pi.pad.net_name)
@@ -3146,7 +3174,7 @@ def _generate_qfn_fanout_all(footprint: Footprint,
 
     def _pad_need(pad, cl=clearance):
         base = _base_cl if cl == clearance else _obs_cfg.layer_clearance(layer, cl)
-        return max(cl, _obs_cfg.pad_override_clearance(base, pad))
+        return max(cl, _obs_cfg.pad_override_clearance(base, pad, layer=layer))
     # The pad window must reach the widest clearance any pad is held to.
     _power_w = {}
     if power_nets:
@@ -3157,8 +3185,7 @@ def _generate_qfn_fanout_all(footprint: Footprint,
     _pad_reach = _w_max / 2 + max(
         [clearance, _base_cl] + list(_nc.values())
         + ([_rules.max_value(clearance)] if _rules.live else [])
-        + [getattr(p, 'local_clearance', 0.0) or 0.0
-           for pl in pcb_data.pads_by_net.values() for p in pl])
+        + [pad_asks(p, layer) for pl in pcb_data.pads_by_net.values() for p in pl])
     def _room_box(frame, depth, aside):
         """The box every way of a pin lies in, its tip rounded to the grid."""
         g = 2 * (max(grid_step, 0.0) or 0.1)
@@ -3962,13 +3989,13 @@ def main():
     eff_clearance = _ledger.effective(args.clearance)
     # A stub-less via-in-pad escape emits a via but no track, so vias count as
     # escapes too -- tracks alone undercounts and grades those pads as failed.
-    escaped_net_ids = ({t['net_id'] for t in tracks if t.get('net_id') is not None}
-                       | {v['net_id'] for v in vias if v.get('net_id') is not None})
+    laid_net_ids = ({t['net_id'] for t in tracks if t.get('net_id') is not None}
+                    | {v['net_id'] for v in vias if v.get('net_id') is not None})
     # #1804/#1834: and a net whose selected pads already had their escape
     # (the via-drop or the surface fan left them out), so a re-run counts the
     # same nets as the first
     _served = served_pad_net_names()
-    escaped_net_ids |= {nid for nid, net in pcb_data.nets.items() if net.name in _served}
+    escaped_net_ids = laid_net_ids | {nid for nid, net in pcb_data.nets.items() if net.name in _served}
     # A net is UNESCAPED only while one of its pads has no copper. The engine
     # also names nets whose stubs escaped but end too close to a neighbour's
     # (the GUI's "stubs too close" list), or a multi-pad net with one pad's
@@ -4099,6 +4126,9 @@ def main():
         'component': args.component,
         'requested': requested,
         'escaped': escaped,
+        # ...of them, the nets this run laid nothing for: their pins had their
+        # way on the board already
+        'had_their_way': escaped - len(laid_net_ids - {nid for nid, net in pcb_data.nets.items() if net.name in _un}),
         'failed': len(unescaped),
         'unescaped_nets': unescaped,
         'flagged_escaped_nets': flagged_escaped,
