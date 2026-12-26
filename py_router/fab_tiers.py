@@ -2285,13 +2285,47 @@ def apply_clearance_ceiling(args, tool=''):
     return ceiling
 
 
+def hold_board_min_clearance(args, pcb_path):
+    """Under ``--escalation board``, raise the run's clearance to the clearance
+    minimum the board declares (Board Setup ``rules.min_clearance``, a pad
+    override's cap read past, #1369). A net class may carry less -- KiCad still
+    grades its copper at the minimum, so a run laid at the class breaks the
+    rules the board came with, and the writeback then lowers the minimum to
+    hide it. Any other policy keeps the class or the request, and an explicit
+    ``--clearance-ceiling`` below the minimum is the user's own word."""
+    have = getattr(args, 'clearance', None)
+    if (getattr(args, 'escalation', None) != 'board' or not pcb_path
+            or not isinstance(have, (int, float))):
+        return
+    import json
+    try:
+        with open(os.path.splitext(pcb_path)[0] + '.kicad_pro', encoding='utf-8') as f:
+            rules = json.load(f)['board']['design_settings']['rules']
+        import tool_records
+        least = board_declared_min_clearance(
+            rules.get('min_clearance'), tool_records.effective_namespace(pcb_path))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
+    if not isinstance(least, (int, float)) or least <= have + 1e-9:
+        return
+    ceiling = getattr(args, 'clearance_ceiling', None)
+    if ceiling is not None and ceiling < least:
+        return
+    print(f"  --escalation board: clearance {have:g} mm raised to the board's own "
+          f"minimum {least:g} mm (Board Setup), which KiCad grades every net at")
+    args.clearance = float(least)
+
+
 def set_policy_from_args(args, pcb_path=None):
     """CLI helper: ``set_escalation_policy`` from ``--escalation`` plus the
     board's own ``rules.min_*`` read from the sibling .kicad_pro of
     ``pcb_path`` (stdlib JSON read; no parser). ``--no-fix-drc-settings``
     (``args.no_fix_drc_settings``) means the project writeback will not run:
     see :func:`board_policy_floors`. Call it after ``args.clearance`` is
-    resolved (the run's clearance is the request the floor is capped at)."""
+    resolved (the run's clearance is the request the floor is capped at);
+    under ``--escalation board`` that clearance is first raised to the board's
+    declared minimum (:func:`hold_board_min_clearance`)."""
+    hold_board_min_clearance(args, pcb_path)
     floors = policy_floors_from_args(args, pcb_path)
     policy = getattr(args, 'escalation', None) or DEFAULT_ESCALATION
     writeback = not getattr(args, 'no_fix_drc_settings', False)

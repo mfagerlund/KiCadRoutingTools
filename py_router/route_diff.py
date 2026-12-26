@@ -4261,6 +4261,9 @@ Examples:
     # floors each pair itself: at the clearance (#441, said there), or, for a
     # pair a rule binding its P against its N grades, at that rule (#1293,
     # #1526, #1542). The writeback ignores the gap (#842) anyway.
+    # The board's own clearance minimum first (--escalation board), so the gap
+    # is floored at the clearance the run really holds.
+    __import__('fab_tiers').hold_board_min_clearance(args, args.input_file)
     args._engine_diff_pair_gap = args.diff_pair_gap
     if args.diff_pair_gap is not None and args.clearance and args.diff_pair_gap < args.clearance:
         args.diff_pair_gap = args.clearance

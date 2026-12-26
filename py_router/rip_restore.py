@@ -165,6 +165,24 @@ def _conflict_sweep(pcb_data: PCBData, config: GridRouteConfig,
         gy = np.maximum(np.maximum(bloy - hiy, loy - bhiy), 0.0)
         return gx * gx + gy * gy
 
+    # The board's copper-to-hole rules (a .kicad_dru's, or Board Setup's minimum
+    # under --escalation board): KiCad measures them from the DRILL, so a pair
+    # whose rings clear can still break one.
+    hr = getattr(config, 'hole_rules', None)
+    hole_most = 0.0
+    if hr is not None:
+        from geometry_utils import via_copper_layers
+        hole_most = max((mn for _r, _ast, mn in hr.walk), default=0.0)
+
+    def hole_need(v, half, layers, kind):
+        """The distance other copper reaching `half` on `layers` needs from the
+        centre of via `v` to keep the rules from its hole; 0 with none."""
+        if hr is None or not v.drill:
+            return 0.0
+        on = via_copper_layers(v, hr.dr.copper_layers)
+        got = [x for x in (hr.via_value(v, l, kind) for l in layers if l in on) if x is not None]
+        return v.drill / 2 + max(got) + half if got else 0.0
+
     owners: set = set()
     for cand in segments:
         c_clr_half = cand.width / 2
@@ -191,14 +209,15 @@ def _conflict_sweep(pcb_data: PCBData, config: GridRouteConfig,
         near_v = ()
         if v_nets:
             most = max(clr(_pair_clr, cand.net_id, n, cand.layer) for n in v_nets)
-            reach = c_clr_half + v_r + most + slack
+            reach = np.maximum(c_clr_half + v_r + most, c_clr_half + v_d + hole_most) + slack
             near_v = np.flatnonzero(~v_own & (box_gap2(c_lox, c_loy, c_hix, c_hiy, vx, vy, vx, vy)
                                               < reach * reach)).tolist()
         for k in near_v:
             v = board_vias[k]
             if v.net_id in own_ids or v.net_id in owners:
                 continue
-            need = c_clr_half + v.size / 2 + clr(_pair_clr, cand.net_id, v.net_id, cand.layer)
+            need = max(c_clr_half + v.size / 2 + clr(_pair_clr, cand.net_id, v.net_id, cand.layer),
+                       hole_need(v, c_clr_half, (cand.layer,), 'track'))
             if any(math.hypot(px - v.x, py - v.y) < need - tol
                    for px, py in _seg_points(cand)) and not held(cand, v):
                 owners.add(v.net_id)
@@ -218,7 +237,10 @@ def _conflict_sweep(pcb_data: PCBData, config: GridRouteConfig,
         near_v = ()
         if v_nets:
             most = max(clr(_pair_clr, cv.net_id, n) for n in v_nets)
-            reach = np.maximum(cv.size / 2 + v_r + most, (cv.drill or 0.0) / 2 + v_d + h2h) + slack
+            reach = np.maximum(cv.size / 2 + v_r + most, (cv.drill or 0.0) / 2 + v_d + h2h)
+            if hr is not None:
+                reach = np.maximum(reach, hole_most + np.maximum(cv.size / 2 + v_d, (cv.drill or 0.0) / 2 + v_r))
+            reach = reach + slack
             near_v = np.flatnonzero(~v_own & (box_gap2(cv.x, cv.y, cv.x, cv.y, vx, vy, vx, vy)
                                               < reach * reach)).tolist()
         for k in near_v:
@@ -226,6 +248,10 @@ def _conflict_sweep(pcb_data: PCBData, config: GridRouteConfig,
             if v.net_id in own_ids or v.net_id in owners:
                 continue
             need = cv.size / 2 + v.size / 2 + clr(_pair_clr, cv.net_id, v.net_id)
+            if hr is not None:
+                need = max(need,
+                           hole_need(v, cv.size / 2, via_copper_layers(cv, hr.dr.copper_layers), 'via'),
+                           hole_need(cv, v.size / 2, via_copper_layers(v, hr.dr.copper_layers), 'via'))
             if h2h > 0 and cv.drill > 0 and v.drill > 0 \
                     and not (id(cv) in inp_ids and id(v) in inp_ids):
                 need = max(need, cv.drill / 2 + v.drill / 2 + h2h)
@@ -236,14 +262,15 @@ def _conflict_sweep(pcb_data: PCBData, config: GridRouteConfig,
         near_s = ()
         if s_pairs:
             most = max(clr(_pair_clr, cv.net_id, n, layer) for n, layer in s_pairs)
-            reach = cv.size / 2 + s_hw + most + slack
+            reach = max(cv.size / 2 + most, (cv.drill or 0.0) / 2 + hole_most) + s_hw + slack
             near_s = np.flatnonzero(~s_own & (box_gap2(cv.x, cv.y, cv.x, cv.y, s_lox, s_loy, s_hix, s_hiy)
                                               < reach * reach)).tolist()
         for k in near_s:
             s = board_segs[k]
             if s.net_id in owners:
                 continue
-            need = cv.size / 2 + s.width / 2 + clr(_pair_clr, cv.net_id, s.net_id, s.layer)
+            need = max(cv.size / 2 + s.width / 2 + clr(_pair_clr, cv.net_id, s.net_id, s.layer),
+                       hole_need(cv, s.width / 2, (s.layer,), 'track'))
             if point_to_segment_distance(cv.x, cv.y, s.start_x, s.start_y,
                                          s.end_x, s.end_y) < need - tol and not held(cv, s):
                 owners.add(s.net_id)

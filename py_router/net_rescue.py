@@ -118,6 +118,44 @@ def _seg_seg_d(x1, y1, x2, y2, u1, v1, u2, v2):
                _pt_seg_d(x2, y2, u1, v1, u2, v2))
 
 
+def _hole_rule_clear(config, x1, y1, x2, y2, half: float, vias, pads,
+                     net_id: int, layers, kind: str) -> bool:
+    """Whether new copper -- the segment widened by `half`, a via's ring where
+    its ends meet -- keeps the board's copper-to-hole rules (`hole_rules`: the
+    .kicad_dru's, or Board Setup's minimum under --escalation board) from the
+    HOLES of the vias and pads of other nets on `layers`. True with no such
+    rule. KiCad measures from the drill, so clearing the ring at the copper
+    clearance does not answer it, and an unplated hole has no ring at all."""
+    hr = getattr(config, 'hole_rules', None)
+    if hr is None:
+        return True
+    from geometry_utils import via_copper_layers
+    from kicad_parser import pad_drill_capsule
+
+    def worst(vals):
+        return max((v for v in vals if v is not None), default=None)
+    for v in vias:
+        if v.net_id == net_id or not (v.drill or 0.0):
+            continue
+        on = via_copper_layers(v, hr.dr.copper_layers)
+        need = worst(hr.via_value(v, l, kind) for l in layers if l in on)
+        if need is not None and (_pt_seg_d(v.x, v.y, x1, y1, x2, y2)
+                                 < v.drill / 2.0 + half + need - 1e-6):
+            return False
+    for p in pads:
+        if not (getattr(p, 'drill', 0) or 0.0) or (
+                p.net_id == net_id and p.pad_type != 'np_thru_hole'):
+            continue
+        need = worst(hr.pad_value(p, l, kind) for l in layers)
+        if need is None:
+            continue
+        a, b, r = pad_drill_capsule(p)
+        if (_seg_seg_d(x1, y1, x2, y2, a[0], a[1], b[0], b[1])
+                < r + half + need - 1e-6):
+            return False
+    return True
+
+
 def _leg_clear(pcb_data: "PCBData", pts: List[Tuple[float, float]],
                layer: str, width: float, clearance: float,
                net_id: int, config=None) -> bool:
@@ -176,6 +214,11 @@ def _leg_clear(pcb_data: "PCBData", pts: List[Tuple[float, float]],
             if _pt_seg_d(v.x, v.y, x1, y1, x2, y2) \
                     < v.size / 2.0 + hw + _cu_c(v.net_id, 'layer') - 1e-6:
                 return False
+        if config is not None and not _hole_rule_clear(
+                config, x1, y1, x2, y2, hw, pcb_data.vias,
+                (p for fp in pcb_data.footprints.values() for p in fp.pads),
+                net_id, (layer,), 'track'):
+            return False
     return True
 
 
@@ -189,17 +232,26 @@ def _via_site_clear(pcb_data: "PCBData", x: float, y: float, config,
     at the clearance check_drc grades the pair at (#1136): the stack
     against a via, the track's layer against a track, the copper the two
     share against a pad; `config.clearance` on a board that declares no
-    class and no .kicad_dru rule."""
+    class and no .kicad_dru rule. The board's copper-to-hole rules
+    (`config.hole_rules`) hold both ways: this via's ring off the other
+    holes, and other copper off this via's hole (`via_hole_extra`)."""
     vr = (getattr(config, 'via_size', 0.6) or 0.6) / 2.0
     vd = (getattr(config, 'via_drill', 0.3) or 0.3) / 2.0
     h2h = getattr(config, 'hole_to_hole_clearance', 0.2) or 0.2
     clr = config.clearance
     _inert = config.pair_clearance_inert()
+    _hr = getattr(config, 'hole_rules', None)
+    if _hr is not None and not _hole_rule_clear(
+            config, x, y, x, y, vr, (),
+            (p for fp in pcb_data.footprints.values() for p in fp.pads),
+            net_id, _hr.new_via_layers, 'via'):
+        return False
     for v in pcb_data.vias:
         d = math.hypot(x - v.x, y - v.y)
         if v.net_id != net_id:
-            if d < vr + v.size / 2.0 + config.pair_clearance(
-                    net_id, v.net_id, kind='stack'):
+            _c = config.pair_clearance(net_id, v.net_id, kind='stack')
+            if d < vr + v.size / 2.0 + _c + config.via_hole_extra(_c, v) - (
+                    1e-6 if _hr is not None else 0.0):
                 return False
         # #671: the DRILL check is NOT net-aware. Copper clearance is exempt
         # between same-net items -- two barrels of one net may touch -- but a
@@ -225,9 +277,10 @@ def _via_site_clear(pcb_data: "PCBData", x: float, y: float, config,
                 continue
             dx = max(abs(x - p.global_x) - p.size_x / 2.0, 0.0)
             dy = max(abs(y - p.global_y) - p.size_y / 2.0, 0.0)
-            if math.hypot(dx, dy) < vr + (
-                    clr if _inert else
-                    config.pad_pair_clearance_before_override(p, net_id)):
+            _c = (clr if _inert else
+                  config.pad_pair_clearance_before_override(p, net_id))
+            if math.hypot(dx, dy) < vr + _c + config.via_hole_extra(_c, pad=p) - (
+                    1e-6 if _hr is not None else 0.0):
                 return False
     for s in pcb_data.segments:
         if s.net_id == net_id:
@@ -239,8 +292,9 @@ def _via_site_clear(pcb_data: "PCBData", x: float, y: float, config,
                            + (y - s.start_y) * vy) / L2))
         d = math.hypot(x - (s.start_x + t * vx),
                        y - (s.start_y + t * vy))
-        if d < vr + s.width / 2.0 + config.pair_clearance(
-                net_id, s.net_id, s.layer):
+        _c = config.pair_clearance(net_id, s.net_id, s.layer)
+        if d < vr + s.width / 2.0 + _c + config.via_hole_extra(_c) - (
+                1e-6 if _hr is not None else 0.0):
             return False
     return True
 
