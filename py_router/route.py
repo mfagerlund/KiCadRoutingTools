@@ -1983,8 +1983,8 @@ def _shove_escape_stage(output_file, config, project_from=None,
 
         def _singly(bd, won, todo):
             """Join the jobs `todo` onto the board bd one at a time, each
-            judged alone and taken back when it fails: (nets closed, line) of
-            the last board kept, None when none was."""
+            judged alone and taken back when it fails: (nets closed, line,
+            pads joined) of the last board kept, None when none was."""
             got_any, none = None, 0
             won = dict(won)
             for job in todo:
@@ -2013,7 +2013,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
                           f"({'; '.join(got[0][:6])})")
                     continue
                 os.replace(tmp, output_file)
-                won, got_any = trial, (got[3], got[4])
+                won, got_any = trial, (got[3], got[4], len(trial))
             return got_any
 
         def _was():
@@ -2107,7 +2107,27 @@ def _shove_escape_stage(output_file, config, project_from=None,
                     one = _singly(*kept, gated + [j for j in last
                                                   if j not in noway])
                     if one is not None:
-                        closed, line = one
+                        closed, line = one[:2]
+                elif best > len(stuck):
+                    # Pads an order can still help, and no order did: each on
+                    # its own from the board as it was. Judged one at a time
+                    # a join may cut a pour, which is mended before the next.
+                    print(f"  Shove escape: {best} pad(s) left open; from the "
+                          f"start, one by one")
+                    held_, n_ = tmp[:-len('.kicad_pcb')] + '.held.kicad_pcb', \
+                        len(kept[1])
+                    _stage_lap_board(output_file, held_)
+                    bd = _sh.Board(pcb, rules, fills, hold)
+                    bd.avoid = avoid
+                    bd.paths, bd.fixed_maps, bd.reach = known
+                    one = _singly(bd, {}, [j for j in jobs if j not in stuck])
+                    if one is not None and one[2] > n_:
+                        closed, line = one[:2]
+                    else:
+                        print("  Shove escape: no more joined that way, not "
+                              "taken")
+                        if one is not None:
+                            os.replace(held_, output_file)
                 print(f"  Shove escape: kept -- {line}, "
                       f"{_time.time() - t0:.1f} s")
                 return closed

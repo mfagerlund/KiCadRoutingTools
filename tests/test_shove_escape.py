@@ -46,7 +46,10 @@ Rows:
  19. a board that sets one track width on F.Cu and another on B.Cu, minimum and
      maximum, either one the wider, under fine and coarse rules: every new
      track has the width of its layer.
-  In rows 2, 3, 11 to 15, 18 and 19 kicad-cli's own DRC under the board's project finds nothing
+ 20. the groups of joined copper, kept up to date, are those counted anew.
+ 21. pads every order leaves open are joined one by one from the start; where
+    that joins no more, the board the orders kept stays.
+  In rows 2, 3, 11 to 15, 18, 19 and 21 kicad-cli's own DRC under the board's project finds nothing
   open and nothing wrong (skipped, said so, where there is no kicad-cli).
 
     python3 tests/test_shove_escape.py [row number ...]
@@ -506,8 +509,8 @@ def row11_order(tmp):
         try:
             for tag, verdicts, want, rounds in (
                     ('first result refused: no other order', [new], 0, 0),
-                    ('better order refused: the first stays', [fine, new],
-                     1, 1),
+                    ('better order refused: the first stays',
+                     [fine, new, fine], 1, 1),    # (last: A one by one)
                     ('better order fails: the first stays', [fine, OSError],
                      1, 1),
                     ('better order passes: taken', [fine, fine], 2, 1)):
@@ -809,13 +812,54 @@ def row20_groups(_tmp):
     check(len(sizes) > 3, f'20 random nets, {min(sizes)}-{max(sizes)} groups')
 
 
+def row21_from_the_start(tmp):
+    """Two orders leave one pad open each; one by one from the start joins
+    both, or joins no more than the orders did."""
+    print('21. one by one after the orders')
+    import shove_escape as sh
+    real = sh.close
+    try:
+        for tag, r in (('fine', FINE), ('coarse', COARSE)):
+            for boards, want in ((2, 2), (9, 1)):
+                seen = []        # the boards the orders and the retry built
+
+                def close(bd, net, pads, name=str, **kw):
+                    if not any(b is bd for b in seen):
+                        seen.append(bd)
+                    other = {'A': 'C', 'C': 'A'}.get(name(net))
+                    if len(seen) <= boards and other in {
+                            name(s.net) for s in bd.segs}:
+                        return False
+                    return real(bd, net, pads, name, **kw)
+                sh.close = close
+                n, log, same, path = _stage(tmp, r=r, twice=True)
+                check(n == want and not same and len(seen) == 3
+                      and 'from the start, one by one' in log
+                      and ('no more joined that way' in log) == (want == 1)
+                      and f'{want} pad(s) joined' in log.split('kept --')[-1]
+                      and not _left(tmp),
+                      f'{tag}: {want} joined ({n}, {log.strip()[-200:]})')
+                nets = {s[0] for s in _copper(path)[0]} & {'A', 'C'}
+                check(nets == ({'A', 'C'} if want == 2 else {'A'}),
+                      f'{tag}: the board holds {sorted(nets)}')
+                got = _referee(path)
+                if got is None:
+                    print(f'SKIP {tag}: no kicad-cli')
+                else:
+                    check(got == (2 - want, []),
+                          f'{tag}: kicad-cli DRC (open, errors) {got}')
+    finally:
+        sh.close = real
+
+
 def main():
     rows = (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
                 row9_files, row10_settle, row11_order,
                 row12_exit_lane, row13_wide_track, row14_cut_pour,
                 row15_moved_pour, row16_weld, row17_loose, row18_again,
-                row19_width_per_layer, row20_groups)
+                row19_width_per_layer, row20_groups,
+                row21_from_the_start)
     want = set(sys.argv[1:])            # row numbers; none = all
     for n, row in enumerate(rows, 1):
         if not want or str(n) in want:
