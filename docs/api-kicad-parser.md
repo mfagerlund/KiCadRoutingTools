@@ -107,16 +107,15 @@ The live board's tracks, arc pieces and vias are read by ONE extractor,
 type and protection spec included), and its copper GRAPHICS (#337 board
 drawings, #908 footprint copper) by ONE emitter,
 `pcbnew_graphic_copper(board, live_fps, live_keys, get_layer_name, to_mm)`,
-with the footprints and their keys from `pcbnew_live_footprints(board)`. A
-caller that keeps one `PCBData` across edits of the live board (the GUI dialog
-does, step to step) refreshes it with `resync_live_copper(pcb, board)` -- the
-board's tracks, vias and copper graphics through those two, so a footprint
-moved in the session carries its copper art, every memo derived from the old
-copper dropped -- and then, once pads and zones are current,
-`resolve_live_sense_branches(pcb, board)`, which re-reads the board's
-`sense:<REF>.<PAD>` groups (#1279). Building copper objects by hand loses
-what the extractor carries: the GUI's re-sync once did, and every step after
-the first ran with no KiCad lock, no uuid and no arc copper.
+with the footprints and their keys from `pcbnew_live_footprints(board)`.
+
+A caller that keeps one `PCBData` across edits of the live board (the GUI
+dialog does, step to step) reads the board again with
+`refresh_from_board(pcb, board)`: the object stays the same, every field
+becomes what a fresh build gives (parts moved, turned or flipped, tracks laid,
+pours drawn, `sense:` groups), and everything cached on the old state goes.
+Do not refresh one field by hand: each field that once was, was stale or
+incomplete in some way.
 
 ## PCBData
 

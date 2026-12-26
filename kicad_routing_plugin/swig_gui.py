@@ -286,82 +286,21 @@ class RoutingDialog(wx.Dialog):
         wx.CallAfter(self._deferred_init)
 
     def _sync_pcb_data_from_board(self):
-        """Sync pcb_data's copper, zones, footprints, paste openings and
-        `sense:` branches from pcbnew's in-memory board.
-
-        This is necessary because pcb_data is parsed from the file on disk,
-        but tracks added during previous routing sessions only exist in pcbnew's
-        memory until the file is saved.
-
-        The tracks and vias are read by the extractor build_pcb_data_from_board
-        uses (kicad_parser.resync_live_copper, #1279), so a step after the
-        first sees what a fresh build sees -- KiCad locks (#521), uuids, arc
-        pieces, via types -- and the `sense:` groups are re-resolved against
-        that copper once pads and zones are current.
+        """Read the live board again, whole, into pcb_data
+        (kicad_parser.refresh_from_board): the tracks laid, the parts moved,
+        turned or flipped and the pours drawn since it was last read are only
+        in pcbnew's memory until the user saves.
         """
-        # Clear connectivity cache since board state is changing
-        self._connectivity_cache = {}
-
+        self._connectivity_cache = {}         # (what was joined is asked anew)
         try:
             import pcbnew
-            from kicad_parser import (pcbnew_layer_maps, resync_live_copper,
-                                      resync_live_paste_apertures,
-                                      resolve_live_sense_branches)
-
+            from kicad_parser import refresh_from_board
             board = pcbnew.GetBoard()
-            if board is None:
-                return
+            if board is not None:
+                refresh_from_board(self.pcb_data, board)
         except Exception as e:
-            print(f"Warning: Could not sync from board: {e}")
-            return
-
-        try:
-            # Replace pcb_data segments and vias with what's in pcbnew
-            resync_live_copper(self.pcb_data, board)
-
-            # Also sync zones - the connectivity check uses pcb_data.zones to
-            # determine which nets are connected via copper pours. Without
-            # this, a freshly-created plane is invisible to "hide connected"
-            # until the GUI reopens. Layers are named as a fresh build names
-            # them (#1279).
-            try:
-                from kicad_parser import _extract_zones_from_pcbnew
-                self.pcb_data.zones = _extract_zones_from_pcbnew(
-                    board, pcbnew.ToMM, pcbnew_layer_maps(board)[2])
-            except Exception as e:
-                print(f"Warning: Error syncing zones from board: {e}")
-
-            # Sync FOOTPRINT and PAD positions too (#362) so a later route step
-            # sees caps where optimize_caps actually moved them, not their
-            # load-time positions. See gui_utils.sync_footprint_positions_from_board.
-            try:
-                from .gui_utils import sync_footprint_positions_from_board
-                sync_footprint_positions_from_board(board, self.pcb_data)
-            except Exception as e:
-                print(f"Warning: Error syncing footprint positions from board: {e}")
-
-            # #962: the paste openings follow the parts just synced, or the
-            # via-in-paste keep-out and Type VII stamping read them where a
-            # moved part used to be.
-            try:
-                resync_live_paste_apertures(self.pcb_data, board)
-            except Exception as e:
-                print(f"Warning: Error syncing paste openings from board "
-                      f"({type(e).__name__}: {e}); via-in-paste checks (#962) "
-                      f"read the openings as they were")
-
-            # #1279: the board's `sense:` groups, against the copper, pads and
-            # zones just read -- a group drawn or edited in this session
-            # counts at the next step.
-            try:
-                resolve_live_sense_branches(self.pcb_data, board)
-            except Exception as e:
-                print(f"Warning: Error resolving sense: groups from board "
-                      f"({type(e).__name__}: {e}); sense branches (#1279) are "
-                      f"not protected this step")
-                self.pcb_data.sense_branches = []
-        except Exception as e:
-            print(f"Warning: Error syncing tracks from board: {e}")
+            print(f"Warning: the board could not be read again "
+                  f"({type(e).__name__}: {e}); this step works on it as last read")
 
     def _create_ui(self):
         """Create the dialog UI with tabs for Configure, Advanced, and Log."""
