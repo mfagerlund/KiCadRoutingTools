@@ -3340,7 +3340,6 @@ def _art_terminals_scoped(fn):
     return wrapper
 
 
-@_art_terminals_scoped
 def _warn_mixed_route_groups(pcb_data, input_file, routed_ids) -> List[int]:
     """WARN when this call routes nets of two or more groups a pairwise
     .kicad_dru clearance rule keeps apart (kicad_dru.scoped_route_groups):
@@ -3390,6 +3389,7 @@ def _drop_widening_rip_candidates(config, pcb_data, routed_ids, candidates,
 
 
 @a_run
+@_art_terminals_scoped
 def batch_route(input_file: str, output_file: str, net_names: List[str],
                 layers: List[str] = None,
                 # #530: cap every auto-read net class at this clearance (the
