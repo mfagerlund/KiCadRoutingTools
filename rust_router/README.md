@@ -5,11 +5,11 @@ The compiled half of KiCad Routing Tools: the Python extension module
 searches and obstacle map, the placer's per-move kernels, and the grid searches
 of the `awx/` whole-route bus router. The rest is Python that calls in here.
 
-**Current Version: 0.24.19** (the crate version in `Cargo.toml`)
+**Current Version: 0.25.0** (the crate version in `Cargo.toml`)
 
 > **Release note:** the newest published release is
-> [v0.24.19](https://github.com/drandyhaas/KiCadRoutingTools/releases/tag/v0.24.19)
-> (2026-12-20), and its binaries are crate 0.24.19 (the tiled proximity grid and the 4-ary open set: the same routes, found faster).
+> [v0.25.0](https://github.com/drandyhaas/KiCadRoutingTools/releases/tag/v0.25.0)
+> (2026-12-25), and its binaries are crate 0.25.0 (the search behind the joint plan and two loops of the bus step: the same copper, sooner).
 >
 > A release's binaries are built from the crate at its tag, and `/VERSION` can
 > lead `Cargo.toml` (a Python-only release bumps only `/VERSION`), so a release
@@ -17,6 +17,7 @@ of the `awx/` whole-route bus router. The rest is Python that calls in here.
 >
 > | Release | Crate binaries |
 > |---|---|
+> | v0.25.0 | 0.25.0 |
 > | v0.24.19 | 0.24.19 |
 > | v0.24.18 | 0.24.18 |
 > | v0.24.5 | 0.24.5 |
@@ -105,14 +106,14 @@ shadow this one, and checks the import. Use it rather than running cargo by hand
 ### Prerequisites
 
 **Windows:**
-1. Install Rust from https://rustup.rs/
+1. Install Rust from https://rustup.rs/ (1.85 or newer)
 2. Install Visual Studio Build Tools:
    - Download from: https://visualstudio.microsoft.com/visual-cpp-build-tools/
    - Run the installer and select **"Desktop development with C++"** workload
    - This installs the MSVC compiler and linker required by Rust
 
 **Linux/macOS:**
-1. Install Rust from https://rustup.rs/
+1. Install Rust from https://rustup.rs/ (1.85 or newer)
 2. Ensure you have a C compiler (gcc/clang) installed
 
 ## Releases (maintainers)
@@ -424,6 +425,21 @@ Python search's. `whole_snap` searches in Python when the loaded binary lacks
 them. The parameters are described at the top of `src/lane_search.rs` and
 `src/pair_search.rs`.
 
+### settle_rows, walk_pairs
+
+```python
+settle_rows(d, t, go, at, e=None)            # d settled in place
+walk_pairs(d, p, ok, side, turns, shut)      # d settled in place
+```
+
+The inner loops of the bus step's search for a group's ends, asked through
+`awx/ends_kernels.py`: a lane's prices settled along the straight runs of a
+lattice (`awx/one_search.py`, `Side._relax`) and those of a pair's two legs side
+by side (`awx/one_pairs.py`, `Walk.walked`). They take the same sums and minima
+in the same order as the numpy there, which answers where the loaded module
+lacks them. The arguments are described in `src/ends_kernels.rs`; arrays that do
+not fit one another are refused.
+
 ## Architecture
 
 ### Source Files
@@ -440,8 +456,10 @@ src/
 ├── placement_kernels.rs  # the placer's per-move kernels
 ├── lane_search.rs        # awx whole-route snap: a single lane's grid search
 ├── pair_search.rs        # awx whole-route snap: a pair's grid search
+├── plan_search.rs        # the routes planned together: one net's way through the plan's tables
 ├── cage.rs               # awx bus step: the cage tests of its walled grade, near and far
-└── lattice_route.rs      # awx lattice ends: an array's live state, a lane's way out, the other balls' plan
+├── lattice_route.rs      # awx lattice ends: an array's live state, a lane's way out, the other balls' plan
+└── ends_kernels.rs       # awx ends: a lane's prices settled on a lattice, a pair's two legs walked side by side
 ```
 
 ### Key Components
@@ -458,13 +476,25 @@ src/
 
 ## Version History
 
-### Since the 0.24.19 binaries (the crate's number unchanged)
+### 0.25.0 (2026-12-25)
 
+Built on the pyo3 and numpy crates 0.30 (from 0.23). numpy 0.23 declares one C
+function as returning a structure of no size by value, and Rust 1.101 stops with
+an internal error on that for Windows; from 0.29 on that structure has a size.
+Python 3.9 and newer load the module as before; building it needs Rust 1.85.
+
+- **`plan_search`: the ground read a tile at a time, the queue in bands** (`plan_search.rs`,
+  `py_router/plan_together.py`). The same cells taken out in the same order and the same way found, some three times as
+  fast: a cell's tables are read once into a byte, a cell is reached by adding a step, a later band of the queue waits
+  unsorted, and a neighbour or a via that cannot gain is not asked. What is dear to a net -- the room of wide nets, a
+  width's own ground, two sizes of via -- is handed over as tables and read on the way (`room`, `tight`, `small`). The
+  search as written stays in the file, for what the fast one does not take on.
+- **`settle_rows`, `walk_pairs`: the inner loops of the bus step's search for the ends** (`ends_kernels.rs`, asked
+  through `awx/ends_kernels.py`): a lane's prices settled along the straight runs of a lattice, and those of a pair's
+  two legs walked side by side. The same sums in the same order as the numpy they stand in for, so the same ends to the
+  last bit; the numpy stays, and answers where a module lacks them.
 - **`EndsKernel`, `EndsNbhd`, `PrepHits` and `prep_hypot` are gone** (`ends_kernel.rs`, `ends_nbhd.rs`,
-  `prep_geom.rs`): the bus step's older ends models called them, and no Python calls them any more. The version stays
-  0.24.19 on purpose, so nobody has to build or download anything: the published 0.24.19 binaries still carry the
-  four and work with this Python, and a binary built from here works with every Python that does not run those older
-  models. The number moves with the next change of what the crate does.
+  `prep_geom.rs`): the bus step's older ends models called them, and no Python calls them any more.
 
 ### 0.24.19 (2026-12-17)
 

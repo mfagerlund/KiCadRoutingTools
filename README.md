@@ -62,9 +62,10 @@ an issue for whatever breaks — see [Contributing](#contributing).
 Fast, grid-based A\* routing with a native Rust core (~10× faster than pure Python): octilinear (H/V/45°) multi-layer routing with automatic vias, and batch routing with incremental obstacle caching. Highlights below link to the full deep-dive docs.
 
 **Core routing**
+- [All nets of a run planned together](docs/configuration.md#planning-the-nets-together) before one is laid: each finds its way with the others' in view, and where two want the same ground they settle which goes under
 - Rust-accelerated A\* pathfinding, multi-layer with automatic via insertion
-- [Rip-up and reroute](docs/rip-up-reroute.md) — progressive N+1 blocker analysis, ripped-corridor avoidance
-- [Net ordering strategies](docs/net-ordering.md) — MPS (crossing-aware), inside-out, original, or bus-first, with MPS layer swaps
+- [Rip-up and reroute](docs/rip-up-reroute.md) for the nets the plan leaves — progressive N+1 blocker analysis, ripped-corridor avoidance
+- [Net ordering strategies](docs/net-ordering.md) — MPS (crossing-aware), inside-out or original, with MPS layer swaps
 - Stub layer switching, vertical track alignment, turn-cost straightening
 - Board-edge (Edge.Cuts arcs/cutouts), keep-out rule areas, and auto BGA exclusion zones — see [Configuration](docs/configuration.md)
 - Direction-aware stub / BGA / track [proximity penalties](docs/configuration.md)
@@ -775,7 +776,7 @@ The [documentation index](docs/README.md) is organised by task (install, route, 
 | [Net Ordering](docs/net-ordering.md) | MPS algorithm, inside-out ordering, strategy comparison |
 | [Rip-Up and Reroute](docs/rip-up-reroute.md) | Blocking analysis, progressive N+1 escalation, reroute loop |
 | [Length Matching](docs/length-matching.md) | Trombone meanders, via barrel lengths, DDR auto-grouping, time matching |
-| [Bus Routing](docs/bus-routing.md) | Bus detection and filter, corridor planning, middle-out ordering, corridor attraction; the topo bus step |
+| [Bus Routing](docs/bus-routing.md) | The topo bus step: which nets are a bus, how it is planned and laid, what it hands on, the Bus tab |
 | [Guide Corridor](docs/configuration.md#guide-corridor-options-preferred-route) | User-layer guide paths, waypoints, best-effort following |
 | [Power/Ground Planes](docs/route-plane.md) | Copper zones with automatic via placement |
 | [Utilities](docs/utilities.md) | Every checker (DRC, connectivity, completion, hygiene, pads), the fanout generators, placement tools, renderers, the DRC-settings fixer |
@@ -1006,7 +1007,6 @@ One-line summaries below (all of these modules live in `py_router/`); the
 | `net_ordering.py` | MPS, inside-out, and original net ordering strategies |
 | `net_queries.py` | Net queries (diff pair detection, MPS ordering, power net detection, chip pad positions) |
 | `connectivity.py` | Stub endpoints, connected groups, multi-point net detection, MST edges |
-| `bus_detection.py` / `bus_corridor.py` | Bus groups of nets with clustered endpoints, and one planned centerline per bus (`--bus`) |
 | `diff_xnet.py` | AC-coupled differential pairs (XNets) through series caps (#196) |
 
 Key functions in `net_queries.py`:
@@ -1137,7 +1137,7 @@ The shared option groups — geometry, power-net widths, algorithm/strategy, pro
 - Pillow (optional, `pip3 install Pillow`; 10.1+ for full-size caption fonts) - board renders and the placement preview; without it only rendering is off
 - `python3 -m pip install -r requirements.txt` installs the Python dependencies
   into the selected CLI interpreter.
-- Rust toolchain — only needed if you build the router from source (`python3 build_router.py --from-source`); not required when using the prebuilt binary
+- Rust toolchain, 1.85 or newer — only needed if you build the router from source (`python3 build_router.py --from-source`); not required when using the prebuilt binary
 
 ## Limitations
 
