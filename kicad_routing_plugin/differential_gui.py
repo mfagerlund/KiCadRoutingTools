@@ -1479,6 +1479,13 @@ class DifferentialTab(wx.Panel):
         from .gui_utils import refill_all_zones
         refill_all_zones(board)
 
+        cfg = getattr(self, "_diff_drc_config", None)
+        # Teardrops, if the shared "Add teardrops" checkbox is on: the engine
+        # sets them in the file it writes, and here it writes none.
+        if cfg and cfg.get('add_teardrops'):
+            from .gui_utils import apply_teardrops_to_board
+            apply_teardrops_to_board(board)
+
         # Make the live board's DRC constraints consistent with what we just
         # routed to (issue #160), the GUI counterpart of the CLI route_diff's
         # fix_kicad_drc_settings auto-fix: loosen the Board Setup floors + Default
@@ -1486,7 +1493,6 @@ class DifferentialTab(wx.Panel):
         # API, so the user's manual DRC only flags genuine problems. Best-effort
         # and guarded -- never block applying the routes. The user's next save
         # persists it (mark the board modified).
-        cfg = getattr(self, "_diff_drc_config", None)
         if tracks_added > 0 and cfg and cfg.get('fix_drc_settings', True):
             try:
                 from fix_kicad_drc_settings import (compute_targets, live_min_clearance, severity_plan,

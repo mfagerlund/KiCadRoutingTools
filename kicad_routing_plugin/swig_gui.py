@@ -4608,6 +4608,13 @@ class RoutingDialog(wx.Dialog):
             except Exception as e:
                 print(f"(plane-finalize oracle skipped: {e})")
 
+        # Teardrops, if the "Add teardrops" checkbox is on: the engine sets
+        # them in the file it writes, and here it writes none. After every via
+        # of this step, the oracle's included.
+        if config.get('add_teardrops'):
+            from .gui_utils import apply_teardrops_to_board
+            apply_teardrops_to_board(board)
+
         # Make the live board's DRC constraints consistent with what we just
         # routed to (issue #160), the GUI counterpart of the CLI's
         # fix_kicad_drc_settings: loosen the Board Setup floors + Default net

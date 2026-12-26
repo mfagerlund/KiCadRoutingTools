@@ -767,9 +767,9 @@ def apply_teardrops_to_board(board):
 
     GUI counterpart of the writers' `add_teardrops_to_pads` /
     `add_teardrops_to_vias`: the CLI applies teardrops to the output FILE, while
-    the GUI applies copper straight into pcbnew, so without this the "Add
-    teardrops" checkbox did nothing on the tabs that apply in memory (fanout, and
-    the planes tabs, whose config key was read but never supplied).
+    the GUI applies copper straight into pcbnew, so the "Add teardrops" checkbox
+    does nothing on a tab whose apply does not call this (the Route,
+    Differential, Fanout and Planes tabs do).
 
     Matches the writers' scope -- all pads and all vias, not just the ones this
     run added -- so the two fronts produce the same board. Best-effort; returns
