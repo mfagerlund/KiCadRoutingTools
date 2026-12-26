@@ -1224,9 +1224,13 @@ def _net_excess(fnid, net_clearances, track_clearances, base_clearance):
     rebuilds the table instead of returning the old one."""
     _nc = net_clearances or {}
     _tc = track_clearances or {}
-    if fnid.size == 0 or int(fnid.min()) < 0:
-        return np.array([max(0.0, max(_nc.get(int(f), base_clearance), _tc.get(int(f), 0.0)) - base_clearance)
-                         for f in fnid], dtype=float)
+    if fnid.size == 0:
+        return np.zeros(0, dtype=float)
+    if int(fnid.min()) < 0:     # a negative id has no table row: its own value, and the table for the rest
+        out = _net_excess(np.maximum(fnid, 0), net_clearances, track_clearances, base_clearance)
+        for f in np.unique(fnid[fnid < 0]).tolist():
+            out[fnid == f] = max(0.0, max(_nc.get(f, base_clearance), _tc.get(f, 0.0)) - base_clearance)
+        return out
     key = (id(_nc), len(_nc), id(_tc), len(_tc), base_clearance)
     hit = _NET_EXCESS_CACHE.get(key)
     top = int(fnid.max())
@@ -1835,6 +1839,19 @@ def _fab_track_floor(pcb_data) -> float:
 NECK_GRAZE_TOL = 1e-6
 
 
+def _point_on_pad(x, y, pad):
+    """Whether (x, y) lies on `pad`'s copper: ``point_to_pad_distance <= 1e-6``.
+    A pad drawn as a rounded rectangle lies within its half diagonal of its
+    centre, turned or not, so a point farther than that on one axis is off it
+    without the exact test. A pad of custom polygons always gets the test."""
+    from check_drc import point_to_pad_distance
+    if not getattr(pad, 'polygons', None):
+        reach = math.hypot(pad.size_x / 2.0, pad.size_y / 2.0) + 2e-6
+        if abs(x - pad.global_x) > reach or abs(y - pad.global_y) > reach:
+            return False
+    return point_to_pad_distance(x, y, pad) <= 1e-6
+
+
 def _terminal_board_edge_dist(pcb_data, net_id, s, term_pts):
     """Distance from terminal segment `s`'s centreline to the board edge, for
     the terminal neck (#1519); ``inf`` when it does not apply.
@@ -1849,7 +1866,7 @@ def _terminal_board_edge_dist(pcb_data, net_id, s, term_pts):
     own bounds are not an edge.
     """
     from check_drc import (board_edge_geometry, _segment_to_rings_distance,
-                           _point_on_board, point_to_pad_distance)
+                           _point_on_board)
     bi = getattr(pcb_data, 'board_info', None)
     if bi is None:
         return float('inf')
@@ -1861,7 +1878,7 @@ def _terminal_board_edge_dist(pcb_data, net_id, s, term_pts):
         for p in own_pads:
             if ((s.layer in p.layers or '*.Cu' in p.layers)
                     and getattr(p, 'pad_type', '') != 'np_thru_hole'
-                    and point_to_pad_distance(tx, ty, p) <= 1e-6):
+                    and _point_on_pad(tx, ty, p)):
                 return float('inf')
     rings, outer, cutouts = board_edge_geometry(bi, rect_ring=True)
     if not rings:
@@ -1968,7 +1985,7 @@ def _leaving(pcb_data, net_id):
 
 
 @_queries_copper
-def _terminal_room(s, term_pts, pcb_data, net_id, config):
+def _terminal_room(s, term_pts, pcb_data, net_id, config, near=None):
     """The room terminal segment `s` has, for `_neck_terminal_grazes` and the
     forced-link graze test: ``(own_l, d, edge_room, sense_d)``.
 
@@ -1977,7 +1994,10 @@ def _terminal_room(s, term_pts, pcb_data, net_id, config):
     net's own protected sense copper included; `edge_room` the gap past the
     board-edge clearance; `sense_d` the distance to the sense copper and to
     the copper in flight alone (RAW: it joins the short test). A graze is ``max(own_l - (d - w/2),
-    w/2 - edge_room) > 0``."""
+w/2 - edge_room) > 0``.
+
+    With `near`, a half width, `d` is exact only below ``own_l + near`` and
+    otherwise some value at or above it (see `_terminal_short_by`)."""
     # #436: measure against the moving net's own class floor, folding each
     # foreign object's class excess, so a terminal grazing a wider
     # (controlled-impedance) neighbour is held to the pairwise
@@ -1996,12 +2016,13 @@ def _terminal_room(s, term_pts, pcb_data, net_id, config):
     # #498: a .kicad_dru layer rule replaces the pair clearance on s.layer.
     own_l = (config.layer_clearance(s.layer, own)
              if hasattr(config, 'layer_clearance') else own)
-    d = min(_seg_foreign_pad_dist(_leaving(pcb_data, net_id), net_id, s.start_x, s.start_y, s.end_x, s.end_y,
-                                  s.layer, base_clearance=own_l, net_clearances=nc,
-                                  config=config),
-            _seg_foreign_seg_dist(pcb_data, net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.layer,
-                                  net_clearances=nc, base_clearance=own_l,
-                                  config=config))
+    need = None if near is None else own_l + near
+    d = _seg_foreign_pad_dist(_leaving(pcb_data, net_id), net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.layer,
+                              base_clearance=own_l, net_clearances=nc,
+                              config=config, need=need)
+    d = min(d, _seg_foreign_seg_dist(pcb_data, net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.layer,
+                                     net_clearances=nc, base_clearance=own_l,
+                                     config=config, need=None if need is None else min(need, d)))
     # #1279: the net's own protected sense copper is foreign here too,
     # except where the terminal lies on the branch's join pad.
     from sense_branch import terminal_sense_dist
@@ -2017,12 +2038,17 @@ def _terminal_room(s, term_pts, pcb_data, net_id, config):
 
 
 @_queries_copper
-def _terminal_short_by(s, term_pts, pcb_data, net_id, config):
+def _terminal_short_by(s, term_pts, pcb_data, net_id, config, grazes_only=False):
     """(short_by, own_l, d, edge_room, sense_d) of terminal segment `s`, the
     worst over the pieces it ships as (#1843: a track that leaves a tightened
     rule area is split at its edge, and each piece is the item KiCad grades;
     the distance helpers fold the area per piece). One piece, `s` itself,
-    without such an area."""
+    without such an area.
+
+    `grazes_only`: for a caller that reads the rest only when `short_by` is
+    over NECK_GRAZE_TOL. Copper too far away to make `s` graze is then not
+    measured to the digit: every value returned with a graze is the exact
+    one, and without a graze only the sign of `short_by` is meant."""
     area = getattr(config, 'area_clearance', None)
     pieces = [s]
     if area is not None:
@@ -2030,12 +2056,16 @@ def _terminal_short_by(s, term_pts, pcb_data, net_id, config):
         got = split_run_copper(area, [s])
         if got:
             pieces = got[0][1]
+    near = s.width / 2.0 + 1e-4 if grazes_only else None
     worst = None
     for p in pieces:
-        own_l, d, edge_room, sense_d = _terminal_room(p, term_pts, pcb_data, net_id, config)
+        own_l, d, edge_room, sense_d = _terminal_room(p, term_pts, pcb_data, net_id, config, near)
         short_by = max(own_l - (d - s.width / 2.0), s.width / 2.0 - edge_room)
         if worst is None or short_by > worst[0]:
             worst = (short_by, own_l, d, edge_room, sense_d)
+    if near is not None and worst[0] > NECK_GRAZE_TOL and worst[2] >= worst[1] + near:
+        # the board edge grazes, the copper does not: its distance is wanted exact
+        return _terminal_short_by(s, term_pts, pcb_data, net_id, config)
     return worst
 
 
@@ -2056,7 +2086,8 @@ def terminal_graze(segments, term_pts, pcb_data, net_id, config):
     for s in segments:
         if not _touches_terminal(s, term_pts):
             continue
-        short_by = _terminal_short_by(s, term_pts, pcb_data, net_id, config)[0]
+        short_by = _terminal_short_by(s, term_pts, pcb_data, net_id, config,
+                                      grazes_only=True)[0]
         if short_by > NECK_GRAZE_TOL and (worst is None or short_by > worst[0]):
             worst = (short_by, s)
     return worst
@@ -2240,7 +2271,7 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
         # #1843: a terminal in a rule area is held to the area's rule, per
         # piece it ships as (the helpers fold the area)
         short_by, own_l, d, edge_room, _sense_d = _terminal_short_by(
-            s, term_pts, pcb_data, net_id, config)
+            s, term_pts, pcb_data, net_id, config, grazes_only=True)
         # #1159: a graze is an edge gap BELOW the rule. Copper exactly at the
         # rule is legal (the writer emits 1 nm coordinates, so 1 nm is the
         # only tolerance the test needs); the 1e-4 margin belongs to the neck
@@ -2291,6 +2322,7 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
     return necked, hard
 
 
+@_queries_copper
 def _neck_route_terminal_grazes(segments, path, coord, start_original, end_original,
                                 pcb_data, net_id, config):
     """Run _neck_terminal_grazes for a converted multipoint edge/tap, recomputing the
@@ -5790,6 +5822,35 @@ def _keepout_gate(pcb_data):
     return kept[2]
 
 
+# Grid cells the ban memo of one board may hold (a byte each).
+_BAN_MEMO_CELLS = 100_000_000
+
+
+def _track_ban_cells(pcb_data, banned, layer, model, xi, yi):
+    """`banned` (`copper_keepout_gate`'s `track_banned_at`) at the centres of the cells (XI, YI) of a fill MODEL's
+    grid. A rule area never moves during a run, so a cell is asked about once per board and kept on it: every net's
+    launch cells were asked again, thousands of times a run. The areas are a list that is replaced whole, never
+    edited, so the memo holds the list it answered for and starts over for another."""
+    areas = getattr(getattr(pcb_data, 'board_info', None), 'keepouts', None)
+    memo = getattr(pcb_data, '_track_ban_memo', None)
+    if memo is None or memo[0] is not areas or memo[1] != len(areas or ()):
+        memo = pcb_data._track_ban_memo = (areas, len(areas or ()), {})
+    grids = memo[2]
+    key = (layer, model.x0, model.y0, model.cell, model.nx, model.ny)
+    grid = grids.get(key)
+    if grid is None:
+        if sum(g.size for g in grids.values()) + model.nx * model.ny > _BAN_MEMO_CELLS:
+            grids.clear()
+        grid = grids[key] = np.full((model.nx, model.ny), -1, dtype=np.int8)
+    got = grid[xi, yi]
+    new = got < 0
+    if new.any():
+        nx, ny = xi[new], yi[new]
+        got[new] = grid[nx, ny] = banned(layer, model.x0 + nx.astype(np.float64) * model.cell,
+                                         model.y0 + ny.astype(np.float64) * model.cell)
+    return got > 0
+
+
 def _track_refused(gate, net_id, config, layer, a, b) -> str:
     """Why a track a->b on `layer` at the net's width may not be laid ('' when
     it may; a == b is the disc a track end puts at a point)."""
@@ -5838,6 +5899,7 @@ def _launch_weld_test(pcb_data, net_id, config, coord, layer_names, forbid):
     gate = _keepout_gate(pcb_data)
     banned = getattr(gate, 'track_banned_at', None)
     memo = {}
+    near = floor / 2.0 + 1e-4
 
     def ok(fx, fy, li):
         if li in forbid:
@@ -5853,13 +5915,17 @@ def _launch_weld_test(pcb_data, net_id, config, coord, layer_names, forbid):
             return False
         own_l = (config.layer_clearance(layer, own)
                  if hasattr(config, 'layer_clearance') else own)
-        d = min(_seg_foreign_pad_dist(pcb_data, net_id, gx, gy, fx, fy, layer,
-                                      base_clearance=own_l, net_clearances=nc,
-                                      config=config),
-                _seg_foreign_seg_dist(pcb_data, net_id, gx, gy, fx, fy, layer,
-                                      net_clearances=nc, base_clearance=own_l,
-                                      exact=True, config=config))
+        # Only "nearer than the rule" is asked, so pads out of reach are not
+        # measured, and a pad in the way settles it without the tracks.
+        d = _seg_foreign_pad_dist(pcb_data, net_id, gx, gy, fx, fy, layer,
+                                  base_clearance=own_l, net_clearances=nc,
+                                  config=config, need=own_l + near)
         res = own_l - (d - floor / 2.0) <= NECK_GRAZE_TOL
+        if res:
+            d = _seg_foreign_seg_dist(pcb_data, net_id, gx, gy, fx, fy, layer,
+                                      net_clearances=nc, base_clearance=own_l,
+                                      exact=True, config=config)
+            res = own_l - (d - floor / 2.0) <= NECK_GRAZE_TOL
         if res and gate is not None:
             res = not _track_refused(gate, net_id, config, layer, (gx, gy),
                                      (fx, fy))
@@ -6402,7 +6468,7 @@ def _pour_launch_region_cells(pcb_data, net_id, pad_info, pad_components,
                                 _py = _m.y0 + (_yi + _j0).astype(_np.float64) * _m.cell
                                 _pd = _dep[_xi, _yi].astype(_np.float64)
                                 if _ban_here is not None and _xi.size:
-                                    _free = ~_ban_here(_z.layer, _px, _py)
+                                    _free = ~_track_ban_cells(pcb_data, _ban_here, _z.layer, _m, _xi + _i0, _yi + _j0)
                                     _px, _py, _pd = _px[_free], _py[_free], _pd[_free]
                                 _cells = _depth_cache[_ck] = (_px, _py, _pd)
                         # A rung counts once a candidate's weld clears the
@@ -7503,11 +7569,10 @@ def _clear_launch_rows(rows, obstacles, coord, pcb_data, net_id, bounds=None):
             out.append(r)
             continue
         if own_pads is None:
-            from check_drc import point_to_pad_distance
             own_pads = [p for p in (getattr(pcb_data, 'pads_by_net', None)
                                     or {}).get(net_id, ())
                         if getattr(p, 'pad_type', '') != 'np_thru_hole']
-        if any(point_to_pad_distance(ox, oy, p) <= 1e-6 for p in own_pads):
+        if any(_point_on_pad(ox, oy, p) for p in own_pads):
             out.append(r)
             continue
         x0, y0 = math.floor(ox / step), math.floor(oy / step)
@@ -7530,6 +7595,55 @@ def _clear_launch_rows(rows, obstacles, coord, pcb_data, net_id, bounds=None):
     return out
 
 
+_TAP_SAMPLES: dict = {}
+
+
+def _segment_tap_samples(sx, sy, ex, ey, coord: GridCoord) -> tuple:
+    """((gx, gy, x, y, on grid point), ...) along one segment, in order. A
+    function of the end points and the grid only, so remembered: a net's
+    copper is asked for again at every one of its tap edges."""
+    memo_key = (sx, sy, ex, ey, coord.grid_step)
+    out = _TAP_SAMPLES.get(memo_key)
+    if out is not None:
+        return out
+    # Sample points along the segment at grid resolution
+    dx = ex - sx
+    dy = ey - sy
+    length = (dx*dx + dy*dy) ** 0.5
+    if length < 0.001:
+        # Point segment
+        points = [(sx, sy)]
+    else:
+        # #1291: an axial or 45-degree segment between grid points is
+        # sampled once per cell it crosses, each sample on its cell's grid
+        # point. The length-based count below spaced its samples off grid
+        # (every diagonal; an axial span whose float length fell just
+        # under a whole number of steps), and a route tapping one welded
+        # in through a 35-71 um T stub KiCad reports as track_dangling.
+        # Other copper (off grid, any angle) keeps that count unchanged.
+        g0 = coord.to_grid(sx, sy)
+        g1 = coord.to_grid(ex, ey)
+        gdx, gdy = g1[0] - g0[0], g1[1] - g0[1]
+        if ((gdx == 0 or gdy == 0 or abs(gdx) == abs(gdy))
+                and on_grid_point(sx, sy, g0[0], g0[1], coord)
+                and on_grid_point(ex, ey, g1[0], g1[1], coord)):
+            num_steps = max(1, abs(gdx), abs(gdy))
+        else:
+            num_steps = max(1, int(length / coord.grid_step))
+        points = []
+        for i in range(num_steps + 1):
+            t = i / num_steps
+            points.append((sx + t * dx, sy + t * dy))
+    rows = []
+    for x, y in points:
+        gx, gy = coord.to_grid(x, y)
+        rows.append((gx, gy, x, y, on_grid_point(x, y, gx, gy, coord)))
+    if len(_TAP_SAMPLES) >= 100000:
+        _TAP_SAMPLES.clear()
+    out = _TAP_SAMPLES[memo_key] = tuple(rows)
+    return out
+
+
 def get_all_segment_tap_points(
     segments: List[Segment],
     coord: GridCoord,
@@ -7547,71 +7661,38 @@ def get_all_segment_tap_points(
     Sorted by grid coordinates for deterministic iteration.
     """
     # Use dict keyed by (gx, gy, layer_idx) to deduplicate while keeping original coords
-    tap_points = {}  # (gx, gy, layer_idx) -> (orig_x, orig_y)
+    tap_points = {}  # (gx, gy, layer_idx) -> (orig_x, orig_y, on the grid point)
     layer_map = build_layer_map(layer_names)
+    get = tap_points.get
 
-    def _offer(key, x, y):
-        # First sample to reach a cell owns it -- unless a later one lies
-        # exactly on the cell's grid point and the owner does not: the route
-        # welds to the owner by a connector from the grid point, so a stub's
-        # own grid-snap tip must win over the off-grid end before it, or the
-        # tap re-lays that stub's connector on top of it (#1556).
-        old = tap_points.get(key)
-        if old is not None and not (
-                on_grid_point(x, y, key[0], key[1], coord)
-                and not on_grid_point(old[0], old[1], key[0], key[1], coord)):
-            return
-        tap_points[key] = (x, y)
-
+    # First sample to reach a cell owns it -- unless a later one lies
+    # exactly on the cell's grid point and the owner does not: the route
+    # welds to the owner by a connector from the grid point, so a stub's
+    # own grid-snap tip must win over the off-grid end before it, or the
+    # tap re-lays that stub's connector on top of it (#1556).
     for seg in segments:
         layer_idx = layer_map.get(seg.layer, 0)
-
-        # Sample points along the segment at grid resolution
-        dx = seg.end_x - seg.start_x
-        dy = seg.end_y - seg.start_y
-        length = (dx*dx + dy*dy) ** 0.5
-
-        if length < 0.001:
-            # Point segment
-            gx, gy = coord.to_grid(seg.start_x, seg.start_y)
-            _offer((gx, gy, layer_idx), seg.start_x, seg.start_y)
-        else:
-            # #1291: an axial or 45-degree segment between grid points is
-            # sampled once per cell it crosses, each sample on its cell's grid
-            # point. The length-based count below spaced its samples off grid
-            # (every diagonal; an axial span whose float length fell just
-            # under a whole number of steps), and a route tapping one welded
-            # in through a 35-71 um T stub KiCad reports as track_dangling.
-            # Other copper (off grid, any angle) keeps that count unchanged.
-            g0 = coord.to_grid(seg.start_x, seg.start_y)
-            g1 = coord.to_grid(seg.end_x, seg.end_y)
-            gdx, gdy = g1[0] - g0[0], g1[1] - g0[1]
-            f0, f1 = coord.to_float(*g0), coord.to_float(*g1)
-            if ((gdx == 0 or gdy == 0 or abs(gdx) == abs(gdy))
-                    and abs(seg.start_x - f0[0]) <= 1e-6
-                    and abs(seg.start_y - f0[1]) <= 1e-6
-                    and abs(seg.end_x - f1[0]) <= 1e-6
-                    and abs(seg.end_y - f1[1]) <= 1e-6):
-                num_steps = max(1, abs(gdx), abs(gdy))
-            else:
-                num_steps = max(1, int(length / coord.grid_step))
-            for i in range(num_steps + 1):
-                t = i / num_steps
-                x = seg.start_x + t * dx
-                y = seg.start_y + t * dy
-                gx, gy = coord.to_grid(x, y)
-                _offer((gx, gy, layer_idx), x, y)
+        for gx, gy, x, y, on in _segment_tap_samples(
+                seg.start_x, seg.start_y, seg.end_x, seg.end_y, coord):
+            key = (gx, gy, layer_idx)
+            old = get(key)
+            if old is None or (on and not old[2]):
+                tap_points[key] = (x, y, on)
 
     # Add vias on ALL layers (vias connect all copper layers)
     if vias:
         for via in vias:
             gx, gy = coord.to_grid(via.x, via.y)
+            on = on_grid_point(via.x, via.y, gx, gy, coord)
             for layer_idx in range(len(layer_names)):
-                _offer((gx, gy, layer_idx), via.x, via.y)
+                key = (gx, gy, layer_idx)
+                old = get(key)
+                if old is None or (on and not old[2]):
+                    tap_points[key] = (via.x, via.y, on)
 
     # Return sorted list for deterministic iteration
-    return sorted([(gx, gy, layer_idx, ox, oy)
-                   for (gx, gy, layer_idx), (ox, oy) in tap_points.items()])
+    return sorted([(gx, gy, layer_idx, own[0], own[1])
+                   for (gx, gy, layer_idx), own in tap_points.items()])
 
 
 def _free_via_cells_on_entry(obstacles, pcb_data, net_id: int, config,
@@ -8359,31 +8440,33 @@ def _route_multipoint_taps_impl(
                                            pcb_data, net_id, coord, layer_names))
         # Barrel-in-fill completion (#562): the edge is done at the first via
         # piercing the landing region -- truncate the tail before emission.
-        path, _fill_end = _trim_after_fill_via(path, coord, layer_names,
-                                               pcb_data, net_id)
-        if _fill_end is not None:
-            end_original = _fill_end
-            path_end_layer = _fill_end[2]
-        segments, vias = _path_to_segments_vias(
-            path, coord, layer_names, net_id, ecfg,
-            (tap_x, tap_y, tap_layer),  # start_original (actual tap point used)
-            end_original,
-            through_hole_positions,
-            pcb_data
-        )
-        segments = _assign_wide_route_widths(
-            segments, ecfg, net_id, obstacles, coord, layer_names,
-            emargin, necked_down, uniform_width, neck_start=False, pcb_data=pcb_data)
-        # Re-neck terminal grazes AFTER width assignment (#212): the neckdown/uniform
-        # passes rebuild widths and would otherwise restore a grazing terminal leg to
-        # base/power width, undoing the graze-neck applied during conversion.
-        _hard_tap = _neck_route_terminal_grazes(segments, path, coord,
-                                                (tap_x, tap_y), end_original[:2],
-                                                pcb_data, net_id, ecfg)
-        # ...and the keep-out backstop (#1777), failed the same way.
-        _ko_tap = None if _hard_tap else _route_keepout_refusal(
-            pcb_data, list(segments) + list(unblock_segments),
-            list(vias) + list(unblock_vias))
+        # These steps read the board's copper and lay none: one digest serves them all.
+        with fixed_copper(pcb_data):
+            path, _fill_end = _trim_after_fill_via(path, coord, layer_names,
+                                                   pcb_data, net_id)
+            if _fill_end is not None:
+                end_original = _fill_end
+                path_end_layer = _fill_end[2]
+            segments, vias = _path_to_segments_vias(
+                path, coord, layer_names, net_id, ecfg,
+                (tap_x, tap_y, tap_layer),  # start_original (actual tap point used)
+                end_original,
+                through_hole_positions,
+                pcb_data
+            )
+            segments = _assign_wide_route_widths(
+                segments, ecfg, net_id, obstacles, coord, layer_names,
+                emargin, necked_down, uniform_width, neck_start=False, pcb_data=pcb_data)
+            # Re-neck terminal grazes AFTER width assignment (#212): the neckdown/uniform
+            # passes rebuild widths and would otherwise restore a grazing terminal leg to
+            # base/power width, undoing the graze-neck applied during conversion.
+            _hard_tap = _neck_route_terminal_grazes(segments, path, coord,
+                                                    (tap_x, tap_y), end_original[:2],
+                                                    pcb_data, net_id, ecfg)
+            # ...and the keep-out backstop (#1777), failed the same way.
+            _ko_tap = None if _hard_tap else _route_keepout_refusal(
+                pcb_data, list(segments) + list(unblock_segments),
+                list(vias) + list(unblock_vias))
         if _hard_tap or _ko_tap:
             # Terminal-bridge SHORT gate (ux pf9: GND's tap edge into C61 --
             # the anchor cell was blocked, the A* ended a cell short, and the
@@ -8515,8 +8598,15 @@ def _drop_segments_already_present(segments: List[Segment],
                 (round(s.end_x, 6), round(s.end_y, 6)),
                 s.layer, round(s.width, 6), s.net_id)
 
+    if not segments:
+        return []
+    # A twin starts at one of the new segments' two ends: the rest of the
+    # net's copper needs no key.
+    ends = {round(x, 6) for s in segments for x in (s.start_x, s.end_x)}
     existing_keys = set()
     for s in existing:
+        if round(s.start_x, 6) not in ends:
+            continue
         k = _key(s)
         existing_keys.add(k)
         existing_keys.add((k[1], k[0]) + k[2:])

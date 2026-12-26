@@ -43,7 +43,13 @@ Rows:
  17. loose copper of the pour's net goes, but none on a pad, on the pour or
      locked.
  18. a pad of the pour that is still off it after its join is tried again.
-  In rows 2, 3, 11 to 15 and 18 kicad-cli's own DRC under the board's project finds nothing
+ 19. a board that sets one track width on F.Cu and another on B.Cu, minimum and
+     maximum, either one the wider, under fine and coarse rules: every new
+     track has the width of its layer.
+ 20. the groups of joined copper, kept up to date, are those counted anew.
+ 21. pads every order leaves open are joined one by one from the start; where
+    that joins no more, the board the orders kept stays.
+  In rows 2, 3, 11 to 15, 18, 19 and 21 kicad-cli's own DRC under the board's project finds nothing
   open and nothing wrong (skipped, said so, where there is no kicad-cli).
 
     python3 tests/test_shove_escape.py [row number ...]
@@ -351,7 +357,7 @@ def row6_tie(_tmp):
     grp = [{'pads': [pad], 'segs': [], 'vias': []}]
     for tag, near, want in (('free', [], 1), ('blocked', ['x'], 0)):
         bd = types.SimpleNamespace(
-            rules=types.SimpleNamespace(track=lambda _n: 0.1), segs=[],
+            rules=types.SimpleNamespace(track=lambda *_n: 0.1), segs=[],
             conflicts=lambda _t, _near=near: _near)
         got = sh._tie(bd, 1, [('t', 0, [(0.4, 0.0), (0.4, 2.0)])], grp)
         ends = [(t.x2, t.y2) for t in got]
@@ -503,8 +509,8 @@ def row11_order(tmp):
         try:
             for tag, verdicts, want, rounds in (
                     ('first result refused: no other order', [new], 0, 0),
-                    ('better order refused: the first stays', [fine, new],
-                     1, 1),
+                    ('better order refused: the first stays',
+                     [fine, new, fine], 1, 1),    # (last: A one by one)
                     ('better order fails: the first stays', [fine, OSError],
                      1, 1),
                     ('better order passes: taken', [fine, fine], 2, 1)):
@@ -658,8 +664,7 @@ def row16_weld(_tmp):
 
     def weld(segs, floor=0.0, block=lambda s: False):
         bd = types.SimpleNamespace(
-            rules=types.SimpleNamespace(track=lambda _n: 0.2,
-                                        floor_of={1: floor}),
+            rules=sh.Rules(*[0.2] * 7, floor_of={1: floor}),
             segs=list(segs), vias=[], layers=['F', 'B'],
             conflicts=lambda s: ['x'] if block(s) else [])
         sh._weld(bd, 1)
@@ -687,6 +692,18 @@ def row16_weld(_tmp):
           f'no room, no minimum on the board: as thin as its neighbour {got}')
     got = weld([a, n3], floor=0.2, block=thick)
     check(got == [], f'no room, the board sets a minimum: none {got}')
+    # every later weld of the net finds its own piece again: one is enough
+    bd = types.SimpleNamespace(
+        rules=sh.Rules(*[0.2] * 7), vias=[], layers=['F', 'B'],
+        conflicts=lambda s: [], segs=[
+            S(1, 0, 0, 0, 5, 0.2, 0, orig=old),
+            S(1, 0.08, 2, 3, 2, 0.2, 0, new=True)])
+    n = []
+    for _ in range(6):
+        sh._weld(bd, 1)
+        n.append(len(bd.segs))
+    check(n == [n[0]] * 6 and n[0] > 2,
+          f'welded six times, tracks after each: {n}')
 
 
 def row17_loose(_tmp):
@@ -800,13 +817,116 @@ def row20_blame(tmp):
         sh.close, sh.derive_mating_keepouts = real, areas
 
 
+def row21_width_per_layer(tmp):
+    """A or B has to change layer, and each layer has a width of its own."""
+    print('21. a width per layer')
+    for tag, r in (('fine', FINE), ('coarse', COARSE)):
+        thin, wide = r['track'], round(r['track'] * 1.7, 3)
+        for front, back in ((wide, thin), (thin, wide)):
+            dru = '(version 1)\n' + ''.join(
+                f'(rule {l[0]} (layer "{l}") (condition "A.NetName == \'A\' || '
+                f'A.NetName == \'B\'") (constraint track_width (min {w}mm) '
+                f'(max {w}mm)))\n' for l, w in (('F.Cu', front), ('B.Cu', back)))
+            n, log, same, path = _stage(
+                tmp, r=dict(r, own=wide), dru=dru,
+                text=_board(dict(r, track=front), vias=True))
+            t = f'{tag}, F.Cu {front}, B.Cu {back}'
+            check(n == 1 and not same and not _left(tmp),
+                  f'{t}: closed ({n}, {log.strip()[-160:]})')
+            got = {(l, w) for m, l, w in _copper(path)[0] if m in ('A', 'B')}
+            check(got == {('F.Cu', front), ('B.Cu', back)}, f'{t}: {got}')
+            got = _referee(path)
+            if got is None:
+                print(f'SKIP {t}: no kicad-cli')
+            else:
+                check(got == (0, []), f'{t}: kicad-cli DRC (open, errors) {got}')
+
+
+def row22_groups(_tmp):
+    """Board.groups gives the groups, in the order, a plain search finds."""
+    print('22. connected groups')
+    import random
+    import types
+    import shove_escape as sh
+    rnd = random.Random(1)
+    sizes = set()
+    for _ in range(20):
+        segs = []
+        for _k in range(60):
+            x, y = rnd.uniform(0, 7), rnd.uniform(0, 7)
+            segs.append(sh.Seg(1, x, y, x + rnd.uniform(-2, 2),
+                               y + rnd.uniform(-2, 2), 0.2, rnd.randrange(2)))
+        vias = [sh.Via(1, rnd.uniform(0, 7), rnd.uniform(0, 7), 0.5, 0.3)
+                for _k in range(8)]
+        items = [(0, s) for s in segs] + [(1, v) for v in vias]
+        left, want = list(range(len(items))), []
+        while left:
+            group, edge = set(), [left[0]]
+            while edge:
+                i = edge.pop()
+                group.add(i)
+                left.remove(i) if i in left else None
+                edge += [j for j in left if j not in edge
+                         and sh._touch(items[i], items[j])]
+            want.append([id(items[i][1]) for i in sorted(group)])
+        bd = types.SimpleNamespace(segs=segs, vias=vias, pads=[], pours={})
+        got = [[id(o) for o in g['segs'] + g['vias']]
+               for g in sh.Board.groups(bd, 1)]
+        sizes.add(len(want))
+        if got != want:
+            check(False, f'{len(got)} groups, a plain search {len(want)}')
+            return
+    check(len(sizes) > 3, f'20 random nets, {min(sizes)}-{max(sizes)} groups')
+
+
+def row23_from_the_start(tmp):
+    """Two orders leave one pad open each; one by one from the start joins
+    both, or joins no more than the orders did."""
+    print('23. one by one after the orders')
+    import shove_escape as sh
+    real = sh.close
+    try:
+        for tag, r in (('fine', FINE), ('coarse', COARSE)):
+            for boards, want in ((2, 2), (9, 1)):
+                seen = []        # the boards the orders and the retry built
+
+                def close(bd, net, pads, name=str, **kw):
+                    if not any(b is bd for b in seen):
+                        seen.append(bd)
+                    other = {'A': 'C', 'C': 'A'}.get(name(net))
+                    if len(seen) <= boards and other in {
+                            name(s.net) for s in bd.segs}:
+                        return False
+                    return real(bd, net, pads, name, **kw)
+                sh.close = close
+                n, log, same, path = _stage(tmp, r=r, twice=True)
+                check(n == want and not same and len(seen) == 3
+                      and 'from the start, one by one' in log
+                      and ('no more joined that way' in log) == (want == 1)
+                      and f'{want} pad(s) joined' in log.split('kept --')[-1]
+                      and not _left(tmp),
+                      f'{tag}: {want} joined ({n}, {log.strip()[-200:]})')
+                nets = {s[0] for s in _copper(path)[0]} & {'A', 'C'}
+                check(nets == ({'A', 'C'} if want == 2 else {'A'}),
+                      f'{tag}: the board holds {sorted(nets)}')
+                got = _referee(path)
+                if got is None:
+                    print(f'SKIP {tag}: no kicad-cli')
+                else:
+                    check(got == (2 - want, []),
+                          f'{tag}: kicad-cli DRC (open, errors) {got}')
+    finally:
+        sh.close = real
+
+
 def main():
     rows = (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
                 row9_files, row10_settle, row11_order,
                 row12_exit_lane, row13_wide_track, row14_cut_pour,
                 row15_moved_pour, row16_weld, row17_loose, row18_again,
-                row19_fingers, row20_blame)
+                row19_fingers, row20_blame, row21_width_per_layer,
+                row22_groups, row23_from_the_start)
     want = set(sys.argv[1:])            # row numbers; none = all
     for n, row in enumerate(rows, 1):
         if not want or str(n) in want:

@@ -1504,12 +1504,23 @@ def _shove_rules(pcb, config, project_from=None):
         pair=_pair,
         route_layers=frozenset(layers.index(l) for l in used))
     for i in pcb.nets:
-        wide = max(config.get_net_track_width(i, l) for l in used)
+        own = [config.get_net_track_width(i, l) for l in used]
+        wide = max(own)
         per = [config.rule_floors(i, l) for l in used]
         w = max(f.get('track_width', 0.0) for f in per)
         r.floor_of[i] = w
         r.track_min_of[i] = w or wide
         r.track_of[i] = max(wide, r.track_min_of[i])
+        # What the board says of each layer: a net it wants wide outside and
+        # narrow inside has no one width.
+        on = []
+        for l, o, f in zip(used, own, per):
+            low = f.get('track_width', 0.0)
+            most = config.rule_width_bounds(i, l, float("inf"))
+            on.append((low, low or o, min(max(o, low), most), most))
+        if len(set(on)) > 1 or on[0][3] < float("inf"):
+            for l, v in zip(used, on):
+                r.width_on[i, layers.index(l)] = v
         size, drill = config.net_via(i)
         d = max(f.get('via_drill', 0.0) for f in per) or drill
         s = max(f.get('via_diameter', 0.0) for f in per)
@@ -1657,6 +1668,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
         return []         # (--escalation board only, #2244)
     if not output_file.endswith('.kicad_pcb'):
         return []
+    import kicad_exact_fill as _kef
     import protected_nets as _pn
     import shove_escape as _sh
     from check_drc import run_drc
@@ -1668,6 +1680,21 @@ def _shove_escape_stage(output_file, config, project_from=None,
            + f'.shove-{_uuid.uuid4().hex}.kicad_pcb')
     t0 = _time.time()
     closed, state = [], 'unchanged'
+    parts = {}      # {pour id: (its copper and fill, exact_clusters of it)}
+
+    def _parts(pcb, i, mine):
+        """[(islands, [(x, y)] pads)] of the clusters of pour `i` that hold a
+        pad. The pads never change here, so the last answer stands for a board
+        with the same copper of that net and the same fill."""
+        key = ([(s.start_x, s.start_y, s.end_x, s.end_y, s.width, s.layer)
+                for s in pcb.segments if s.net_id == i],
+               [(v.x, v.y, v.size, v.layers) for v in pcb.vias
+                if v.net_id == i], mine)
+        if i not in parts or parts[i][0] != key:
+            parts[i] = key, [
+                (c['islands'], [(p.global_x, p.global_y) for p in c['pads']])
+                for c in _kef.exact_clusters(pcb, i, mine) if c['pads']]
+        return list(parts[i][1])
 
     def _open(path):
         """(pcb, {net id: [(x, y)] open pads}, {pour id: [(layer, poly)] of
@@ -1681,7 +1708,6 @@ def _shove_escape_stage(output_file, config, project_from=None,
         isl = None
         if pour and len(pcb.board_info.board_outlines or []) < 2:
             try:
-                import kicad_exact_fill as _kef
                 isl = _kef.refill_islands(path, project_from=project_from)
             except Exception:                                    # noqa: BLE001
                 isl = None
@@ -1692,16 +1718,14 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 nm = pcb.nets[i].name if i in pcb.nets else None
                 mine = [(l, p) for (n, l), ps in isl.items() if n == nm
                         for p in ps]
-                cl = [c for c in _kef.exact_clusters(pcb, i, mine)
-                      if c['pads']]
+                cl = _parts(pcb, i, mine)
                 if len(cl) > 1:
-                    cl.sort(key=lambda c: -len(c['pads']))
-                    bad[i] = [(p.global_x, p.global_y) for c in cl[1:]
-                              for p in c['pads']]
+                    cl.sort(key=lambda c: -len(c[1]))
+                    bad[i] = [p for c in cl[1:] for p in c[1]]
                 # What a lost pad must reach: the islands of the pour's main
                 # body, never one only lost pads (or nothing) stand on.
                 fills[i] = [(li[mine[k][0]], _np.asarray(mine[k][1], float))
-                            for k in (cl[0]['islands'] if cl else ())
+                            for k in (cl[0][0] if cl else ())
                             if mine[k][0] in li]
         return pcb, bad, fills
 
@@ -1792,17 +1816,23 @@ def _shove_escape_stage(output_file, config, project_from=None,
         used_w = {}
         for s in pcb.segments:
             used_w[s.net_id] = min(s.width, used_w.get(s.net_id, s.width))
-        thin = min(rules.floor_of.get(i) or min(w, used_w.get(i, w))
-                   for i, w in rules.track_min_of.items())
-        before = kbefore = after = None
+        thin = min([rules.floor_of.get(i) or min(w, used_w.get(i, w))
+                    for i, w in rules.track_min_of.items()]
+                   + [v[0] or min(v[1], used_w.get(i, v[1]))
+                      for (i, _l), v in rules.width_on.items()])
+        before = kbefore = after = unasked = None
         known = {}, {}, {}      # what the searches found, for all passes
         src = output_file        # the board as it was
 
         def _judge(bd, won):
             """(why not, joins to blame, new copper KiCad refuses, nets
             closed, the line of a kept board) of bd written to tmp, against
-            the board as it was; None: no verdict."""
-            nonlocal before, kbefore, after
+            the board as it was; None: no verdict. A board that loses a pad
+            has failed: the router's DRC of it waits for _whole, which only a
+            caller that needs all its reasons and all the nets to blame
+            asks."""
+            nonlocal before, kbefore, after, unasked
+            unasked = None
             gone_s, gone_v, new_s, new_v = _sh.changes(bd)
             _stage_lap_board(src, tmp)
             loose = []
@@ -1821,8 +1851,6 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 [dict(x=v.x, y=v.y, size=v.size, drill=v.drill,
                       layers=['F.Cu', 'B.Cu'], net_id=v.net) for v in new_v],
                 net_id_to_name=names)
-            if before is None:
-                before = _drc(src, pcb, rules)
             pcb_a, bad_a, fills_a = _open(tmp)
             after = bad_a, fills_a
             blame, why, off = set(), [], []
@@ -1861,15 +1889,25 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 if job[1:] in bad_a.get(job[0], ()):
                     blame.add(job)
                     why.append(f"{names.get(job[0])} still open")
-            for key, rows in _drc(tmp, pcb_a, rules).items():
-                n = len(rows) - len(before.get(key, ()))
-                if n <= 0:
-                    continue
-                ids = {i for i, nm in names.items() if nm in key[1:]}
-                at = [p for p in (_sh.pieces_at(new, r) for r in rows) if p]
-                for p in at or [()]:
-                    blame |= _of(ids, p)
-                why.append(f"{n} new {' '.join(key)}")
+
+            def _ask_drc():
+                nonlocal before
+                if before is None:
+                    before = _drc(src, pcb, rules)
+                for key, rows in _drc(tmp, pcb_a, rules).items():
+                    n = len(rows) - len(before.get(key, ()))
+                    if n <= 0:
+                        continue
+                    ids = {i for i, nm in names.items() if nm in key[1:]}
+                    at = [p for p in (_sh.pieces_at(new, r) for r in rows)
+                          if p]
+                    for p in at or [()]:
+                        blame.update(_of(ids, p))
+                    why.append(f"{n} new {' '.join(key)}")
+            if why:
+                unasked = _ask_drc
+            else:
+                _ask_drc()
             if not why:
                 with ThreadPoolExecutor(2) as ex:
                     ka = ex.submit(_shove_kicad_drc, tmp, project_from, cli)
@@ -1921,6 +1959,14 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 f"{len(gone_s)} track(s)/{len(gone_v)} via(s) out, "
                 f"{len(new_s)}/{len(new_v)} in")
 
+        def _whole(got):
+            """What _judge said last, with the router's DRC of that board."""
+            nonlocal unasked
+            if got is not None and unasked:
+                ask, unasked = unasked, None
+                ask()
+            return got
+
         def _mend(bd, won, got):
             """What _judge says of bd once the pours its joins cut in two
             hold together again: a pad of each part cut off joined to the
@@ -1971,8 +2017,8 @@ def _shove_escape_stage(output_file, config, project_from=None,
 
         def _singly(bd, won, todo):
             """Join the jobs `todo` onto the board bd one at a time, each
-            judged alone and taken back when it fails: (nets closed, line) of
-            the last board kept, None when none was."""
+            judged alone and taken back when it fails: (nets closed, line,
+            pads joined) of the last board kept, None when none was."""
             got_any, none = None, 0
             won = dict(won)
             for job in todo:
@@ -2002,7 +2048,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
                           f"({'; '.join(got[0][:6])})")
                     continue
                 os.replace(tmp, output_file)
-                won, got_any = trial, (got[3], got[4])
+                won, got_any = trial, (got[3], got[4], len(trial))
             return got_any
 
         def _was():
@@ -2038,7 +2084,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 return _fall_back() if dropped - noway else []
             got = _judge(bd, won)
             if got is not None and got[0]:
-                got = _mend(bd, won, got)
+                got = _whole(_mend(bd, won, got))
             if got is None:
                 return []
             why, blame, off, shut, line = got
@@ -2096,7 +2142,27 @@ def _shove_escape_stage(output_file, config, project_from=None,
                     one = _singly(*kept, gated + [j for j in last
                                                   if j not in noway])
                     if one is not None:
-                        closed, line = one
+                        closed, line = one[:2]
+                elif best > len(stuck):
+                    # Pads an order can still help, and no order did: each on
+                    # its own from the board as it was. Judged one at a time
+                    # a join may cut a pour, which is mended before the next.
+                    print(f"  Shove escape: {best} pad(s) left open; from the "
+                          f"start, one by one")
+                    held_, n_ = tmp[:-len('.kicad_pcb')] + '.held.kicad_pcb', \
+                        len(kept[1])
+                    _stage_lap_board(output_file, held_)
+                    bd = _sh.Board(pcb, rules, fills, hold)
+                    bd.avoid = avoid
+                    bd.paths, bd.fixed_maps, bd.reach = known
+                    one = _singly(bd, {}, [j for j in jobs if j not in stuck])
+                    if one is not None and one[2] > n_:
+                        closed, line = one[:2]
+                    else:
+                        print("  Shove escape: no more joined that way, not "
+                              "taken")
+                        if one is not None:
+                            os.replace(held_, output_file)
                 print(f"  Shove escape: kept -- {line}, "
                       f"{_time.time() - t0:.1f} s")
                 return closed
