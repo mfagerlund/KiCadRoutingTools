@@ -15,6 +15,8 @@ from kicad_parser import PCBData, Segment, Via, is_immutable_copper
 from routing_utils import pos_key, POSITION_DECIMALS
 import eight_ways
 from geometry_utils import off_eight_directions, point_to_segment_distance, segments_intersect, via_on_layer
+from mask_openings import pad_asks, pad_rows
+from progress_stages import ticking
 from via_span import HELD_OUTSIDE_SPAN
 
 # Read once at import: both are checked inside per-segment cleanup loops (hot).
@@ -1310,7 +1312,7 @@ def circular_pad_web_shortfall(elx, ely, R, r, e, target_margin=0.0):
 
 
 def terminal_web_neck_exact(pcb_data, net_id, layer, ex, ey, floor,
-                            radius=TERMINAL_WEB_RADIUS):
+                            radius=TERMINAL_WEB_RADIUS, vias=()):
     """EXACT connection_width neck test at a terminal endpoint (ex, ey), by
     KiCad's own method: union the net's LOCAL copper on ``layer`` (same-net
     round-capped segments + pads within ``radius`` mm), erode by floor/2, and
@@ -1318,7 +1320,10 @@ def terminal_web_neck_exact(pcb_data, net_id, layer, ex, ey, floor,
     True for a real sub-floor neck, False when the web clears the floor, or None
     when the geometry cannot be built (shapely missing / no local copper) so the
     caller keeps the conservative pre-filter verdict. Same erosion as
-    tests/stress/classify_connection_width.py -- detection and repair agree."""
+    tests/stress/classify_connection_width.py -- detection and repair agree.
+    ``vias``: the net's vias, for a caller that grades: KiCad counts their
+    rings as copper too, and a track that ends in a via whose ring overlaps
+    the pad beside it has no neck there."""
     try:
         from shapely.geometry import LineString, Point
         from shapely.ops import unary_union
@@ -1345,6 +1350,9 @@ def terminal_web_neck_exact(pcb_data, net_id, layer, ex, ey, floor,
             shp = _pad_web_polygon(pad)
             if shp is not None:
                 shapes.append(shp)
+    for v in vias:
+        if via_on_layer(v, layer) and math.hypot(v.x - ex, v.y - ey) < radius + v.size / 2:
+            shapes.append(Point(v.x, v.y).buffer(v.size / 2, quad_segs=32))
     if not shapes:
         return None
     union = unary_union(shapes)
@@ -2132,7 +2140,29 @@ def _soft_joint_pairs(segs, vias, pads, min_gap=None):
     return pairs
 
 
-def _restore_soft_joint_bridges(kept, removed, vias, pads):
+def _tail_past_a_tee(pair, segs, fixed):
+    """Where one end of a _soft_joint_pairs pair is the tail of a track that the
+    other end's track leaves on its centre line: (the first track, whether the
+    tail is its start, the point where the two meet), else None, or where the
+    first track's id is one of `fixed`, which may not be cut."""
+    (layer, a), (_layer, b) = sorted(pair)      # (a set's own order is another one in every process)
+
+    def of(end):
+        for s in segs:
+            if s.layer == layer:
+                for start, x, y in ((True, s.start_x, s.start_y), (False, s.end_x, s.end_y)):
+                    if _rk3(x, y) == end:
+                        yield s, start, (x, y)
+    for tail, on in ((a, b), (b, a)):
+        for host, start, _at in of(tail):
+            for tee, _start, at in of(on):
+                if host is not tee and id(host) not in fixed and not getattr(host, 'graphic', False) and _pt_seg_dist(
+                        *at, host.start_x, host.start_y, host.end_x, host.end_y) <= COINCIDENCE_TOL:
+                    return host, start, at
+    return None
+
+
+def _restore_soft_joint_bridges(kept, removed, vias, pads, cuts=None, fixed=()):
     """Restrictive guard for the copper-removal passes (issue #319): put back any
     just-removed segment whose removal CREATED a new SOFT JOINT anywhere on the
     net -- two dangling free ends (degree-1, not on a via/pad) held together only
@@ -2153,6 +2183,14 @@ def _restore_soft_joint_bridges(kept, removed, vias, pads):
     ``removed`` to ``kept`` -- so it cannot regress connectivity or change any
     connectivity definition anywhere; it just stops the subtractive passes from
     manufacturing a soft joint. Returns updated ``(kept, removed)``.
+
+    ``cuts``: a caller's list, for one that cuts a track short. Where a route
+    left an escape on its body, a tenth of a millimetre before a corner, what
+    is left behind the corner's dead track is a tail past an exact joint, and
+    that joint is no soft one: it goes into the list as _tail_past_a_tee gives
+    it, for the caller to cut the tail off; not where the track's id is one of
+    ``fixed``. Without it all the track behind the corner came back, 4 mm for
+    that tenth.
     """
     if not removed:
         return kept, removed
@@ -2160,6 +2198,10 @@ def _restore_soft_joint_bridges(kept, removed, vias, pads):
     baseline = _soft_joint_pairs(list(kept) + list(removed), vias, pads)
     for _ in range(len(removed)):
         new_pairs = _soft_joint_pairs(kept, vias, pads) - baseline
+        if cuts is not None:
+            tails = {p: _tail_past_a_tee(p, kept, fixed) for p in sorted(new_pairs, key=sorted)}
+            cuts[:] = [t for t in tails.values() if t]
+            new_pairs = {p for p in new_pairs if not tails[p]}
         if not new_pairs:
             break
         hot = {key for pair in new_pairs for key in pair}
@@ -2182,7 +2224,8 @@ def _restore_soft_joint_bridges(kept, removed, vias, pads):
 def sweep_dead_ends(results, pcb_data: PCBData, scope_net_ids=None,
                     protect_net_ids=None,
                     tol: float = None,
-                    keep_input_copper: bool = False) -> Tuple[int, int, List[Segment]]:
+                    keep_input_copper: bool = False,
+                    cut_tails: bool = False) -> Tuple[int, int, List[Segment]]:
     """Final whole-net dead-end sweep, after routing has settled (issue #84).
 
     the per-commit self-intersection clean (removed #159) used to fix
@@ -2208,9 +2251,14 @@ def sweep_dead_ends(results, pcb_data: PCBData, scope_net_ids=None,
     ``anchor_segments``) but is never a removal candidate — for chained flows
     whose earlier stages author escape stubs that a later run must still see.
 
+    ``cut_tails``: a track left with a short tail past the point where another
+    leaves it is cut there (_restore_soft_joint_bridges' ``cuts``): one of the
+    run in place, one of the input replaced by a shortened copy in ``results``.
+
     Returns ``(segments_removed, vias_removed, original_segments_to_remove)``.
     """
     from collections import defaultdict
+    from dataclasses import replace
 
     if tol is None:
         from connectivity import COINCIDENCE_TOL
@@ -2229,6 +2277,7 @@ def sweep_dead_ends(results, pcb_data: PCBData, scope_net_ids=None,
     all_zones = getattr(pcb_data, 'zones', []) or []
     removed_routed_ids = set()
     original_to_remove = []
+    tailed = []             # input tracks cut short: their copies
     kept_segs_by_net = {}
     for net_id, net_segs in segs_by_net.items():
         # Nets with UNFINISHED pads keep everything: their "dead ends" are
@@ -2275,8 +2324,20 @@ def sweep_dead_ends(results, pcb_data: PCBData, scope_net_ids=None,
                                         aggressive=True, tol=tol,
                                         pcb_data=pcb_data)
         # #319: never delete a coincident bridge and leave a soft joint.
+        fixed, cuts = {id(s) for s in anchor}, [] if cut_tails else None
         kept, removed = _restore_soft_joint_bridges(list(kept) + anchor, removed,
-                                                    vias, pads)
+                                                    vias, pads, cuts=cuts, fixed=fixed)
+        for host, start, (x, y) in cuts or ():
+            if id(host) not in routed_seg_ids:
+                original_to_remove.append(host)
+                kept = [s for s in kept if s is not host]
+                host = replace(host)
+                kept.append(host)
+                tailed.append(host)
+            if start:
+                host.start_x, host.start_y = x, y
+            else:
+                host.end_x, host.end_y = x, y
         # Copper graphics (#337) participate in the connectivity ANALYSIS above
         # (a routed stub may genuinely continue through one) but are immutable
         # input art: force-keep any the pruner selected (the writer has no
@@ -2394,7 +2455,10 @@ def sweep_dead_ends(results, pcb_data: PCBData, scope_net_ids=None,
     if removed_via_ids:
         pcb_data.vias = [v for v in pcb_data.vias if id(v) not in removed_via_ids]
 
-    segs_removed = len(removed_routed_ids) + len(original_to_remove)
+    segs_removed = len(removed_routed_ids) + len(original_to_remove) - len(tailed)
+    if tailed:
+        pcb_data.segments.extend(tailed)
+        results.append({'new_segments': tailed, 'new_vias': [], 'cleanup': 'dead_end_tail'})
     return segs_removed, len(removed_via_ids), original_to_remove
 
 
@@ -2677,6 +2741,15 @@ class StrictRemovalModel:
         subtractive pass runs), and no NEW narrow pad joint (#416: a terminal
         whose cap meets its pad through a web under ``web_floor``, the
         board's connection_width floor -- check_weird's narrow-pad-joint);
+      * no NEW shallow pad joint: a terminal left ending on a same-net pad
+        must lie at least a quarter of its width inside the pad's outline (a
+        pad narrower than the track is not graded: no end fits inside it, and
+        its joint is the cap's overlap). KiCad grades an end ON the outline
+        joined, so the graphs above
+        credit it, but the joint is a sliver: an in-pad wiggle running from
+        the pad edge to an off-grid pad centre (a 0.35 x 2 mm SO-DIMM finger)
+        was removed whole and left the route ending exactly on the outline,
+        0.1 mm off the centreline;
       * no NEW KiCad-dangling joint (check_weird.kicad_dangling_end, #1793):
         an end the no-dangle test credits because it lies on another track's
         body is still one KiCad's DRC reports dangling when that track counts
@@ -3021,6 +3094,45 @@ class StrictRemovalModel:
         return terminal_web_neck_exact(view, self.net_id, s.layer, ex, ey,
                                        self._web_floor) is not False
 
+    def _shallow_terminal(self, node, E):
+        """Does the one end left at ``node`` once E is gone stop short in its
+        pad: on a same-net pad's copper (cap touching it) but less than a
+        quarter of the track width inside the outline? A quarter, not the
+        half-width: an end that deep is no graze, and #1063's control (a 0.1 mm
+        tail cut back to 0.04 mm inside a flashed pad) stays removable. A pad
+        narrower than the track (twice its centre's depth under the width) is
+        not graded: no end fits inside it, and the cap's overlap is its joint
+        (#1519's 0.05 mm pads beside an off-grid edge rely on the collapse
+        removing the stubs that reach their centres). An end inside a via's
+        copper is the via's joint, not the pad's."""
+        rest = [i for i in self._node_ends[node] if i not in E]
+        if len(rest) != 1:
+            return False
+        s = self.segs[rest[0]]
+        if getattr(s, 'graphic', False):
+            return False
+        r = (s.width or 0.0) / 2.0
+        ex, ey = ((s.start_x, s.start_y) if self._seg_nodes[rest[0]][0] == node
+                  else (s.end_x, s.end_y))
+        for v in self.vias:
+            if math.hypot(ex - v.x, ey - v.y) < (getattr(v, 'size', 0.6) or 0.6) / 2:
+                return False
+        from check_drc import point_depth_in_pad
+        best = None
+        for pad in self.pads:
+            if not pad.size_x or not pad.size_y:
+                continue
+            if not (s.layer in pad.layers or any('*' in L for L in pad.layers)):
+                continue
+            d = point_depth_in_pad(ex, ey, pad)
+            if d < -r:
+                continue
+            if 2.0 * point_depth_in_pad(pad.global_x, pad.global_y, pad) < 2.0 * r - 1e-6:
+                continue
+            short = d < r / 2.0 - 1e-6
+            best = short if best is None else (best and short)
+        return bool(best)
+
     def _dangle_ok(self, E, D, prev_E, prev_D):
         nodes = set()
         for i in E:
@@ -3042,6 +3154,8 @@ class StrictRemovalModel:
             if self._is_dangle(n, E, D) and not self._is_dangle(n, prev_E, prev_D):
                 return False
             if self._narrow_terminal(n, E) and not self._narrow_terminal(n, prev_E):
+                return False
+            if self._shallow_terminal(n, E) and not self._shallow_terminal(n, prev_E):
                 return False
         # #1161: removed copper narrows a terminal's web wherever it sat in
         # the exact test's window, not only at its own ends -- an in-pad
@@ -3710,7 +3824,7 @@ def collapse_strict_redundant(results, pcb_data: PCBData, scope_net_ids=None,
     dropped_via_ids = set()
     originals: List[Segment] = []
     nets_touched = 0
-    for net_id in sorted(segs_by_net):
+    for net_id in ticking(sorted(segs_by_net)):
         if net_id == 0 or net_id in zoned:
             continue
         pads = pcb_data.pads_by_net.get(net_id, [])
@@ -3852,7 +3966,7 @@ def split_kicad_dangling_hosts(pcb_data: PCBData, scope_net_ids=None,
     repl = {}                      # id(host) -> the pieces replacing it
     nets_split = 0
     left = 0
-    for net_id in sorted(segs_by_net):
+    for net_id in ticking(sorted(segs_by_net)):
         net = segs_by_net[net_id]
         if len(net) < 2:
             continue
@@ -4387,7 +4501,7 @@ def trim_dangles_past_body_anchor(results, pcb_data: PCBData, scope_net_ids=None
     originals_to_strip: List[Segment] = []
     replacements: List[Segment] = []
     _CELL = 1.0
-    for net_id, all_net_segs in segs_by_net.items():
+    for net_id, all_net_segs in ticking(segs_by_net.items()):
         # Graphics copper (#337) is immutable but CONDUCTS: it participates in
         # the degree map, the tee-anchor scan and the connectivity gate; only
         # non-graphic segments are trim candidates. Under keep_input_copper,
@@ -4490,11 +4604,13 @@ def neck_wide_segments_grazing_pads(results, pcb_data, config) -> int:
     from collections import defaultdict
     from dataclasses import replace
     from check_drc import check_pad_segment_overlap
-    pads_by_layer = defaultdict(list)
+    from single_ended_routing import _OutlinePads, _apart_at_least
+    pads_by_layer = defaultdict(list)       # (a pad, and the box round its copper where it has an outline of its own)
     for fp in pcb_data.footprints.values():
         for pad in fp.pads:
+            box = _OutlinePads([(pad.net_id, pad)]).boxes[0] if getattr(pad, 'polygons', None) else None
             for layer in expand_pad_layers(pad.layers, config.layers):
-                pads_by_layer[layer].append(pad)
+                pads_by_layer[layer].append((pad, box))
     # #436: pairwise clearance = max(seg-net floor, foreign-pad class,
     # pad local_clearance override), not the flat global clearance.
     nc = getattr(config, 'net_clearances', None) or None
@@ -4504,7 +4620,7 @@ def neck_wide_segments_grazing_pads(results, pcb_data, config) -> int:
         return max(config.clearance, nc.get(nid, config.clearance))
     _area = getattr(config, 'area_clearance', None)
     necked = 0
-    for r in results:
+    for r in ticking(results):
         for seg in r.get('new_segments', []):
             default_w = config.get_track_width(seg.layer)
             if seg.width <= default_w + 1e-9:
@@ -4513,7 +4629,7 @@ def neck_wide_segments_grazing_pads(results, pcb_data, config) -> int:
             _own_i = (-1 if _area is None else
                       _area.own_index(seg.start_x, seg.start_y, seg.end_x, seg.end_y,
                                       seg.layer))
-            for pad in pads_by_layer.get(seg.layer, []):
+            for pad, box in pads_by_layer.get(seg.layer, []):
                 if pad.net_id == seg.net_id or pad.net_id == 0:
                     continue
                 _pair = max(own, _own(pad.net_id))
@@ -4521,17 +4637,17 @@ def neck_wide_segments_grazing_pads(results, pcb_data, config) -> int:
                     # #1843: a rule area binding the pair sets its value
                     _pair = _area.pair_value(_own_i, _area.pad_index(pad, seg.layer),
                                              _pair, seg.layer)
-                clr = config.pad_override_clearance(_pair, pad)
+                clr = config.pad_override_clearance(_pair, pad, layer=seg.layer)
                 d = _pt_seg_dist(pad.global_x, pad.global_y,
                                  seg.start_x, seg.start_y, seg.end_x, seg.end_y)
                 # Cheap REJECT on the CIRCUMSCRIBED circle, which contains every
                 # rect/roundrect/oval pad at any rotation -- max(size)/2 does not
                 # reach a rect's corners, so it rejected real corner grazes.
-                # Custom-polygon copper can extend past size_x/size_y, so it
-                # always goes exact.
-                if (not getattr(pad, 'polygons', None)
-                        and d - math.hypot(pad.size_x, pad.size_y) / 2.0
-                        - seg.width / 2.0 >= clr):
+                # Custom-polygon copper can extend past size_x/size_y: its own
+                # box says.
+                if (d - math.hypot(pad.size_x, pad.size_y) / 2.0 if box is None
+                        else _apart_at_least(box, seg.start_x, seg.start_y, seg.end_x, seg.end_y)) \
+                        - seg.width / 2.0 >= clr:
                     continue
                 # Decide on the exact copper check_drc grades (rect/roundrect/
                 # oval/custom polygon, rect_rotation). The circle alone necked
@@ -4734,8 +4850,8 @@ def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
     cur = list(net_segs)
     cur_supported = supported_vias(cur)
     safe_removed = []
-    for s in sorted(removed, key=lambda s: (not grazes(s),
-                    -math.hypot(s.end_x - s.start_x, s.end_y - s.start_y))):
+    for s in ticking(sorted(removed, key=lambda s: (not grazes(s),
+                            -math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)))):
         if protected_ids and id(s) in protected_ids:
             continue  # read-only input copper: a loop through it stays closed
         trial = [x for x in cur if x is not s]
@@ -4822,7 +4938,7 @@ def prune_redundant_cycles(results, pcb_data: PCBData, scope_net_ids=None,
     vias_by_net = defaultdict(list)
     for v in pcb_data.vias:
         vias_by_net[v.net_id].append(v)
-    for net_id, net_segs in segs_by_net.items():
+    for net_id, net_segs in ticking(segs_by_net.items()):
         if net_id in zoned_nets:  # planes / pours are meshes, not trees
             continue
         net_pads = pcb_data.pads_by_net.get(net_id, [])
@@ -5311,7 +5427,7 @@ def weld_redundant_grazing_detours(results, pcb_data: PCBData, scope_net_ids=Non
     original_to_remove = []
     removed_routed_ids = set()
 
-    for net_id, net_segs in segs_by_net.items():
+    for net_id, net_segs in ticking(segs_by_net.items()):
         net_vias = vias_by_net.get(net_id, [])
         net_pads = pcb_data.pads_by_net.get(net_id, [])
         via_pts = {kk(v.x, v.y) for v in net_vias}
@@ -5740,7 +5856,7 @@ def prune_grazing_segments(results, pcb_data: PCBData, scope_net_ids=None,
     removed_routed_ids = set()
     original_to_remove = []
     nets_pruned = 0
-    for net_id, net_segs in segs_by_net.items():
+    for net_id, net_segs in ticking(segs_by_net.items()):
         grazing = [s for s in net_segs
                    if (not keep_input_copper or id(s) in routed_seg_ids)
                    and not _locked(s)   # #1261
@@ -6076,7 +6192,7 @@ def prune_pour_redundant_tracks(pcb_data: PCBData, scope_net_ids=None,
 
     removed: List[Segment] = []
     nets_pruned = 0
-    for net_id, net_segs in sorted(segs_by_net.items()):
+    for net_id, net_segs in ticking(sorted(segs_by_net.items())):
         zones = zones_by_net[net_id]
         net_pads = pcb_data.pads_by_net.get(net_id, [])
         net_vias = vias_by_net.get(net_id, [])
@@ -6254,6 +6370,10 @@ def prune_pour_redundant_tracks(pcb_data: PCBData, scope_net_ids=None,
 # get longer -- when it emits strictly fewer legs; a leg at or under
 # _SMOOTH_DEGENERATE_LEG mm is neither emitted nor counted.
 _SMOOTH_TIE_TOL = 1e-9
+# ...and to the tenth of a micron the bends laid here are rounded to, for tracks
+# that stand off the round coordinates a grid gives (a board moved into a frame
+# of its own): octolinear_ways(to_the_nm=True).
+_SMOOTH_TIE_TOL_NM = 1e-4
 _SMOOTH_DEGENERATE_LEG = 1e-5
 #: A pad field is a CORRIDOR when the space between adjacent pads admits fewer
 #: than this many routing channels -- one channel being `track_width + 2 *
@@ -6321,11 +6441,11 @@ def pad_field_is_corridor(footprint, track_width: float, clearance: float,
     return (pitch - pad) < channels * chan
 
 
-def _octolinear_bends(A, B):
+def _octolinear_bends(A, B, digits=4):
     """Candidate octolinear (45-degree) polylines from A to B: the direct segment
     (when A->B is already octolinear) and the two single-bend L-elbows (diagonal-
     then-orthogonal and orthogonal-then-diagonal). Each is returned as the list of
-    INTERMEDIATE points ([] = direct)."""
+    INTERMEDIATE points ([] = direct), rounded to that many DIGITS of a mm."""
     ax, ay = A
     bx, by = B
     dx, dy = bx - ax, by - ay
@@ -6336,11 +6456,11 @@ def _octolinear_bends(A, B):
     if adx < 1e-9 or ady < 1e-9 or abs(adx - ady) < 1e-6:
         out.append([])                                   # already octolinear
     if adx >= ady:
-        out.append([(round(ax + sx * ady, 4), round(by, 4))])   # diag then horizontal
-        out.append([(round(bx - sx * ady, 4), round(ay, 4))])   # horizontal then diag
+        out.append([(round(ax + sx * ady, digits), round(by, digits))])   # diag then horizontal
+        out.append([(round(bx - sx * ady, digits), round(ay, digits))])   # horizontal then diag
     else:
-        out.append([(round(bx, 4), round(ay + sy * adx, 4))])   # diag then vertical
-        out.append([(round(ax, 4), round(by - sy * adx, 4))])   # vertical then diag
+        out.append([(round(bx, digits), round(ay + sy * adx, digits))])   # diag then vertical
+        out.append([(round(ax, digits), round(by - sy * adx, digits))])   # vertical then diag
     return out
 
 
@@ -6504,7 +6624,7 @@ def nudge_grazing_octolinear(results, pcb_data: PCBData, scope_net_ids=None,
     # prune, it removes no structural edge. So zoned (plane) nets are NOT skipped;
     # their grazing taps (e.g. a GND tap pinched against a connector pad) get
     # re-bent too. The connectivity check is run WITH the net's pour.
-    for net_id, net_segs in segs_by_net.items():
+    for net_id, net_segs in ticking(segs_by_net.items()):
         grazing = [s for s in net_segs
                    if (not keep_input_copper or id(s) in routed_seg_result)
                    and not _locked(s)   # #1261
@@ -6858,6 +6978,142 @@ def track_clears_fn(pcb_data: PCBData, config=None, clearance: float = 0.1,
     return clears, pair_base
 
 
+def octolinear_ways(vpts, may_lie, holds=None, may_tie=None, min_gain: float = 0.01,
+                    to_the_nm: bool = False):
+    """{i: (j, points, mm saved)}: the ways at 0, 45 and 90 degrees that take
+    the place of a run of track between its corners i and j, for the run with the
+    corners VPTS, each shorter than what it replaces or as long with fewer
+    corners. The search of smooth_octolinear_chains, for whoever lays the ways.
+
+    may_lie(poly, i, j, points): may that way lie, in place of the corners i to
+        j of the run POLY (the run as the search has it by then)?
+    holds(poly, leg_pos): the question free(i, j) for the run POLY: may its
+        corners between those two be left (no other copper of the net stands on
+        them)? leg_pos[k]: which piece of POLY the piece k of the run is now,
+        None where it went. None: nothing holds any.
+    may_tie(points): may a way no shorter lie there? None: anywhere.
+    to_the_nm: the corners may stand anywhere, not on round coordinates alone:
+        new ones are laid to the file's last digit (KiCad's nanometre), and two
+        ways are as long to a tenth of a micron. Rounded to that tenth, a bend
+        made a way as long that much longer, and it was never taken."""
+    # Greedy farthest-reachable-vertex shortcutting, in TWO phases (#536,
+    # #958). Phase 1 is the original rule -- accept a connector only when it
+    # saves at least min_gain -- and is unchanged, so it saves exactly the
+    # copper it saved before. Phase 2 walks the phase-1 polyline again under
+    # the same rule -- so a strictly shorter connector that a phase-1 elbow
+    # exposes is taken too -- and ALSO accepts a connector of EQUAL length
+    # (floating-point roundoff only; min_gain is never a growth allowance)
+    # when it emits strictly fewer legs: a grid jog that is already a shortest
+    # octolinear path (diag / axis / diag) collapses to one bend at the same
+    # length. The tie-break must not ride in phase 1: taken farthest-first it
+    # commits an equal-length prefix and its end vertex, pre-empting a
+    # strictly shorter span that starts inside it (a shortest-path detour
+    # around a pad: joint pass 3 legs at 10.24 mm, two phases 3 legs at 9.66
+    # mm -- tests/test_958_smoother_equal_length.py).
+    n = len(vpts) - 1
+    cum = [0.0]
+    for k in range(n):
+        cum.append(cum[-1] + math.hypot(vpts[k + 1][0] - vpts[k][0], vpts[k + 1][1] - vpts[k][1]))
+    digits, tie_tol = (6, _SMOOTH_TIE_TOL_NM) if to_the_nm else (4, _SMOOTH_TIE_TOL)
+
+    def collapse(poly, leg_pos, allow_tie):
+        """One greedy pass over polyline poly -> {i: (j, pts)}."""
+        m = len(poly) - 1
+        pcum = [0.0]
+        for p in range(m):
+            pcum.append(pcum[-1] + math.hypot(poly[p + 1][0] - poly[p][0],
+                                              poly[p + 1][1] - poly[p][1]))
+        span_free = holds(poly, leg_pos) if holds else None
+        out = {}
+        i = 0
+        while i < m:
+            found = None
+            for j in range(m, i + 1, -1):
+                sub_len = pcum[j] - pcum[i]
+                if not allow_tie and sub_len <= min_gain:
+                    break             # closer spans only shrink
+                if span_free and not span_free(i, j):
+                    continue
+                A, B = poly[i], poly[j]
+                for inter in _octolinear_bends(A, B, digits):
+                    pts = [A] + inter + [B]
+                    lengths = [math.hypot(b[0] - a[0], b[1] - a[1])
+                               for a, b in zip(pts, pts[1:])]
+                    new_len = sum(lengths)
+                    _is_tie = (allow_tie
+                               and abs(new_len - sub_len) <= tie_tol
+                               and sum(d > _SMOOTH_DEGENERATE_LEG
+                                       for d in lengths) < j - i)
+                    if new_len > sub_len - min_gain and not _is_tie:
+                        continue
+                    if _is_tie and may_tie and not may_tie(pts):
+                        continue
+                    if may_lie(poly, i, j, pts):
+                        found = (j, pts)
+                        break
+                if found:
+                    break
+            if found:
+                out[i] = found
+                i = found[0]
+            else:
+                i += 1
+        return out
+
+    def apply(tagged, out):
+        """Splice accepted spans into a tagged polyline
+        [(x, y, original_vertex_or_None)]. A bend within a
+        hair of its span endpoint (near-diagonal spans put it
+        there) is dropped and the endpoint kept exact, so no
+        sliver leg is emitted; the gap is far below
+        SOFT_JOINT_MIN_GAP."""
+        res = []
+        k = 0
+        while k < len(tagged):
+            if k in out:
+                j, pts = out[k]
+                res.append(tagged[k])
+                for x, y in pts[1:-1]:
+                    if (math.hypot(x - pts[0][0], y - pts[0][1])
+                            > _SMOOTH_DEGENERATE_LEG and
+                            math.hypot(x - pts[-1][0], y - pts[-1][1])
+                            > _SMOOTH_DEGENERATE_LEG):
+                        res.append((x, y, None))
+                k = j
+            else:
+                res.append(tagged[k])
+                k += 1
+        return res
+
+    tagged = [(x, y, k) for k, (x, y) in enumerate(vpts)]
+    tagged = apply(tagged, collapse(vpts, list(range(n)), False))
+    pos = {t[2]: p for p, t in enumerate(tagged) if t[2] is not None}
+    leg_pos = [pos[k] if (k in pos and pos.get(k + 1) == pos[k] + 1)
+               else None for k in range(n)]
+    tagged = apply(tagged, collapse([(t[0], t[1]) for t in tagged],
+                                    leg_pos, True))
+
+    # Back onto ORIGINAL vertex indices: each run between two
+    # surviving original vertices that is not the untouched
+    # original leg is one span (its pts may hold 2+ legs).
+    spans = {}
+    p = 0
+    while p < len(tagged) - 1:
+        a = tagged[p][2]
+        q = p + 1
+        while tagged[q][2] is None:
+            q += 1
+        b = tagged[q][2]
+        if not (q == p + 1 and b == a + 1):
+            pts = [(t[0], t[1]) for t in tagged[p:q + 1]]
+            new_len = sum(math.hypot(pts[r + 1][0] - pts[r][0],
+                                     pts[r + 1][1] - pts[r][1])
+                          for r in range(len(pts) - 1))
+            spans[a] = (b, pts, max(0.0, cum[b] - cum[a] - new_len))
+        p = q
+    return spans
+
+
 def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                              clearance: float = 0.1,
                              keep_input_copper: bool = False,
@@ -6868,7 +7124,8 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                              dry_run: bool = False,
                              min_gain: float = 0.01,
                              max_net_segs: int = 400,
-                             max_chain_segs: int = 100):
+                             max_chain_segs: int = 100,
+                             to_the_nm: bool = False):
     """Collapse grid-A* staircase micro-jogs into octolinear shortcuts (#536).
 
     Walks each net's simple track chains (split at junctions, same-net vias,
@@ -7032,7 +7289,7 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
         pcb_data._foreign_seg_arr_cache = None
     pcb_data._foreign_seg_arr_trust = True
     try:
-        for net_id in sorted(segs_by_net.keys()):
+        for net_id in ticking(sorted(segs_by_net.keys())):
             # a cache pinned to the last net serves no other (see the splice)
             pcb_data._foreign_seg_arr_pin = None
             if net_id in skip_net_ids:
@@ -7103,7 +7360,7 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
 
                 anchors = [v for v in gadj if not interior(v)]
                 used = set()
-                for start_key in anchors:
+                for start_key in ticking(anchors):
                     for seg0 in list(gadj[start_key]):
                         if id(seg0) in used:
                             continue
@@ -7137,10 +7394,6 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                             continue
                         stats['chains'] += 1
                         n = len(chain)
-                        cum = [0.0]
-                        for k in range(n):
-                            cum.append(cum[-1] + math.hypot(vpts[k + 1][0] - vpts[k][0],
-                                                            vpts[k + 1][1] - vpts[k][1]))
 
                         # Same-net copper touching the chain mid-body: each touch
                         # pins its span unless the touch sits at a kept endpoint.
@@ -7210,25 +7463,6 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                                 if d < r:
                                     touches.append((pt_on_chain[0], pt_on_chain[1], k, r))
 
-                        # Greedy farthest-reachable-vertex shortcutting, in TWO
-                        # phases (#536, #958). Phase 1 is the original rule --
-                        # accept a connector only when it saves at least min_gain
-                        # -- and is unchanged, so it saves exactly the copper it
-                        # saved before. Phase 2 walks the phase-1 polyline again
-                        # under the same rule -- so a strictly shorter connector
-                        # that a phase-1 elbow exposes is taken too -- and ALSO
-                        # accepts a connector of EQUAL length (floating-point
-                        # roundoff only; min_gain is never a growth allowance)
-                        # when it emits strictly fewer legs: a grid jog that is
-                        # already a shortest octolinear path (diag / axis / diag)
-                        # collapses to one bend at the same length. The
-                        # tie-break must not ride in phase 1: taken farthest-first
-                        # it commits an equal-length prefix and its end vertex,
-                        # pre-empting a strictly shorter span that starts inside
-                        # it (a shortest-path detour around a pad: joint pass 3
-                        # legs at 10.24 mm, two phases 3 legs at 9.66 mm --
-                        # tests/test_958_smoother_equal_length.py).
-                        #
                         # Same-net touches were found on the ORIGINAL legs. On a
                         # later polyline a touch pins the leg its original leg
                         # maps to (when that leg was kept) plus every leg within
@@ -7305,13 +7539,7 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                                                        poly[p + 1][0], poly[p + 1][1])
                                                 for p in range(i, j)) + 1e-9
 
-                        def collapse(poly, leg_pos, allow_tie):
-                            """One greedy pass over polyline poly -> {i: (j, pts)}."""
-                            m = len(poly) - 1
-                            pcum = [0.0]
-                            for p in range(m):
-                                pcum.append(pcum[-1] + math.hypot(poly[p + 1][0] - poly[p][0],
-                                                                  poly[p + 1][1] - poly[p][1]))
+                        def held(poly, leg_pos):
                             tl, pl = _legsets(poly, leg_pos)
 
                             def span_free(i, j):
@@ -7333,128 +7561,45 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                                            point_to_pad_distance(bx, by, pad) > w / 2.0 + COINCIDENCE_TOL:
                                             return False
                                 return True
+                            return span_free
 
-                            out = {}
-                            i = 0
-                            while i < m:
-                                found = None
-                                for j in range(m, i + 1, -1):
-                                    sub_len = pcum[j] - pcum[i]
-                                    if not allow_tie and sub_len <= min_gain:
-                                        break             # closer spans only shrink
-                                    if not span_free(i, j):
-                                        continue
-                                    A, B = poly[i], poly[j]
-                                    for inter in _octolinear_bends(A, B):
-                                        pts = [A] + inter + [B]
-                                        lengths = [math.hypot(b[0] - a[0], b[1] - a[1])
-                                                   for a, b in zip(pts, pts[1:])]
-                                        new_len = sum(lengths)
-                                        _is_tie = (allow_tie
-                                                   and abs(new_len - sub_len) <= _SMOOTH_TIE_TOL
-                                                   and sum(d > _SMOOTH_DEGENERATE_LEG
-                                                           for d in lengths) < j - i)
-                                        if new_len > sub_len - min_gain and not _is_tie:
-                                            continue
-                                        # No EQUAL-LENGTH rearrangement inside a
-                                        # FINE-PITCH pad field (#958 + this).
-                                        #
-                                        # Straightening does not add copper -- it
-                                        # MOVES it. A staircase hugs its own
-                                        # corner; the diagonal replacing it cuts
-                                        # across, sweeping through the space the
-                                        # steps left open. Between 0.5mm-pitch
-                                        # balls that space is the escape corridor
-                                        # for a pad that still needs one, and
-                                        # BOTH variants are DRC-legal, so
-                                        # clears() cannot choose between them. A
-                                        # tie buys one fewer leg; it must not buy
-                                        # it there.
-                                        #
-                                        # Measured on ft2232h_jtag, +1V8 under
-                                        # U4's 18x18 0.5mm BGA -- 3.8728mm either
-                                        # way, 3 legs vs 2:
-                                        #   run at y=102.900  ->  run at y=102.600
-                                        # 0.15mm from where /OSCI's #666
-                                        # bare-ball escape drops its via. The
-                                        # dogbone failed, the rescue failed, and
-                                        # /OSCI shipped in two pieces.
-                                        #
-                                        # Strictly-shorter collapses are
-                                        # untouched, inside the field as well --
-                                        # those pay real length for the space,
-                                        # the trade #536 has always made.
-                                        if _is_tie and _dense_boxes and any(
-                                                _in_dense_field(pts[q][0], pts[q][1],
-                                                                pts[q + 1][0], pts[q + 1][1])
-                                                for q in range(len(pts) - 1)):
-                                            continue
-                                        if all(clears_m(pts[q][0], pts[q][1],
-                                                        pts[q + 1][0], pts[q + 1][1])
-                                               for q in range(len(pts) - 1)) \
-                                                and band_kept(poly, i, j, pts):
-                                            found = (j, pts)
-                                            break
-                                    if found:
-                                        break
-                                if found:
-                                    out[i] = found
-                                    i = found[0]
-                                else:
-                                    i += 1
-                            return out
+                        def outside_fields(pts):
+                            # No EQUAL-LENGTH rearrangement inside a
+                            # FINE-PITCH pad field (#958 + this).
+                            #
+                            # Straightening does not add copper -- it
+                            # MOVES it. A staircase hugs its own
+                            # corner; the diagonal replacing it cuts
+                            # across, sweeping through the space the
+                            # steps left open. Between 0.5mm-pitch
+                            # balls that space is the escape corridor
+                            # for a pad that still needs one, and
+                            # BOTH variants are DRC-legal, so
+                            # clears() cannot choose between them. A
+                            # tie buys one fewer leg; it must not buy
+                            # it there.
+                            #
+                            # Measured on ft2232h_jtag, +1V8 under
+                            # U4's 18x18 0.5mm BGA -- 3.8728mm either
+                            # way, 3 legs vs 2:
+                            #   run at y=102.900  ->  run at y=102.600
+                            # 0.15mm from where /OSCI's #666
+                            # bare-ball escape drops its via. The
+                            # dogbone failed, the rescue failed, and
+                            # /OSCI shipped in two pieces.
+                            #
+                            # Strictly-shorter collapses are
+                            # untouched, inside the field as well --
+                            # those pay real length for the space,
+                            # the trade #536 has always made.
+                            return not any(_in_dense_field(pts[q][0], pts[q][1], pts[q + 1][0], pts[q + 1][1])
+                                           for q in range(len(pts) - 1))
 
-                        def apply(tagged, out):
-                            """Splice accepted spans into a tagged polyline
-                            [(x, y, original_vertex_or_None)]. A bend within a
-                            hair of its span endpoint (near-diagonal spans put it
-                            there) is dropped and the endpoint kept exact, so no
-                            sliver leg is emitted; the gap is far below
-                            SOFT_JOINT_MIN_GAP."""
-                            res = []
-                            k = 0
-                            while k < len(tagged):
-                                if k in out:
-                                    j, pts = out[k]
-                                    res.append(tagged[k])
-                                    for x, y in pts[1:-1]:
-                                        if (math.hypot(x - pts[0][0], y - pts[0][1])
-                                                > _SMOOTH_DEGENERATE_LEG and
-                                                math.hypot(x - pts[-1][0], y - pts[-1][1])
-                                                > _SMOOTH_DEGENERATE_LEG):
-                                            res.append((x, y, None))
-                                    k = j
-                                else:
-                                    res.append(tagged[k])
-                                    k += 1
-                            return res
+                        def lies(poly, i, j, pts):
+                            return all(clears_m(pts[q][0], pts[q][1], pts[q + 1][0], pts[q + 1][1])
+                                       for q in range(len(pts) - 1)) and band_kept(poly, i, j, pts)
 
-                        tagged = [(x, y, k) for k, (x, y) in enumerate(vpts)]
-                        tagged = apply(tagged, collapse(vpts, list(range(n)), False))
-                        pos = {t[2]: p for p, t in enumerate(tagged) if t[2] is not None}
-                        leg_pos = [pos[k] if (k in pos and pos.get(k + 1) == pos[k] + 1)
-                                   else None for k in range(n)]
-                        tagged = apply(tagged, collapse([(t[0], t[1]) for t in tagged],
-                                                        leg_pos, True))
-
-                        # Back onto ORIGINAL vertex indices: each run between two
-                        # surviving original vertices that is not the untouched
-                        # original leg is one span (its pts may hold 2+ legs).
-                        spans = {}
-                        p = 0
-                        while p < len(tagged) - 1:
-                            a = tagged[p][2]
-                            q = p + 1
-                            while tagged[q][2] is None:
-                                q += 1
-                            b = tagged[q][2]
-                            if not (q == p + 1 and b == a + 1):
-                                pts = [(t[0], t[1]) for t in tagged[p:q + 1]]
-                                new_len = sum(math.hypot(pts[r + 1][0] - pts[r][0],
-                                                         pts[r + 1][1] - pts[r][1])
-                                              for r in range(len(pts) - 1))
-                                spans[a] = (b, pts, max(0.0, cum[b] - cum[a] - new_len))
-                            p = q
+                        spans = octolinear_ways(vpts, lies, held, outside_fields if _dense_boxes else None, min_gain, to_the_nm)
                         if not spans:
                             continue
 
@@ -7756,7 +7901,7 @@ def merge_collinear_segments(results, pcb_data: PCBData, scope_net_ids=None,
     stats = {'nets': 0, 'nets_skipped_large': 0, 'chains': 0, 'joints': 0,
              'segs_removed': 0, 'segs_added': 0}
 
-    for net_id in sorted(segs_by_net.keys()):
+    for net_id in ticking(sorted(segs_by_net.keys())):
         net_segs = segs_by_net[net_id]
         if len(net_segs) < 2:
             continue
@@ -8007,6 +8152,7 @@ def _seg_worst_offender(pcb_data, net_id, s, clearance, net_clearances=None,
 
     nids, cx, cy, hx, hy, cr, rc, rs, ex, ey, plc, _custom = \
         _foreign_pad_arrays(pcb_data, s.layer)
+    _openings = pad_rows(pcb_data, s.layer)     # (the pads' mask openings, beside their clearances)
     # CUSTOM (polygon) pads are kept out of the rounded-rect arrays and get the
     # exact check_drc outline distance instead (the bbox model both manufactured
     # phantom grazes and mis-sized real ones). The away direction is from the
@@ -8019,7 +8165,7 @@ def _seg_worst_offender(pcb_data, net_id, s, clearance, net_clearances=None,
         for _cnid, _cpad in _custom:
             if _cnid == net_id:
                 continue
-            _exc = max((getattr(_cpad, 'local_clearance', 0.0) or 0.0) - clearance, 0.0)
+            _exc = max(pad_asks(_cpad, s.layer) - clearance, 0.0)
             _ex = _cpad.size_x / 2.0
             _ey = _cpad.size_y / 2.0
             if (abs((sx.min() + sx.max()) / 2 - _cpad.global_x) >
@@ -8038,7 +8184,8 @@ def _seg_worst_offender(pcb_data, net_id, s, clearance, net_clearances=None,
         # by the largest excess and subtract each pad's excess from its
         # distance ("effective distance"), so the shortfall ranking and the
         # computed shift honor the pad's own required clearance.
-        Rp = R + max(0.0, float(plc.max()) - clearance) if plc.size else R
+        Rp = R + max(0.0, float(plc.max()) - clearance,
+                     0.0 if _openings is None else float(_openings.max()) - clearance) if plc.size else R
         near = ((cx + ex >= sx.min() - Rp) & (cx - ex <= sx.max() + Rp) &
                 (cy + ey >= sy.min() - Rp) & (cy - ey <= sy.max() + Rp) &
                 (nids != net_id))
@@ -8056,6 +8203,8 @@ def _seg_worst_offender(pcb_data, net_id, s, clearance, net_clearances=None,
                                              clearance)
                 _cx = _coupled_excess(config, net_id, nids[near], 'pad', clearance, s.layer)
                 fexc = _fold_scoped_excess(fexc, np.where(plc[near] > 0, np.nan, _cx))
+            if _openings is not None:
+                fexc = np.maximum(fexc, _openings[near] - clearance)
             # Work in each pad's LOCAL frame (query offsets rotated by R(-rot),
             # identity for axis-aligned pads) so tilted pads use their true
             # outline (#356). Closest point on the pad's rounded-rect boundary:
@@ -8408,7 +8557,7 @@ def nudge_grazing_microshift(results, pcb_data: PCBData, scope_net_ids=None,
 
     MAX_ROUNDS = 3   # a fixed worst offender can expose the second-worst
 
-    for net_id, net_segs in segs_by_net.items():
+    for net_id, net_segs in ticking(segs_by_net.items()):
         net_pads = pcb_data.pads_by_net.get(net_id, [])
         net_vias = vias_by_net.get(net_id, [])
         net_zones = zones_by_net.get(net_id, [])
