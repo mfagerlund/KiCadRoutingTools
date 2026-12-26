@@ -679,6 +679,8 @@ pass. Run any directly:
   copper and a pour drawn in the session, every field of the dialog's PCBData
   equals a fresh build, on a board where two blocks share a reference; with
   nothing changed, nothing changes.
+- `test_apply_widths_alone.py` -- a result that only gives tracks another width
+  (the finishing step's) is a change: the apply step names it and makes it.
 - `test_settings_roundtrip.py` -- save/restore of the dialog's settings dict
   against the REAL headless dialog: the close path (`get_dialog_settings`),
   the reopen path (`restore_dialog_settings`), restore from a LEGACY dict

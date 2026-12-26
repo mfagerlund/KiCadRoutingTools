@@ -930,7 +930,7 @@ class BusTab(wx.Panel):
         board = pcbnew.GetBoard()
         if board is None:
             return False
-        from .result_apply import plan_apply, run_apply
+        from .result_apply import applied_copper, plan_apply, run_apply
         try:
             plan = plan_apply(board, res, pcbnew, fix_drc=bool(self.get_fix_drc()))
         except Exception as e:                                  # noqa: BLE001
@@ -956,8 +956,7 @@ class BusTab(wx.Panel):
         if self.on_complete:
             self.on_complete()
         c = stats.get('copper') or {}
-        msg = (f"Applied: {c.get('tracks_added', 0)} track(s) and {c.get('vias_added', 0)} via(s) "
-               f"added, {c.get('removed', 0)} removed, {stats['moved']} footprint pose(s). "
+        msg = (f"Applied: {applied_copper(c)}, {stats['moved']} footprint pose(s). "
                f"Use Edit -> Undo in pcbnew to revert.")
         self.set_status(msg)
         self.append_log("Bus step apply: " + msg + "\n")
