@@ -689,6 +689,18 @@ def row16_weld(_tmp):
           f'no room, no minimum on the board: as thin as its neighbour {got}')
     got = weld([a, n3], floor=0.2, block=thick)
     check(got == [], f'no room, the board sets a minimum: none {got}')
+    # every later weld of the net finds its own piece again: one is enough
+    bd = types.SimpleNamespace(
+        rules=sh.Rules(*[0.2] * 7), vias=[], layers=['F', 'B'],
+        conflicts=lambda s: [], segs=[
+            S(1, 0, 0, 0, 5, 0.2, 0, orig=old),
+            S(1, 0.08, 2, 3, 2, 0.2, 0, new=True)])
+    n = []
+    for _ in range(6):
+        sh._weld(bd, 1)
+        n.append(len(bd.segs))
+    check(n == [n[0]] * 6 and n[0] > 2,
+          f'welded six times, tracks after each: {n}')
 
 
 def row17_loose(_tmp):

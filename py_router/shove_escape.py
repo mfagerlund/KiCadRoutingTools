@@ -1577,6 +1577,15 @@ def drop_loose(bd, nets):
     return n > 0
 
 
+def _same_run(s, o):
+    """True when track `o` already covers `s`: the same two ends and layer,
+    at least as wide."""
+    return o.layer == s.layer and o.w >= s.w - 1e-6 and any(
+        max(abs(s.x1 - a), abs(s.y1 - b), abs(s.x2 - c), abs(s.y2 - d)) < 1e-4
+        for a, b, c, d in ((o.x1, o.y1, o.x2, o.y2),
+                           (o.x2, o.y2, o.x1, o.y1)))
+
+
 def _weld(bd, net):
     """Run each loose end of the net's new track on to the track end it only
     overlaps: round caps that touch carry current but are no joint to the
@@ -1644,7 +1653,11 @@ def _weld(bd, net):
                         to = end
                     t = Seg(net, x, y, *to, w, s.layer, new=True)
                     if not bd.conflicts(t):
-                        bd.segs.append(t)
+                        # (an earlier weld's piece still reads as a loose end
+                        # where it meets o part way: laid once, never again)
+                        if not any(_same_run(t, m) for m in bd.segs
+                                   if m.net == net):
+                            bd.segs.append(t)
                         if to == end:
                             ends[at(x, y, s.layer)] = at(*to, s.layer)
                         break
