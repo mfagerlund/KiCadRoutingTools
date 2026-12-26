@@ -106,13 +106,14 @@ def row2_weld(_tmp):
     import shove_escape as sh
     for tag, orig, near, want in (('soft joint', None, [], 1),
                                   ('blocked', None, ['x'], 0),
-                                  ("the file's own", object(), [], 0)):
+                                  # both the file's own, their via cut away
+                                  ("the file's own", object(), [], 1)):
         a = sh.Seg(1, 0.0, 0.0, 1.0, 0.0, 0.2, 0, False, orig)
         c = sh.Seg(1, 1.05, 0.08, 1.05, 2.0, 0.2, 0, False, object())
-        bd = types.SimpleNamespace(segs=[a, c],
+        bd = types.SimpleNamespace(segs=[a, c], vias=[], layers=['F.Cu'],
                                    conflicts=lambda _t, _n=near: _n,
                                    rules=types.SimpleNamespace(
-                                       track=lambda _n: 0.2))
+                                       track=lambda _n: 0.2, floor_of={}))
         sh._weld(bd, 1)
         got = [(t.x1, t.y1, round(t.x2, 4), round(t.y2, 4), t.new)
                for t in bd.segs[2:]]
@@ -178,7 +179,7 @@ def row4_round_it(tmp):
                 route._shove_kicad_drc = real
             check('again round' in log, f'{tag}: laid again')
             if always:
-                check(n == 0 and same and len(told) == 2,
+                check(n == 0 and same and len(told) == 3,   # and once alone
                       f'{tag}, refused twice: given up, byte-identical '
                       f'({n}, {len(told)})')
                 continue
@@ -240,7 +241,9 @@ def row5_mixed(tmp):
         n, _log, same, path = base._stage(tmp)
     finally:
         route._shove_kicad_drc, base._board = real, board
-    check(laid == [{'A', 'C'}, {'A', 'C'}, {'C'}], f'laid per pass: {laid}')
+    # (the last: A once more, alone, on the board that holds C)
+    check(laid == [{'A', 'C'}, {'A', 'C'}, {'C'}, {'A', 'C'}],
+          f'laid per pass: {laid}')
     check(n == 1 and not same, f'closed {n}')
     got = base._referee(path)
     check(got == (1, []), f'A is left open, no error: {got}')
@@ -346,14 +349,17 @@ def row8_joint(_tmp):
     print('8. a joint beside an end')
     import shove_escape as sh
 
-    def board(segs, bad=()):
+    def board(segs, bad=(), floor=()):
         return types.SimpleNamespace(
-            segs=segs, rules=types.SimpleNamespace(track=lambda _n: 0.2),
+            segs=segs, vias=[], layers=['F.Cu'],
+            rules=types.SimpleNamespace(track=lambda _n: 0.2,
+                                        floor_of=dict(floor)),
             conflicts=lambda t: (t.x2, t.y2) in bad)
     # the new end lies on the other track's centre line, 0.065 before its end
     for tag, x, bad, want in (
             ('on the line, by the end', 1.935, (), [(2.0, 0.0)]),
-            ('the end is blocked', 1.935, ((2.0, 0.0),), []),
+            # the other track's end runs on to the new one instead
+            ('the end is blocked', 1.935, ((2.0, 0.0),), [(1.935, 0.0)]),
             ('on the end', 2.0, (), []),
             ('mid track', 1.0, (), [])):
         a = sh.Seg(1, x, 2.0, x, 0.0, 0.2, 0, new=True)
@@ -362,10 +368,13 @@ def row8_joint(_tmp):
         sh._weld(bd, 1)
         got = [(s.x2, s.y2) for s in bd.segs[2:]]
         check(got == want, f'weld, {tag}: {got}')
-    for tag, room, want in (('room', 9.0, [0.2]), ('no room', 0.1, [])):
+    # Under a minimum the board's rules set, no joint thinner than it.
+    for tag, room, floor, want in (('room', 9.0, {}, [0.2]),
+                                   ('no room', 0.1, {}, [0.1]),
+                                   ('no room, a rule', 0.1, {1: 0.2}, [])):
         a = sh.Seg(1, 1.935, 2.0, 1.935, 0.0, 0.2, 0, new=True)
         o = sh.Seg(1, 0.0, 0.0, 2.0, 0.0, 0.1, 0, False, object())
-        bd = board([a, o])
+        bd = board([a, o], floor=floor)
         bd.conflicts = lambda t, _r=room: t.w > _r
         sh._weld(bd, 1)
         got = [s.w for s in bd.segs[2:]]

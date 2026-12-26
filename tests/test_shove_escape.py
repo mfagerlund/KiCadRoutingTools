@@ -612,17 +612,17 @@ def row14_cut_pour(tmp):
     print('14. a pour cut by one join')
     import routing_defaults as rd
     import shove_escape as sh
-    real, rounds = sh.nearest_nets, rd.SHOVE_MEND_ROUNDS
+    real, rounds = sh.nearest, rd.SHOVE_MEND_ROUNDS
     for tag, r in (('fine', FINE), ('coarse', COARSE)):
         _pour_case(tmp, f'{tag}, mended', r, (2, {'A', 'C'}, 0), '')
         rd.SHOVE_MEND_ROUNDS = 0
         try:
             _pour_case(tmp, f'{tag}, not mended', r, (1, {'C'}, 1), 'GND worse')
-            sh.nearest_nets = lambda *a: set()         # only the pour to blame
+            sh.nearest = lambda *a: []         # only the pour to blame
             _pour_case(tmp, f'{tag}, one by one', r, (1, {'C'}, 1),
                        'GND worse')
         finally:
-            sh.nearest_nets, rd.SHOVE_MEND_ROUNDS = real, rounds
+            sh.nearest, rd.SHOVE_MEND_ROUNDS = real, rounds
 
 
 def row15_moved_pour(tmp):
@@ -733,12 +733,80 @@ def row18_again(tmp):
         check(bool(idle), f'{tag}: the first join did nothing')
 
 
+def _plug_board(r):
+    """A card edge: four fingers of J1 on F.Cu, 1.4 mm short of the bottom
+    edge. A's pads stand beside it, their straight way under the fingers'
+    outer ends; C's pads far from it."""
+    b = RoutingBoard(w=40, h=30)
+    pads = ''.join(
+        f'    (pad "{i + 1}" connect rect (at {x} 0) (size 1.5 6) '
+        f'(layers "F.Cu" "F.Mask") (net {b.net(n)} "{n}") (uuid "{b._uid()}"))\n'
+        for i, (x, n) in enumerate(zip((-3.75, -1.25, 1.25, 3.75), 'FGHI')))
+    b.items.append(
+        f'  (footprint "synth:Plug" (layer "F.Cu") (uuid "{b._uid()}") '
+        f'(at 20 25.6)\n    (property "Reference" "J1" (at 0 -4 0) '
+        f'(layer "F.SilkS") (uuid "{b._uid()}")\n      (effects (font '
+        f'(size 0.5 0.5) (thickness 0.1))))\n'
+        f'    (attr exclude_from_pos_files board_only)\n{pads}  )')
+    b.pad('U1', 12.0, 28.9, 'A')
+    b.pad('U2', 28.0, 28.9, 'A')
+    b.pad('U3', 10.0, 5.0, 'C')
+    b.pad('U4', 30.0, 5.0, 'C')
+    return b.text()
+
+
+def _plug_case(tmp, tag, r, want, said, none=False):
+    """The stage on it: `want` = the nets joined, `said` in the log or, with
+    `none`, not."""
+    n, log, _same, path = _stage(tmp, r=r, text=_plug_board(r))
+    nets = {s[0] for s in _copper(path)[0]} & {'A', 'C'}
+    check(n == len(want) and nets == want and (said in log) != none
+          and not _left(tmp),
+          f'{tag}: joined {n}, {sorted(nets)} ({log.strip()[-200:]})')
+    got = _referee(path)
+    if got is None:
+        print(f'SKIP {tag}: no kicad-cli')
+    else:
+        check(got == (2 - len(want), []),
+              f'{tag}: kicad-cli DRC (open, errors) {got}')
+
+
+def row19_fingers(tmp):
+    """The stage's own search keeps out of a card edge's finger strip, which
+    no rule area of the file draws and check_drc grades."""
+    print('19. round a finger strip')
+    for tag, r in (('fine', FINE), ('coarse', COARSE)):
+        _plug_case(tmp, tag, r, {'A', 'C'}, 'keepout', none=True)
+
+
+def row20_blame(tmp):
+    """Row 19 with the search blind to the strip, and A among the nets C's
+    join moved: only the join that laid the copper in the strip is dropped."""
+    print('20. the join that laid it is blamed')
+    import shove_escape as sh
+    real, areas = sh.close, sh.derive_mating_keepouts
+
+    def close(bd, i, pads, *a, **k):
+        ok = real(bd, i, pads, *a, **k)
+        if bd.pcb.nets[i].name == 'C':
+            bd.moved = list(bd.moved) + [n for n, o in bd.pcb.nets.items()
+                                         if o.name == 'A']
+        return ok
+    sh.close, sh.derive_mating_keepouts = close, lambda _pcb: []
+    try:
+        for tag, r in (('fine', FINE), ('coarse', COARSE)):
+            _plug_case(tmp, tag, r, {'C'}, 'keepout')
+    finally:
+        sh.close, sh.derive_mating_keepouts = real, areas
+
+
 def main():
     rows = (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
                 row9_files, row10_settle, row11_order,
                 row12_exit_lane, row13_wide_track, row14_cut_pour,
-                row15_moved_pour, row16_weld, row17_loose, row18_again)
+                row15_moved_pour, row16_weld, row17_loose, row18_again,
+                row19_fingers, row20_blame)
     want = set(sys.argv[1:])            # row numbers; none = all
     for n, row in enumerate(rows, 1):
         if not want or str(n) in want:

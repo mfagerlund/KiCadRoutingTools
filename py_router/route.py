@@ -1718,9 +1718,12 @@ def _shove_escape_stage(output_file, config, project_from=None,
                        min_via_drill=min(v[1] for v in
                                          rules.via_min_of.values()),
                        pcb_data=pcb)
-        return Counter((r.get('type'),) + tuple(sorted(
-            str(r.get(k)) for k in ('net1', 'net2') if r.get(k)))
-            for r in rows)
+        by = {}
+        for r in rows:
+            by.setdefault((r.get('type'),) + tuple(sorted(
+                str(r.get(k)) for k in ('net1', 'net2') if r.get(k))),
+                []).append(r)
+        return by
 
     def _join_all(order, avoid, most=None):
         """(board, {job: nets it moved}, jobs with no way found, jobs the
@@ -1744,6 +1747,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 continue
             if _sh.close(bd, i, [pad], lambda n: names.get(n, str(n))):
                 won[job] = [i] + bd.moved
+                _sh.note(bd, job)
             else:
                 lost.append(job)
                 if not won:
@@ -1795,7 +1799,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
         src = output_file        # the board as it was
 
         def _judge(bd, won):
-            """(why not, nets to blame, new copper KiCad refuses, nets
+            """(why not, joins to blame, new copper KiCad refuses, nets
             closed, the line of a kept board) of bd written to tmp, against
             the board as it was; None: no verdict."""
             nonlocal before, kbefore, after
@@ -1822,6 +1826,18 @@ def _shove_escape_stage(output_file, config, project_from=None,
             pcb_a, bad_a, fills_a = _open(tmp)
             after = bad_a, fills_a
             blame, why, off = set(), [], []
+            new = [(o, names.get(o.net)) for o in new_s + new_v]
+
+            def _of(ids, pieces):
+                """The joins that laid the `pieces` of a finding, the last of
+                them where there are more (the others' stood when it came).
+                Where none is known, or that did not help for some passes, all
+                that laid or moved a net of `ids`."""
+                by = [bd.owner[id(o)][1] for o in pieces if id(o) in bd.owner]
+                by = [j for j in won if j in by][-1:]
+                if by and _pass < defaults.SHOVE_NET_BLAME_PASS:
+                    return set(by)
+                return set(by) | {j for j, n in won.items() if ids & set(n)}
             if set(fills_a) != set(fills):
                 print("  Shove escape: not kept (no exact fill of the "
                       "result); board "
@@ -1833,22 +1849,26 @@ def _shove_escape_stage(output_file, config, project_from=None,
                         else len(pads) > len(bad.get(i, ()))):
                     why.append(f"{names.get(i)} worse")
                     # A pour cut by what the joins laid: theirs is the new
-                    # copper next to each pad it lost. Most joins move some
-                    # track of a ground pour, so all who moved it are blamed
-                    # only where that finds nobody, or did not help twice.
-                    near = (_sh.nearest_nets(new_s + new_v, i, set(pads)
-                                             - set(bad.get(i, ())))
-                            if i in fills else set())
-                    moved = any(i in n for n in won.values())
-                    blame |= near
-                    if not near or (moved and _pass >= 2):
-                        blame.add(i)
+                    # copper next to each pad it lost. A track: the join that
+                    # laid it last.
+                    if i in fills:
+                        for at in set(pads) - set(bad.get(i, ())):
+                            blame |= _of({i}, _sh.nearest(
+                                new_s + new_v, i, [at]))
+                    else:
+                        blame |= _of({i}, [o for o, _n in new if o.net == i])
             for job in won:
                 if job[1:] in bad_a.get(job[0], ()):
-                    blame.add(job[0])
+                    blame.add(job)
                     why.append(f"{names.get(job[0])} still open")
-            for key, n in (_drc(tmp, pcb_a, rules) - before).items():
-                blame |= {i for i, nm in names.items() if nm in key[1:]}
+            for key, rows in _drc(tmp, pcb_a, rules).items():
+                n = len(rows) - len(before.get(key, ()))
+                if n <= 0:
+                    continue
+                ids = {i for i, nm in names.items() if nm in key[1:]}
+                at = [p for p in (_sh.pieces_at(new, r) for r in rows) if p]
+                for p in at or [()]:
+                    blame |= _of(ids, p)
                 why.append(f"{n} new {' '.join(key)}")
             if not why:
                 with ThreadPoolExecutor(2) as ex:
@@ -1862,7 +1882,6 @@ def _shove_escape_stage(output_file, config, project_from=None,
                           "kicad-cli); board "
                       f"{state}")
                     return None
-                hit = set()
                 # KiCad names one clearance error of a via or track and is
                 # silent on its others: with the named one gone the next
                 # shows. Between two items that both stood there before it
@@ -1872,23 +1891,28 @@ def _shove_escape_stage(output_file, config, project_from=None,
                     if key[0] in _PAIR_FINDINGS and len(key) == 3 \
                             and set(key[1:]) <= old:
                         continue
-                    hit |= kafter[1][key]
-                    off += [o for nm, x, y in kafter[3].get(key, ())
+                    at = [o for nm, x, y in kafter[3].get(key, ())
                             for o in new_s + new_v if names.get(o.net) == nm
                             and any(abs(px - x) < 1e-3 and abs(py - y) < 1e-3
                                     for px, py in (
                                         [(o.x, o.y)] if isinstance(o, _sh.Via)
                                         else [(o.x1, o.y1), (o.x2, o.y2)]))]
+                    off += at
+                    ids = {i for i, nm in names.items()
+                           if nm in kafter[1][key]}
+                    for o in at or [None]:
+                        blame |= _of(ids, [o] if o else [])
                     why.append(f"KiCad: {n} new {key[0]} "
                                f"{sorted(kafter[1][key])}")
                 won_n = {names.get(j[0]) for j in won}
                 for nm in set(kafter[2]) | won_n:
                     was = kbefore[2][nm]
                     if kafter[2][nm] > max(0, was - (nm in won_n)):
-                        hit.add(nm)
+                        ids = {i for i, n in names.items() if n == nm}
+                        blame |= _of(ids, [] if ids & set(fills) else [
+                            o for o, n in new if n == nm])
                         why.append(f"KiCad: {nm} open {was} -> "
                                    f"{kafter[2][nm]}")
-                blame |= {i for i, nm in names.items() if nm in hit}
             shut = [i for i in bad if i not in bad_a]
             return why, blame, off, shut, (
                 f"{len(won)} pad(s) joined, {len(shut)} net(s) closed, open "
@@ -1926,6 +1950,11 @@ def _shove_escape_stage(output_file, config, project_from=None,
                         # Tried again when it is off still: the pour is
                         # another one once the nets moved for it lie anew.
                         done = True
+                        # (laid for the join whose copper cut the pour there)
+                        by = [bd.owner[id(o)][1] for o in _sh.nearest(
+                            [o for o in bd.segs + bd.vias
+                             if id(o) in bd.owner], i, [(x, y)])]
+                        _sh.note(bd, by[0] if by else None)
                         break
                     tried.add((state_, (i, x, y)))
                 if not done:
@@ -1960,6 +1989,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
                     none += 1
                     continue
                 trial = {**won, job: [i] + bd.moved}
+                _sh.note(bd, job)
                 got = _judge(bd, trial)
                 if got is not None and got[0]:
                     got = _mend(bd, trial, got)
@@ -1999,7 +2029,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
 
         dropped, avoid, again = set(), [], set()
         noway, _pass = set(), 0       # noway: none on the board as it was
-        for _pass in range(4):
+        for _pass in range(defaults.SHOVE_PASSES):
             order = [j for j in jobs if j not in dropped]
             bd, won, lost, rest, stuck = _join_all(order, avoid)
             dropped |= set(lost)
@@ -2070,10 +2100,11 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 print(f"  Shove escape: kept -- {line}, "
                       f"{_time.time() - t0:.1f} s")
                 return closed
-            out = {job for job, nets in won.items() if blame & set(nets)}
+            out = {job for job in won if job in blame}
             # New copper KiCad refuses, for what the router does not model:
             # once more round it, before the pad is given up.
-            laid = {job for job in out if {o.net for o in off} & set(won[job])}
+            by = {bd.owner[id(o)][1] for o in off if id(o) in bd.owner}
+            laid = {job for job in out if job in by}
             back = laid - again
             if back:
                 avoid += off

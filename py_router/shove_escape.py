@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+from net_keepouts import derive_mating_keepouts
 
 EPS = 1e-4                 # mm, slack of every exact comparison (KiCad: 1 nm)
 NEAR = 1.0                 # mm of clearance the exact check looks for, at least
@@ -256,6 +257,12 @@ class Board:
         self.keepouts = [k for k in (info.keepouts or [])
                          if not (k.get('tracks_allowed', True)
                                  and k.get('vias_allowed', True))]
+        # The contact fingers and finger strips of an edge connector: no rule
+        # area of the file, but the router's DRC grades them (#1116, #2022).
+        # A finger's exit and via place are preferences, graded by nothing.
+        self.keepouts += [k for k in derive_mating_keepouts(pcb)
+                          if k.get('finger_band') not in ('exit', 'place')]
+        self.owner = {}           # id(new piece) -> (piece, join) (note)
         self._boxes()
         self.fixed_maps = {}      # what _fixed_map worked out, by window
         self.reach = {}           # net -> how far a search looks (_reach)
@@ -282,6 +289,14 @@ class Board:
 
     def restore(self, snap):
         self.segs, self.vias = list(snap[0]), list(snap[1])
+
+    def binds(self, k, net):
+        """Whether keep-out `k` binds copper of `net`: a finger's column every
+        net but the finger's own, its tail only that one, any other all."""
+        if k.get('finger_band') not in ('column', 'tail'):
+            return True
+        n = self.pcb.nets.get(net)
+        return n is not None and n.name in k['nets']
 
     def asks(self, net):
         """The most any rule asks between copper of `net` and other copper."""
@@ -396,7 +411,8 @@ class Board:
         for k in self.keepouts:
             if k.get('vias_allowed' if is_via else 'tracks_allowed', True):
                 continue
-            if not any(self.layers[l] in k['layers'] for l in layers):
+            if not any(self.layers[l] in k['layers'] for l in layers) \
+                    or not self.binds(k, item.net):
                 continue
             if _seg_polys(s, [k['polygon']]) - hw < -EPS:
                 out.append(None)
@@ -738,6 +754,8 @@ def _fixed_map(bd, net, win, hw, vr, dr, S):
             T[l][sl][d < R.edge_clearance + hw - S] = True
         V[sl][d < R.edge_clearance + vr - S] = True
     for k in bd.keepouts:
+        if not bd.binds(k, net):
+            continue
         P = np.asarray(k['polygon'], float)
         sl = win.slab(P[:, 0].min() - vr, P[:, 1].min() - vr,
                       P[:, 0].max() + vr, P[:, 1].max() + vr)
@@ -1640,16 +1658,40 @@ def _widen(bd, widths):
         o.new = False
 
 
-def nearest_nets(items, net, points):
-    """The nets of those `items` (Seg / Via, not of `net`) that lie nearest to
-    each of `points`."""
+def note(bd, join):
+    """Enter every new piece on the board that no join is entered for as laid
+    by `join`. (The piece is kept with it, so that its id stays its own.)"""
+    for o in bd.segs + bd.vias:
+        if o.orig is None:
+            bd.owner.setdefault(id(o), (o, join))
+
+
+def nearest(items, net, points):
+    """Those `items` (Seg / Via, not of `net`) that lie nearest to each of
+    `points`."""
     def gap(o, x, y):
         if isinstance(o, Via):
             return math.hypot(o.x - x, o.y - y) - o.size / 2
         return _pt_seg(x, y, o.x1, o.y1, o.x2, o.y2) - o.w / 2
     other = [o for o in items if o.net != net]
-    return {min(other, key=lambda o: gap(o, x, y)).net
-            for x, y in points} if other else set()
+    return [min(other, key=lambda o: gap(o, x, y))
+            for x, y in points] if other else []
+
+
+def pieces_at(items, row):
+    """Those of `items` ((Seg / Via, net name)) the finding `row` of check_drc names: a
+    track by its two ends, a via by its centre."""
+    nets = {row.get('net1'), row.get('net2')}
+    at = [v for v in row.values() if isinstance(v, (tuple, list))
+          and len(v) in (2, 4) and all(isinstance(c, (int, float)) for c in v)]
+
+    def same(a, b):
+        return len(a) == len(b) and max(
+            abs(p - q) for p, q in zip(a, b)) < 1e-3
+    return [o for o, name in items if name in nets and any(
+        same(v, e) for v in at for e in (
+            [(o.x, o.y)] if isinstance(o, Via) else
+            [(o.x1, o.y1, o.x2, o.y2), (o.x2, o.y2, o.x1, o.y1)]))]
 
 
 def changes(bd: Board):
