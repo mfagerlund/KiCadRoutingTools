@@ -8632,6 +8632,11 @@ def nudge_grazing_microshift(results, pcb_data: PCBData, scope_net_ids=None,
                                       s.end_x, s.end_y,
                                       base_clearance=npth_clr) < hole_thr
 
+    from dataclasses import replace
+    from check_connected import _point_in_pad
+    from net_queries import pad_on_layer
+    from pair_exchange import board_run
+    _draw_back = board_run()
     MAX_ROUNDS = 3   # a fixed worst offender can expose the second-worst
 
     for net_id, net_segs in ticking(segs_by_net.items()):
@@ -8749,6 +8754,28 @@ def nudge_grazing_microshift(results, pcb_data: PCBData, scope_net_ids=None,
                                for a, b in zip(pts, pts[1:]) if a != b]
                         candidates.append(([s], new))
 
+                def draw_back_candidates(px, py, qx, qy):
+                    # The track's loose end, inside its own pad, drawn back along
+                    # the track: it only takes copper away, so `max_shift` does
+                    # not bind it. The grid point an end lands on can lie past
+                    # the pad's centre, towards the next pad of a fine-pitch row.
+                    if any(g is not s and (vk(g.start_x, g.start_y) == vk(px, py)
+                                           or vk(g.end_x, g.end_y) == vk(px, py)) for g in net_segs):
+                        return
+                    if vk(px, py) in via_keys or not any(
+                            _point_in_pad(px, py, p) and pad_on_layer(p, s.layer) for p in net_pads):
+                        return
+                    for m in (1.0, 1.8, 3.0):
+                        d = (shortfall + MARGIN) * m
+                        if d >= seg_len / 2.0:
+                            break
+                        to = (round(px + (qx - px) * d / seg_len, 4), round(py + (qy - py) * d / seg_len, 4))
+                        if not any(_point_in_pad(*to, p) for p in net_pads):
+                            break
+                        ends = ((qx, qy), to) if (s.end_x, s.end_y) == (px, py) else (to, (qx, qy))
+                        candidates.append(([s], [replace(s, start_x=ends[0][0], start_y=ends[0][1],
+                                                         end_x=ends[1][0], end_y=ends[1][1])]))
+
                 # Preference: slide the endpoint nearest the approach, then a
                 # bow, then the far endpoint (a short segment may rotate a hair).
                 near_v = (s.start_x, s.start_y) if t <= 0.5 else (s.end_x, s.end_y)
@@ -8761,6 +8788,8 @@ def nudge_grazing_microshift(results, pcb_data: PCBData, scope_net_ids=None,
                     vertex_candidates(*near_v)
                 if seg_len <= 2 * required:
                     vertex_candidates(*far_v)
+                if _draw_back:
+                    draw_back_candidates(*near_v, *far_v)
 
                 for old, new in candidates:
                     if not all(clears(g.start_x, g.start_y, g.end_x, g.end_y,
