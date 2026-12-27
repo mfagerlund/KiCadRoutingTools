@@ -39,6 +39,15 @@ const BITMAP_GROW_MARGIN: i32 = 128;
 /// far below this. Beyond the cap, cells go to the overflow sets.
 const BITMAP_MAX_CELLS: i64 = 1 << 26;
 
+/// splitmix64's finalizer.
+#[inline]
+fn mix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E3779B97F4A7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
 /// The `n` bits of `src` starting at bit `s`, OR-ed into `dst` starting at bit
 /// `d` (bit i of a slice = bit i & 63 of word i >> 6). The same result as
 /// testing and setting each of the `n` bits in turn, a destination word at a
@@ -65,6 +74,35 @@ fn copy_bit_run(src: &[u64], s: usize, dst: &mut [u64], d: usize, n: usize) {
 }
 
 impl BlockedBitmap {
+    /// Every nonzero run of 64 cells of `layer`'s window, as (key, bits): the
+    /// runs start at multiples of 64 in absolute x, so the same cells give the
+    /// same runs whatever window they are held in.
+    fn for_each_word(&self, layer: usize, mut f: impl FnMut(u64, u64)) {
+        if self.width <= 0 { return; }
+        let bits = &self.bits[layer * self.words_per_layer..(layer + 1) * self.words_per_layer];
+        if bits.iter().all(|&w| w == 0) { return; }
+        let w = self.width as i64;
+        let x0 = self.min_x as i64;
+        for j in 0..self.height as i64 {
+            let row = j * w;
+            let mut ax = x0 & !63;
+            while ax < x0 + w {
+                let lo = (ax - x0).max(0);
+                let hi = (ax + 64 - x0).min(w);
+                let n = (hi - lo) as u32;
+                let at = (row + lo) as usize;
+                let (i, sh) = (at >> 6, (at & 63) as u32);
+                let mut v = bits[i] >> sh;
+                if sh > 0 && n > 64 - sh { v |= bits[i + 1] << (64 - sh); }
+                if n < 64 { v &= (1u64 << n) - 1; }
+                if v != 0 {
+                    f(pack_xy((ax >> 6) as i32, self.min_y + j as i32), v << (x0 + lo - ax));
+                }
+                ax += 64;
+            }
+        }
+    }
+
     fn new(num_layers: usize) -> Self {
         Self {
             min_x: 0,
@@ -1063,6 +1101,50 @@ impl GridObstacleMap {
         bm(&self.blocked_bitmap, 4, &mut h);
         bm(&self.static_blocked_bitmap, 5, &mut h);
         bm(&self.static_via_bitmap, 6, &mut h);
+        for &(a, b, c, d) in self.bga_zones.iter() {
+            h = h.wrapping_add(item(7, ((a as u32 as u64) << 32) | (b as u32 as u64),
+                                    ((c as u32 as u64) << 32) | (d as u32 as u64)));
+        }
+        h = h.wrapping_add(item(8, self.bga_proximity_radius as u32 as u64, self.num_layers as u64));
+        for (&k, &v) in self.stub_proximity.iter() { h = h.wrapping_add(item(9, k, v as u32 as u64)); }
+        for (layer, m) in self.layer_proximity_costs.iter().enumerate() {
+            m.for_each(|k, v| { h = h.wrapping_add(item(10 + (layer as u64) * 16, k, v as u32 as u64)); });
+        }
+        for &k in self.allowed_cells.iter() { h = h.wrapping_add(item(11, k, 0)); }
+        for &k in self.free_via_positions.iter() { h = h.wrapping_add(item(12, k, 0)); }
+        for (&k, &v) in self.cross_layer_tracks.iter() { h = h.wrapping_add(item(13, k, v as u64)); }
+        for (layer, m) in self.layer_region_costs.iter().enumerate() {
+            m.for_each(|k, v| { h = h.wrapping_add(item(14 + (layer as u64) * 16, k, v as u32 as u64)); });
+        }
+        h
+    }
+
+    /// `content_digest`'s answer to "are these two maps equal", for a caller
+    /// that only compares: the same content, taken a store tile or a bitmap
+    /// word at a time instead of a cell at a time. Equal maps give equal
+    /// digests however they were stamped (tiles and words sit at absolute
+    /// positions). The two digests are not comparable with each other.
+    pub fn search_digest(&self) -> u64 {
+        #[inline]
+        fn item(tag: u64, key: u64, val: u64) -> u64 {
+            mix64(mix64(mix64(tag) ^ key) ^ val)
+        }
+        let mut h: u64 = 0;
+        for (layer, cells) in self.blocked_cells.iter().enumerate() {
+            cells.tile_hashes(|k, t| h = h.wrapping_add(item(1 + (layer as u64) * 16, k, t)));
+        }
+        self.blocked_vias.tile_hashes(|k, t| h = h.wrapping_add(item(2, k, t)));
+        for (r, rung) in self.blocked_vias_rungs.iter().enumerate() {
+            rung.tile_hashes(|k, t| h = h.wrapping_add(item(3 + (r as u64) * 16, k, t)));
+        }
+        for (b, tag) in [(&self.blocked_bitmap, 4u64), (&self.static_blocked_bitmap, 5), (&self.static_via_bitmap, 6)] {
+            for layer in 0..b.num_layers {
+                let t = tag + (layer as u64) * 16;
+                b.for_each_word(layer, |k, w| h = h.wrapping_add(item(t, k, w)));
+                // (tag 15: a cell of the overflow set is no word)
+                for &k in b.overflow[layer].iter() { h = h.wrapping_add(item(15 + t * 65536, k, 0)); }
+            }
+        }
         for &(a, b, c, d) in self.bga_zones.iter() {
             h = h.wrapping_add(item(7, ((a as u32 as u64) << 32) | (b as u32 as u64),
                                     ((c as u32 as u64) << 32) | (d as u32 as u64)));

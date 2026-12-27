@@ -243,6 +243,28 @@ impl CountGrid {
             },
         )
     }
+
+    /// (tile key, hash of its counts) of every tile holding a present cell.
+    /// The key is the tile's place on the grid, so equal grids give the same
+    /// pairs, in any order.
+    pub fn tile_hashes(&self, mut f: impl FnMut(u64, u64)) {
+        const P: u64 = 0x9FB21C651E98DF25;
+        for (i, t) in self.tiles.iter().enumerate() {
+            if self.nonzero[i] == 0 { continue; }
+            let mut l = [1u64, 2, 3, 4];
+            for c in t.chunks_exact(16) {
+                for (k, l) in l.iter_mut().enumerate() {
+                    let w = (c[4 * k] as u64) | (c[4 * k + 1] as u64) << 16
+                        | (c[4 * k + 2] as u64) << 32 | (c[4 * k + 3] as u64) << 48;
+                    let z = (*l ^ w).wrapping_mul(P);
+                    *l = z ^ (z >> 32);
+                }
+            }
+            let mut z = 0u64;
+            for v in l { z = (z.rotate_left(29) ^ v).wrapping_mul(P); z ^= z >> 32; }
+            f(self.keys[i], z);
+        }
+    }
 }
 
 #[cfg(test)]

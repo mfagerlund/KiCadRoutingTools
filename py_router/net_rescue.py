@@ -55,11 +55,13 @@ Design constraints (#331/#371 review):
 import env_knobs
 import contextlib
 import hashlib
+import marshal
 import math
+import operator
 import os
 import collections as _c
 import time
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 from typing import Dict, List, Optional, Tuple
 
 import mask_openings
@@ -1238,6 +1240,56 @@ def exhausted_reset() -> None:
     _EXHAUSTED_HITS[0] = 0
 
 
+#: Dataclass type -> (the fields its repr shows, a getter of them as a tuple).
+_SHOWN: Dict[type, tuple] = {}
+
+
+def _shown(cls):
+    got = _SHOWN.get(cls)
+    if got is None:
+        names = [f.name for f in fields(cls) if f.repr]
+        get = operator.attrgetter(*names) if names else lambda _x: ()
+        got = _SHOWN[cls] = (names, get if len(names) != 1 else
+                             lambda x, _g=get: (_g(x),))
+    return got
+
+
+def _value_bytes(v) -> bytes:
+    """Bytes that are equal only where repr(v) is, for a digest: marshal walks
+    numbers, strings and lists of them about ten times faster than repr writes
+    them out. What marshal cannot take goes in as its repr. (Equal values can
+    give different bytes, a set in another order: that costs one more search,
+    never a wrong skip.)"""
+    try:
+        return b'm' + marshal.dumps(v, 2)
+    except ValueError:
+        pass
+    if is_dataclass(v) and not isinstance(v, type):
+        names, get = _shown(type(v))
+        return b'd' + _joined([type(v).__qualname__.encode()]
+                              + [_value_bytes(x) for x in get(v)])
+    return b'r' + repr(v).encode('utf-8', 'surrogatepass')
+
+
+def _joined(parts) -> bytes:
+    """`parts` end to end, each after its length."""
+    return b''.join(x for p in parts for x in (len(p).to_bytes(8, 'little'), p))
+
+
+def _items_bytes(items) -> bytes:
+    """`_value_bytes` of a list of board objects of one dataclass, in one go."""
+    items = list(items or ())
+    if not items:
+        return b''
+    cls = type(items[0])
+    if is_dataclass(cls) and all(type(x) is cls for x in items):
+        try:
+            return b'l' + marshal.dumps(list(map(_shown(cls)[1], items)), 2)
+        except ValueError:
+            pass
+    return b'v' + _joined([_value_bytes(x) for x in items])
+
+
 def _exhausted_key(net_id, cfg, src, tgt, bounds):
     """Cheap key of one rung's search: the net, the rung's whole config, its
     seed rows and its fence. Equal keys only gate the exact digest check."""
@@ -1248,11 +1300,11 @@ def _exhausted_key(net_id, cfg, src, tgt, bounds):
         # (opt-in, #2244: the cache is part of the --escalation board passes)
         return None
     try:
-        # (a digest, not the text: the key is kept for the rest of the run, and
-        # the text runs to tens of MB on a board with many keep-outs)
-        c = hashlib.sha256(
-            repr(sorted(vars(cfg).items(), key=lambda kv: kv[0]))
-            .encode('utf-8', 'surrogatepass')).digest()
+        # (a digest, not the bytes: the key is kept for the rest of the run, and
+        # they run to MBs on a board with many keep-outs)
+        c = hashlib.sha256(_joined(
+            [x for k, v in sorted(vars(cfg).items(), key=lambda kv: kv[0])
+             for x in (k.encode(), _value_bytes(v))])).digest()
         # the escalation policy steers necks and via shrinks inside the
         # search; a lap sub-run turns it off, so it belongs in the key
         import fab_tiers
@@ -1278,19 +1330,19 @@ def _window_digest(window, net_id) -> int:
     """Exact digest of what the search reads off the window board: its bounds,
     the keep-outs binding the net, and every track, via, zone and pad in it,
     field for field."""
-    parts = [repr(window.board_info.board_bounds),
-             _net_ban_digest(window, net_id)]
-    parts.extend(repr(x) for x in (window.segments or ()))
-    parts.extend(repr(x) for x in (window.vias or ()))
-    parts.extend(repr(x) for x in (getattr(window, 'zones', None) or ()))
+    parts = [repr(window.board_info.board_bounds).encode(),
+             _net_ban_digest(window, net_id).encode('utf-8', 'surrogatepass'),
+             _items_bytes(window.segments), _items_bytes(window.vias),
+             _items_bytes(getattr(window, 'zones', None))]
     for nid in sorted(window.pads_by_net or {}):
-        parts.append(repr((nid, window.pads_by_net[nid])))
-    return hash('\x1f'.join(parts))
+        parts.append(b'%d' % nid)
+        parts.append(_items_bytes(window.pads_by_net[nid]))
+    return hash(_joined(parts))
 
 
 def _exact_digest(obstacles, window, net_id):
     try:
-        return (obstacles.content_digest(), _window_digest(window, net_id))
+        return (obstacles.search_digest(), _window_digest(window, net_id))
     except Exception:                                          # noqa: BLE001
         return None
 
