@@ -39,6 +39,15 @@ const BITMAP_GROW_MARGIN: i32 = 128;
 /// far below this. Beyond the cap, cells go to the overflow sets.
 const BITMAP_MAX_CELLS: i64 = 1 << 26;
 
+/// splitmix64's finalizer.
+#[inline]
+fn mix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E3779B97F4A7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
 /// The `n` bits of `src` starting at bit `s`, OR-ed into `dst` starting at bit
 /// `d` (bit i of a slice = bit i & 63 of word i >> 6). The same result as
 /// testing and setting each of the `n` bits in turn, a destination word at a
@@ -65,6 +74,35 @@ fn copy_bit_run(src: &[u64], s: usize, dst: &mut [u64], d: usize, n: usize) {
 }
 
 impl BlockedBitmap {
+    /// Every nonzero run of 64 cells of `layer`'s window, as (key, bits): the
+    /// runs start at multiples of 64 in absolute x, so the same cells give the
+    /// same runs whatever window they are held in.
+    fn for_each_word(&self, layer: usize, mut f: impl FnMut(u64, u64)) {
+        if self.width <= 0 { return; }
+        let bits = &self.bits[layer * self.words_per_layer..(layer + 1) * self.words_per_layer];
+        if bits.iter().all(|&w| w == 0) { return; }
+        let w = self.width as i64;
+        let x0 = self.min_x as i64;
+        for j in 0..self.height as i64 {
+            let row = j * w;
+            let mut ax = x0 & !63;
+            while ax < x0 + w {
+                let lo = (ax - x0).max(0);
+                let hi = (ax + 64 - x0).min(w);
+                let n = (hi - lo) as u32;
+                let at = (row + lo) as usize;
+                let (i, sh) = (at >> 6, (at & 63) as u32);
+                let mut v = bits[i] >> sh;
+                if sh > 0 && n > 64 - sh { v |= bits[i + 1] << (64 - sh); }
+                if n < 64 { v &= (1u64 << n) - 1; }
+                if v != 0 {
+                    f(pack_xy((ax >> 6) as i32, self.min_y + j as i32), v << (x0 + lo - ax));
+                }
+                ax += 64;
+            }
+        }
+    }
+
     fn new(num_layers: usize) -> Self {
         Self {
             min_x: 0,
@@ -195,6 +233,49 @@ impl BlockedBitmap {
         }
     }
 
+    /// `set` for the cells (gx, gy + k) of the bits k of `cells`.
+    #[inline]
+    fn set_column(&mut self, gx: i32, gy: i32, mut cells: u64, layer: usize) {
+        if cells == 0 { return; }
+        let (lo, hi) = (cells.trailing_zeros() as i32, 63 - cells.leading_zeros() as i32);
+        for end in [gy + lo, gy + hi] {
+            if self.idx(gx, end).is_none() { self.grow_to_include(gx, end); }
+        }
+        match (self.idx(gx, gy + lo), self.idx(gx, gy + hi)) {
+            (Some(first), Some(_)) => {
+                let base = layer * self.words_per_layer;
+                while cells != 0 {
+                    let i = first + (cells.trailing_zeros() as i32 - lo) as usize * self.width as usize;
+                    self.bits[base + (i >> 6)] |= 1u64 << (i & 63);
+                    cells &= cells - 1;
+                }
+            }
+            _ => while cells != 0 {           // (past the window's cap: cell by cell, to the overflow)
+                self.set(gx, gy + cells.trailing_zeros() as i32, layer);
+                cells &= cells - 1;
+            }
+        }
+    }
+
+    /// `clear` for the cells (gx, gy + k) of the bits k of `cells`.
+    #[inline]
+    fn clear_column(&mut self, gx: i32, gy: i32, mut cells: u64, layer: usize) {
+        while cells != 0 {
+            self.clear(gx, gy + cells.trailing_zeros() as i32, layer);
+            cells &= cells - 1;
+        }
+    }
+
+    /// `set` for each cell of (gx, lo..=hi).
+    fn set_span(&mut self, gx: i32, lo: i32, hi: i32, layer: usize) {
+        let (mut y, end) = (lo as i64, hi as i64);
+        while y <= end {
+            let n = (end - y + 1).min(64);
+            self.set_column(gx, y as i32, !0u64 >> (64 - n), layer);
+            y += n;
+        }
+    }
+
     /// The bits of every layer laid out in the window (new_min_x, new_min_y,
     /// new_w, new_h), which must hold the current window. Each old row is one
     /// contiguous bit run that lands as one contiguous run in the new window,
@@ -298,6 +379,35 @@ impl BlockedBitmap {
             }
         }
     }
+}
+
+/// The rows (gx, gy[, layer]) of a stamp as runs (gx, lo, hi, layer) of
+/// consecutive rows that go up one cell at a time, in order: the stamps of
+/// discs, pads and regions list a column's cells one after another. The same
+/// cells the same number of times, so the counts land the same.
+fn for_each_run<const W: usize>(rows: &PyReadonlyArray2<i32>, mut f: impl FnMut(i32, i32, i32, usize)) {
+    let arr = rows.as_array();
+    let mut run: Option<(i32, i32, i32, usize)> = None;
+    let mut take = |gx: i32, gy: i32, layer: usize| {
+        if let Some((x, lo, hi, l)) = run {
+            if x == gx && l == layer && hi.checked_add(1) == Some(gy) {
+                run = Some((x, lo, gy, l));
+                return;
+            }
+            f(x, lo, hi, l);
+        }
+        run = Some((gx, gy, gy, layer));
+    };
+    let layer_of = |r: &[i32]| if W == 3 { r[2] as usize } else { 0 };
+    match arr.as_slice() {
+        Some(flat) if arr.ncols() == W => {
+            for r in flat.chunks_exact(W) { take(r[0], r[1], layer_of(r)); }
+        }
+        _ => for r in arr.rows() {
+            take(r[0], r[1], if W == 3 { r[2] as usize } else { 0 });
+        }
+    }
+    if let Some((x, lo, hi, l)) = run { f(x, lo, hi, l); }
 }
 
 /// Grid-based obstacle map with reference counting for incremental updates.
@@ -729,20 +839,14 @@ impl GridObstacleMap {
 
     pub fn add_blocked_vias_rung_batch(&mut self, rung: usize, vias: PyReadonlyArray2<i32>) {
         if rung == 0 { self.add_blocked_vias_batch(vias); return; }
-        let arr = vias.as_array();
         let m = self.rung_map_mut(rung);
-        for row in arr.rows() {
-            m.inc(row[0], row[1]);
-        }
+        for_each_run::<2>(&vias, |gx, lo, hi, _| m.inc_span(gx, lo, hi, |_, _| {}));
     }
 
     pub fn remove_blocked_vias_rung_batch(&mut self, rung: usize, vias: PyReadonlyArray2<i32>) {
         if rung == 0 { self.remove_blocked_vias_batch(vias); return; }
-        let arr = vias.as_array();
         let m = self.rung_map_mut(rung);
-        for row in arr.rows() {
-            m.dec(row[0], row[1]);
-        }
+        for_each_run::<2>(&vias, |gx, lo, hi, _| m.dec_span(gx, lo, hi, |_, _| {}));
     }
 
     /// Every dynamically blocked via cell at `rung` as a list of (gx, gy) --
@@ -808,17 +912,14 @@ impl GridObstacleMap {
 
     /// Batch add blocked cells from numpy array (shape: N x 3, columns: gx, gy, layer)
     pub fn add_blocked_cells_batch(&mut self, cells: PyReadonlyArray2<i32>) {
-        let arr = cells.as_array();
-        for row in arr.rows() {
-            let gx = row[0];
-            let gy = row[1];
-            let layer = row[2] as usize;
+        for_each_run::<3>(&cells, |gx, lo, hi, layer| {
             if layer < self.num_layers {
-                if self.blocked_cells[layer].inc(gx, gy) {
-                    self.blocked_bitmap.set(gx, gy, layer); // S2: 0->1 transition
-                }
+                let bitmap = &mut self.blocked_bitmap;
+                self.blocked_cells[layer].inc_span(gx, lo, hi, |gy, fresh| {
+                    bitmap.set_column(gx, gy, fresh, layer); // S2: 0->1 transition
+                });
             }
-        }
+        });
     }
 
     /// SPAN form of add_blocked_cells_batch (shape: N x 4, columns:
@@ -834,64 +935,39 @@ impl GridObstacleMap {
     /// call against a 0.17 us cache hit, i.e. ~65 s per route, which is why
     /// the expansion belongs here.
     pub fn add_blocked_cell_spans_batch(&mut self, spans: PyReadonlyArray2<i32>) {
-        let arr = spans.as_array();
-        for row in arr.rows() {
-            let gx = row[0];
-            let lo = row[1];
-            let hi = row[2];
-            let layer = row[3] as usize;
-            if layer >= self.num_layers || hi < lo {
-                continue;
-            }
-            for gy in lo..=hi {
-                if self.blocked_cells[layer].inc(gx, gy) {
-                    self.blocked_bitmap.set(gx, gy, layer); // S2: 0->1 transition
-                }
+        for row in spans.as_array().rows() {
+            let (gx, lo, hi, layer) = (row[0], row[1], row[2], row[3] as usize);
+            if layer < self.num_layers {
+                let bitmap = &mut self.blocked_bitmap;
+                self.blocked_cells[layer].inc_span(gx, lo, hi, |gy, fresh| {
+                    bitmap.set_column(gx, gy, fresh, layer); // S2: 0->1 transition
+                });
             }
         }
     }
 
     /// SPAN form of add_blocked_vias_batch (shape: N x 3: gx, y_lo, y_hi).
     pub fn add_blocked_via_spans_batch(&mut self, spans: PyReadonlyArray2<i32>) {
-        let arr = spans.as_array();
-        for row in arr.rows() {
-            let gx = row[0];
-            let lo = row[1];
-            let hi = row[2];
-            if hi < lo {
-                continue;
-            }
-            for gy in lo..=hi {
-                self.blocked_vias.inc(gx, gy);
-            }
+        for row in spans.as_array().rows() {
+            self.blocked_vias.inc_span(row[0], row[1], row[2], |_, _| {});
         }
     }
 
     /// SPAN form of add_static_blocked_cells_batch (shape: N x 4).
     pub fn add_static_blocked_cell_spans_batch(&mut self, spans: PyReadonlyArray2<i32>) {
-        let arr = spans.as_array();
-        for row in arr.rows() {
-            let gx = row[0];
-            let lo = row[1];
-            let hi = row[2];
-            let layer = row[3] as usize;
-            if layer >= self.num_layers || hi < lo {
-                continue;
-            }
-            for gy in lo..=hi {
-                self.static_blocked_bitmap.set(gx, gy, layer);
+        for row in spans.as_array().rows() {
+            let (gx, lo, hi, layer) = (row[0], row[1], row[2], row[3] as usize);
+            if layer < self.num_layers {
+                self.static_blocked_bitmap.set_span(gx, lo, hi, layer);
             }
         }
     }
 
     /// Batch add blocked vias from numpy array (shape: N x 2, columns: gx, gy)
     pub fn add_blocked_vias_batch(&mut self, vias: PyReadonlyArray2<i32>) {
-        let arr = vias.as_array();
-        for row in arr.rows() {
-            let gx = row[0];
-            let gy = row[1];
-            self.blocked_vias.inc(gx, gy);
-        }
+        for_each_run::<2>(&vias, |gx, lo, hi, _| {
+            self.blocked_vias.inc_span(gx, lo, hi, |_, _| {});
+        });
     }
 
     /// #422: Add a single PERMANENT (static) blocked cell (bitmap only, no
@@ -916,27 +992,18 @@ impl GridObstacleMap {
     /// stored as 1 bit instead of a ~38 B hashmap entry, and are immune to the
     /// per-net remove/restore cycle (never cleared).
     pub fn add_static_blocked_cells_batch(&mut self, cells: PyReadonlyArray2<i32>) {
-        let arr = cells.as_array();
-        for row in arr.rows() {
-            let gx = row[0];
-            let gy = row[1];
-            let layer = row[2] as usize;
+        for_each_run::<3>(&cells, |gx, lo, hi, layer| {
             if layer < self.num_layers {
-                self.static_blocked_bitmap.set(gx, gy, layer);
+                self.static_blocked_bitmap.set_span(gx, lo, hi, layer);
             }
-        }
+        });
     }
 
     /// #422: Batch add PERMANENT (static) blocked via cells (shape: N x 2,
     /// columns gx, gy). Set in the static via bitmap only (no `blocked_vias`
     /// refcount entry). Mirrors add_static_blocked_cells_batch for vias.
     pub fn add_static_blocked_vias_batch(&mut self, vias: PyReadonlyArray2<i32>) {
-        let arr = vias.as_array();
-        for row in arr.rows() {
-            let gx = row[0];
-            let gy = row[1];
-            self.static_via_bitmap.set(gx, gy, 0);
-        }
+        for_each_run::<2>(&vias, |gx, lo, hi, _| self.static_via_bitmap.set_span(gx, lo, hi, 0));
     }
 
     /// SPAN form of add_static_blocked_vias_batch (shape: N x 3: gx, lo, hi).
@@ -944,17 +1011,8 @@ impl GridObstacleMap {
     /// it, a base build (which stamps through that proxy) would fall back to
     /// the cell form and lose the memo density the spans exist for.
     pub fn add_static_blocked_via_spans_batch(&mut self, spans: PyReadonlyArray2<i32>) {
-        let arr = spans.as_array();
-        for row in arr.rows() {
-            let gx = row[0];
-            let lo = row[1];
-            let hi = row[2];
-            if hi < lo {
-                continue;
-            }
-            for gy in lo..=hi {
-                self.static_via_bitmap.set(gx, gy, 0);
-            }
+        for row in spans.as_array().rows() {
+            self.static_via_bitmap.set_span(row[0], row[1], row[2], 0);
         }
     }
 
@@ -1081,29 +1139,67 @@ impl GridObstacleMap {
         h
     }
 
-    /// Remove blocked cells from numpy array (decrements reference count, removes entry when count reaches 0)
-    pub fn remove_blocked_cells_batch(&mut self, cells: PyReadonlyArray2<i32>) {
-        let arr = cells.as_array();
-        for row in arr.rows() {
-            let gx = row[0];
-            let gy = row[1];
-            let layer = row[2] as usize;
-            if layer < self.num_layers {
-                if self.blocked_cells[layer].dec(gx, gy) {
-                    self.blocked_bitmap.clear(gx, gy, layer); // S2: 1->0 transition
-                }
+    /// `content_digest`'s answer to "are these two maps equal", for a caller
+    /// that only compares: the same content, taken a store tile or a bitmap
+    /// word at a time instead of a cell at a time. Equal maps give equal
+    /// digests however they were stamped (tiles and words sit at absolute
+    /// positions). The two digests are not comparable with each other.
+    pub fn search_digest(&self) -> u64 {
+        #[inline]
+        fn item(tag: u64, key: u64, val: u64) -> u64 {
+            mix64(mix64(mix64(tag) ^ key) ^ val)
+        }
+        let mut h: u64 = 0;
+        for (layer, cells) in self.blocked_cells.iter().enumerate() {
+            cells.tile_hashes(|k, t| h = h.wrapping_add(item(1 + (layer as u64) * 16, k, t)));
+        }
+        self.blocked_vias.tile_hashes(|k, t| h = h.wrapping_add(item(2, k, t)));
+        for (r, rung) in self.blocked_vias_rungs.iter().enumerate() {
+            rung.tile_hashes(|k, t| h = h.wrapping_add(item(3 + (r as u64) * 16, k, t)));
+        }
+        for (b, tag) in [(&self.blocked_bitmap, 4u64), (&self.static_blocked_bitmap, 5), (&self.static_via_bitmap, 6)] {
+            for layer in 0..b.num_layers {
+                let t = tag + (layer as u64) * 16;
+                b.for_each_word(layer, |k, w| h = h.wrapping_add(item(t, k, w)));
+                // (tag 15: a cell of the overflow set is no word)
+                for &k in b.overflow[layer].iter() { h = h.wrapping_add(item(15 + t * 65536, k, 0)); }
             }
         }
+        for &(a, b, c, d) in self.bga_zones.iter() {
+            h = h.wrapping_add(item(7, ((a as u32 as u64) << 32) | (b as u32 as u64),
+                                    ((c as u32 as u64) << 32) | (d as u32 as u64)));
+        }
+        h = h.wrapping_add(item(8, self.bga_proximity_radius as u32 as u64, self.num_layers as u64));
+        for (&k, &v) in self.stub_proximity.iter() { h = h.wrapping_add(item(9, k, v as u32 as u64)); }
+        for (layer, m) in self.layer_proximity_costs.iter().enumerate() {
+            m.for_each(|k, v| { h = h.wrapping_add(item(10 + (layer as u64) * 16, k, v as u32 as u64)); });
+        }
+        for &k in self.allowed_cells.iter() { h = h.wrapping_add(item(11, k, 0)); }
+        for &k in self.free_via_positions.iter() { h = h.wrapping_add(item(12, k, 0)); }
+        for (&k, &v) in self.cross_layer_tracks.iter() { h = h.wrapping_add(item(13, k, v as u64)); }
+        for (layer, m) in self.layer_region_costs.iter().enumerate() {
+            m.for_each(|k, v| { h = h.wrapping_add(item(14 + (layer as u64) * 16, k, v as u32 as u64)); });
+        }
+        h
+    }
+
+    /// Remove blocked cells from numpy array (decrements reference count, removes entry when count reaches 0)
+    pub fn remove_blocked_cells_batch(&mut self, cells: PyReadonlyArray2<i32>) {
+        for_each_run::<3>(&cells, |gx, lo, hi, layer| {
+            if layer < self.num_layers {
+                let bitmap = &mut self.blocked_bitmap;
+                self.blocked_cells[layer].dec_span(gx, lo, hi, |gy, gone| {
+                    bitmap.clear_column(gx, gy, gone, layer); // S2: 1->0 transition
+                });
+            }
+        });
     }
 
     /// Remove blocked vias from numpy array (decrements reference count, removes entry when count reaches 0)
     pub fn remove_blocked_vias_batch(&mut self, vias: PyReadonlyArray2<i32>) {
-        let arr = vias.as_array();
-        for row in arr.rows() {
-            let gx = row[0];
-            let gy = row[1];
-            self.blocked_vias.dec(gx, gy);
-        }
+        for_each_run::<2>(&vias, |gx, lo, hi, _| {
+            self.blocked_vias.dec_span(gx, lo, hi, |_, _| {});
+        });
     }
 
     /// SPAN form of remove_blocked_cells_batch (shape: N x 4: gx, y_lo, y_hi, layer).
@@ -1117,36 +1213,21 @@ impl GridObstacleMap {
     /// Each span lists each of its cells exactly once, so refcounts land
     /// identically whether the caller used the cell form or this one.
     pub fn remove_blocked_cell_spans_batch(&mut self, spans: PyReadonlyArray2<i32>) {
-        let arr = spans.as_array();
-        for row in arr.rows() {
-            let gx = row[0];
-            let lo = row[1];
-            let hi = row[2];
-            let layer = row[3] as usize;
-            if layer >= self.num_layers || hi < lo {
-                continue;
-            }
-            for gy in lo..=hi {
-                if self.blocked_cells[layer].dec(gx, gy) {
-                    self.blocked_bitmap.clear(gx, gy, layer); // S2: 1->0 transition
-                }
+        for row in spans.as_array().rows() {
+            let (gx, lo, hi, layer) = (row[0], row[1], row[2], row[3] as usize);
+            if layer < self.num_layers {
+                let bitmap = &mut self.blocked_bitmap;
+                self.blocked_cells[layer].dec_span(gx, lo, hi, |gy, gone| {
+                    bitmap.clear_column(gx, gy, gone, layer); // S2: 1->0 transition
+                });
             }
         }
     }
 
     /// SPAN form of remove_blocked_vias_batch (shape: N x 3: gx, y_lo, y_hi).
     pub fn remove_blocked_via_spans_batch(&mut self, spans: PyReadonlyArray2<i32>) {
-        let arr = spans.as_array();
-        for row in arr.rows() {
-            let gx = row[0];
-            let lo = row[1];
-            let hi = row[2];
-            if hi < lo {
-                continue;
-            }
-            for gy in lo..=hi {
-                self.blocked_vias.dec(gx, gy);
-            }
+        for row in spans.as_array().rows() {
+            self.blocked_vias.dec_span(row[0], row[1], row[2], |_, _| {});
         }
     }
 

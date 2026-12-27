@@ -21,15 +21,22 @@ route.py under `--escalation board` only (#2244).
 import copy
 import hashlib
 import math
+import os
+import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__),
+                                                '..', 'rust_router')))
+import rust_alloc  # noqa: F401  (before grid_router loads, #419)
+from grid_router import (ShovePolys, shove_groups, shove_search, shove_stamp,
+                         shove_pt_seg as _pt_seg, shove_seg_seg as _seg_seg)
 from net_keepouts import derive_mating_keepouts
 
 EPS = 1e-4                 # mm, slack of every exact comparison (KiCad: 1 nm)
-_DIAG = math.sqrt(0.5)
 NEAR = 1.0                 # mm of clearance the exact check looks for, at least
 STEP = 0.05                # mm, raster
 STEP_FINE = 0.025          # mm, raster of a small window
@@ -129,59 +136,122 @@ class Via:
         self.locked, self.orig, self.new = locked, orig, new
 
 
+class _Items(list):
+    """The tracks or the vias of a board, with where each lies and its net as
+    arrays, for the questions that go over all of them. The arrays follow what
+    is added and taken out; anything else has them worked out anew. (Where an
+    item lies and its net never change; its width does, so that is not in.)"""
+    _a = None                 # rows of x low, y low, x high, y high, net
+    _most = None              # the greatest width any of them has had
+
+    @staticmethod
+    def _widest(items):
+        return max((max(o.size, o.drill) if isinstance(o, Via) else o.w
+                    for o in items), default=0.0)
+
+    def most(self):
+        if self._most is None:
+            self._most = self._widest(self)
+        return self._most
+
+    def grown(self, item):
+        """`item` was made wider."""
+        if self._most is not None:
+            self._most = max(self._most, self._widest((item,)))
+
+    @staticmethod
+    def _rows(items):
+        return np.array([(o.x, o.y, o.x, o.y, o.net) if isinstance(o, Via) else
+                         (o.x1 if o.x1 < o.x2 else o.x2,
+                          o.y1 if o.y1 < o.y2 else o.y2,
+                          o.x2 if o.x1 < o.x2 else o.x1,
+                          o.y2 if o.y1 < o.y2 else o.y1, o.net)
+                         for o in items], float).reshape(-1, 5)
+
+    def at(self):
+        n = len(self)
+        if self._a is None:
+            self._a = self._rows(self)
+        return self._a[:n]
+
+    def copy(self):
+        out = _Items(self)
+        if self._a is not None:
+            out._a = self._a[:len(self)].copy()
+        out._most = self._most
+        return out
+
+    def extend(self, items):
+        items = list(items)
+        n = len(self)
+        super().extend(items)
+        if self._most is not None:
+            self._most = max(self._most, self._widest(items))
+        if self._a is not None:
+            if len(self) > len(self._a):
+                more = np.empty((len(self) + 256, 5))
+                more[:n] = self._a[:n]
+                self._a = more
+            self._a[n:len(self)] = self._rows(items)
+
+    def append(self, item):
+        self.extend((item,))
+
+    def __iadd__(self, items):
+        self.extend(items)
+        return self
+
+    def remove(self, item):
+        i = self.index(item)
+        super().__delitem__(i)
+        if self._a is not None:
+            n = len(self)
+            self._a[i:n] = self._a[i + 1:n + 1].copy()
+
+    def _anew(name):                                      # noqa: N805
+        def f(self, *a, **k):
+            self._a = self._most = None
+            return getattr(list, name)(self, *a, **k)
+        return f
+    for _n in ('__setitem__', '__delitem__', 'insert', 'pop', 'clear',
+               'reverse', 'sort', '__imul__'):
+        locals()[_n] = _anew(_n)
+    del _anew, _n
+
+    def within(self, x0, y0, x1, y1):
+        """Those that reach into the box by their axis, in their order."""
+        if not self:
+            return []
+        a = self.at()
+        return [self[i] for i in np.nonzero(
+            (a[:, 2] >= x0) & (a[:, 0] <= x1)
+            & (a[:, 3] >= y0) & (a[:, 1] <= y1))[0].tolist()]
+
+    def of(self, net):
+        """Those of `net`, in their order."""
+        if not self:
+            return []
+        return [self[i] for i in np.nonzero(self.at()[:, 4] == net)[0].tolist()]
+
+
 class PadCu:
     """A pad's copper as polygons grown by a radius, and its hole."""
     __slots__ = ('net', 'polys', 'r', 'layers', 'hole', 'plated', 'clear',
-                 'x', 'y', 'ref', 'box', 'slack', 'hole_t', 'hole_v', 'near')
+                 'x', 'y', 'ref', 'box', 'slack', 'hole_t', 'hole_v', 'near',
+                 '_cu')
+
+    @property
+    def cu(self):
+        """Its polygons in the crate, for the distances from them."""
+        try:
+            return self._cu
+        except AttributeError:
+            self._cu = _polys(self.polys)
+            return self._cu
 
 
-def _pt_seg(px, py, x1, y1, x2, y2):
-    dx, dy = x2 - x1, y2 - y1
-    d2 = dx * dx + dy * dy
-    t = 0.0 if d2 == 0 else max(0.0, min(1.0, ((px - x1) * dx
-                                               + (py - y1) * dy) / d2))
-    return math.hypot(px - x1 - t * dx, py - y1 - t * dy)
-
-
-def _seg_seg(a, b):
-    """Distance between the segments a and b, each (x1, y1, x2, y2)."""
-    ax, ay, bx, by = a
-    cx, cy, dx, dy = b
-
-    def side(px, py, qx, qy, rx, ry):
-        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
-    s1, s2 = side(ax, ay, bx, by, cx, cy), side(ax, ay, bx, by, dx, dy)
-    s3, s4 = side(cx, cy, dx, dy, ax, ay), side(cx, cy, dx, dy, bx, by)
-    if s1 * s2 < 0 and s3 * s4 < 0:
-        return 0.0
-    return min(_pt_seg(ax, ay, *b), _pt_seg(bx, by, *b),
-               _pt_seg(cx, cy, *a), _pt_seg(dx, dy, *a))
-
-
-def _inside(px, py, poly):
-    hit = False
-    j = len(poly) - 1
-    for i in range(len(poly)):
-        xi, yi = poly[i]
-        xj, yj = poly[j]
-        if (yi > py) != (yj > py) and \
-                px < (xj - xi) * (py - yi) / (yj - yi) + xi:
-            hit = not hit
-        j = i
-    return hit
-
-
-def _seg_polys(s, polys):
-    best = float('inf')
-    for poly in polys:
-        if len(poly) > 2 and _inside(s[0], s[1], poly):
-            return 0.0
-        for i in range(len(poly)):
-            q = poly[(i + 1) % len(poly)]
-            best = min(best, _seg_seg(s, (*poly[i], *q)))
-            if best == 0.0:
-                return 0.0
-    return best
+def _polys(polys):
+    return ShovePolys([[(float(x), float(y)) for x, y in p] for p in polys])
 
 
 class Board:
@@ -301,52 +371,50 @@ class Board:
                         + [max(v) for v in rules.via_min_of.values()]) / 2
         self.paths = {}           # what _search found, by all it read
         self.work = [0, 0]
-        self.gaps = {}
-        self.seen = [], None, None, None      # the tracks `beside` was asked of last
+        self.nets = {o.net for os in (self.segs, self.vias, self.pads)
+                     for o in os}
+        self.asked = {}           # net -> what most_asked said
+        self.grouped = {}         # net -> what groups last said, and of what
+        self.rings = {}           # id(polygon) -> (it, its box, in the crate)
+
+    @property
+    def wide(self):
+        """No item reaches further than this from its axis."""
+        return max(self._segs.most(), self._vias.most()) / 2 + 1e-6
+
+    @property
+    def segs(self):
+        return self._segs
+
+    @segs.setter
+    def segs(self, items):
+        self._segs = items if isinstance(items, _Items) else _Items(items)
+
+    @property
+    def vias(self):
+        return self._vias
+
+    @vias.setter
+    def vias(self, items):
+        self._vias = items if isinstance(items, _Items) else _Items(items)
 
     def _boxes(self):
         """The boxes of the items no search moves, as arrays."""
         self.pad_box = np.array([p.near for p in self.pads],
                                 float).reshape(-1, 4)
-        # (each pad's copper and hole, grown by what the pad itself asks)
-        spans = [_spans(*[np.array([q[k] for g in p.polys for q in g]
-                                   + ([p.hole[k]] if p.hole else []), float)
-                          for k in (0, 1)],
-                        max(p.r + p.slack, p.hole[2] if p.hole else 0.0)
-                        + max([p.clear] + ([p.hole_t, p.hole_v]
-                                           if p.hole else [])))
-                 for p in self.pads]
-        self.pad_span = np.array(spans, float).reshape(-1, 8).T
         self.edge_box = np.array(
             [(min(e[0], e[2]), min(e[1], e[3]), max(e[0], e[2]),
               max(e[1], e[3])) for e in self.edges], float).reshape(-1, 4)
+        self.slack = max((p.slack for p in self.pads), default=0.0)
 
-    def beside(self, net, layer, a, hw):
-        """The tracks of other nets, on `layer` (None = any), that copper of
-        `net` along the segment `a`, `hw` wide to each side, can be too close
-        to, in their order. A track is replaced, never changed, so the same
-        ones have the same array."""
-        if self.seen[1] is None or self.seen[0] != self.segs:
-            t = np.array([(s.x1, s.y1, s.x2, s.y2, s.w / 2, s.layer, s.net)
-                          for s in self.segs], float).reshape(-1, 7).T
-            self.seen = list(self.segs), _spans(
-                t[[0, 2]], t[[1, 3]], t[4]), t[5], t[6]
-        k = _meets(self.seen[1], a, hw + self.gap(net)) & (self.seen[3] != net)
-        if layer is not None:
-            k &= self.seen[2] == layer
-        return [self.segs[i] for i in np.nonzero(k)[0].tolist()]
-
-    def gap(self, net):
-        """The most any rule asks between copper of `net` and a track or pad,
-        but for what the pad itself asks."""
-        if net not in self.gaps:
-            R = self.rules
-            self.gaps[net] = max(
-                [R.hole_clearance, R.hole_to_hole]
-                + [R.clear(net, n, l) for n in {
-                    o.net for o in self.segs + self.vias + self.pads}
-                   for l in range(len(self.layers))]) + 2 * EPS
-        return self.gaps[net]
+    def ring(self, poly):
+        """(polygon, its box, in the crate) of a pour or keep-out, remembered."""
+        got = self.rings.get(id(poly))
+        if got is None:
+            P = np.asarray(poly, float)
+            got = self.rings[id(poly)] = (
+                poly, (*P.min(0).tolist(), *P.max(0).tolist()), _polys([poly]))
+        return got
 
     # -- transactions -----------------------------------------------------
     def price(self, o):
@@ -359,10 +427,11 @@ class Board:
             1 + self.cuts.get(o.net, 0) + bool(o.new)
 
     def snapshot(self):
-        return list(self.segs), list(self.vias)
+        return self.segs.copy(), self.vias.copy()
 
     def restore(self, snap):
-        self.segs, self.vias = list(snap[0]), list(snap[1])
+        self.segs, self.vias = (s.copy() if isinstance(s, _Items) else list(s)
+                                for s in snap)
 
     def binds(self, k, net):
         """Whether keep-out `k` binds copper of `net`: a finger's column every
@@ -380,6 +449,15 @@ class Board:
                       for k in {(o.net, l) for o in self.segs + self.vias
                                 for l in range(len(self.layers))}])
 
+    def most_asked(self, net):
+        """No item of the board, now or later, is kept further from `net`."""
+        if net not in self.asked:
+            R = self.rules
+            self.asked[net] = R.hole_clearance + R.hole_to_hole + max(
+                R.clear(net, n, l) for n in self.nets | {net}
+                for l in range(len(self.layers)))
+        return self.asked[net]
+
     def near(self, net):
         """How far from copper of `net` the axis of a track or the centre of a
         via that conflicts with it can lie. A wide track reaches further."""
@@ -395,10 +473,9 @@ class Board:
         def near(a, b, c, d):
             return c >= x0 - m and a <= x1 + m and d >= y0 - m and b <= y1 + m
         b = copy.copy(self)
-        b.segs = [s for s in self.segs
-                  if near(min(s.x1, s.x2), min(s.y1, s.y2),
-                          max(s.x1, s.x2), max(s.y1, s.y2))]
-        b.vias = [v for v in self.vias if near(v.x, v.y, v.x, v.y)]
+        b.grouped = {}
+        b.segs = self.segs.within(x0 - m, y0 - m, x1 + m, y1 + m)
+        b.vias = self.vias.within(x0 - m, y0 - m, x1 + m, y1 + m)
         b.pads = [p for p in self.pads if near(*p.near)]
         b.edges = [e for e in self.edges
                    if near(min(e[0], e[2]), min(e[1], e[3]),
@@ -421,17 +498,19 @@ class Board:
         x0, x1 = min(s[0], s[2]) - hw, max(s[0], s[2]) + hw
         y0, y1 = min(s[1], s[3]) - hw, max(s[1], s[3]) + hw
         pad = self.near(item.net)
-        layer = None if is_via else item.layer
+        net, layer = item.net, None if is_via else item.layer
         xa, xb, ya, yb = x0 - pad, x1 + pad, y0 - pad, y1 + pad
-        for o in self.beside(item.net, layer, s, hw):
+        for o in self.segs.within(xa, ya, xb, yb):
+            if o.net == net or not (is_via or o.layer == layer):
+                continue
             d = _seg_seg(s, (o.x1, o.y1, o.x2, o.y2)) - o.w / 2
             bad = d < hw + R.clear(item.net, o.net, o.layer) - EPS
             if is_via and d < item.drill / 2 + R.hole_clearance - EPS:
                 bad = True
             if bad:
                 out.append(o)
-        for v in self.vias:
-            if v.x < xa or v.x > xb or v.y < ya or v.y > yb or v is item:
+        for v in self.vias.within(xa, ya, xb, yb):
+            if v is item:
                 continue
             d = _pt_seg(v.x, v.y, *s)
             bad = False
@@ -450,13 +529,11 @@ class Board:
                 out.append(v)
         if movable_only:
             return out
-        for i in np.nonzero(_meets(self.pad_span, s, hw + self.gap(
-                item.net)))[0].tolist():
-            p = self.pads[i]
+        for p in _in_box(self.pads, self.pad_box, xa, ya, xb, yb):
             on = [l for l in layers if l in p.layers]
             if p.net != item.net or p.net == 0:
                 if on:
-                    d = _seg_polys(s, p.polys) - p.r - p.slack
+                    d = p.cu.seg(s) - p.r - p.slack
                     c = max(p.clear, max(R.clear(item.net, p.net, l)
                                          for l in on))
                     if d - hw < c - EPS or (is_via and d - item.drill / 2
@@ -466,7 +543,7 @@ class Board:
                         - hw < (p.hole_v if is_via else p.hole_t) - EPS:
                     out.append(None)
             elif is_via and on and not p.hole and \
-                    _seg_polys(s, p.polys) - p.r < hw - EPS:
+                    p.cu.seg(s) - p.r < hw - EPS:
                 out.append(None)             # no via in a pad
             if is_via and p.hole and math.hypot(
                     p.hole[0] - item.x, p.hole[1] - item.y) - p.hole[2] \
@@ -481,7 +558,7 @@ class Board:
             if not any(self.layers[l] in k['layers'] for l in layers) \
                     or not self.binds(k, item.net):
                 continue
-            if _seg_polys(s, [k['polygon']]) - hw < -EPS:
+            if self.ring(k['polygon'])[2].seg(s) - hw < -EPS:
                 out.append(None)
         return out
 
@@ -489,36 +566,31 @@ class Board:
     def groups(self, net):
         """The net's items in connected groups: [{'segs', 'vias', 'pads',
         'pour'}]. 'pour' is True for a group on the net's pour."""
-        items = ([(0, s) for s in self.segs if s.net == net]
-                 + [(1, v) for v in self.vias if v.net == net]
-                 + [(2, p) for p in self.pads if p.net == net and p.layers])
-        root = np.arange(len(items))    # the group each item is in so far
-        boxes = []
-        for k, o in items:
-            if k == 0:
-                h = o.w / 2
-                boxes.append((min(o.x1, o.x2) - h, min(o.y1, o.y2) - h,
-                              max(o.x1, o.x2) + h, max(o.y1, o.y2) + h))
-            elif k == 1:
-                h = o.size / 2
-                boxes.append((o.x - h, o.y - h, o.x + h, o.y + h))
-            else:
-                boxes.append(o.box)
-        B = np.array(boxes) if boxes else np.zeros((0, 4))
-        for i in range(len(items)):
-            b = B[i]
-            js = np.nonzero((B[i + 1:, 0] <= b[2]) & (B[i + 1:, 2] >= b[0])
-                            & (B[i + 1:, 1] <= b[3])
-                            & (B[i + 1:, 3] >= b[1]))[0] + i + 1
-            for j in js[root[js] != root[i]].tolist():
-                if root[i] != root[j] and _touch(items[i], items[j]):
-                    root[root == root[j]] = root[i]
+        segs, vias, isl = self.segs.of(net), self.vias.of(net), \
+            self.pours.get(net) or []
+        # (asked again and again for a net whose copper stood still)
+        key = [(id(s), s.w) for s in segs], [(id(v), v.size) for v in vias]
+        was = self.grouped.get(net)
+        if was is None or was[0] != key or was[1] is not self.pads or \
+                was[2] is not isl and (was[2] or isl):
+            was = self.grouped[net] = (key, self.pads, isl, self._grouped(
+                net, segs, vias, isl))       # (it keeps the items: ids hold)
+        return [{k: v if k == 'pour' else list(v) for k, v in g.items()}
+                for g in was[3]]
+
+    def _grouped(self, net, segs, vias, isl):
+        pads = [p for p in self.pads if p.net == net and p.layers]
+        of = shove_groups(
+            [(s.x1, s.y1, s.x2, s.y2, s.w, s.layer) for s in segs],
+            [(v.x, v.y, v.size) for v in vias],
+            [(p.cu, p.r, sum(1 << l for l in p.layers), p.box) for p in pads],
+            EPS)
         out = {}
-        for r, (k, o) in zip(root.tolist(), items):
+        for r, k, o in zip(of, ['segs'] * len(segs) + ['vias'] * len(vias)
+                           + ['pads'] * len(pads), segs + vias + pads):
             g = out.setdefault(r, {'segs': [], 'vias': [], 'pads': [],
                                    'pour': False})
-            g[('segs', 'vias', 'pads')[k]].append(o)
-        isl = self.pours.get(net) or []
+            g[k].append(o)
         if isl:
             for g in out.values():
                 g['pour'] = self._on_pour(isl, g)
@@ -526,38 +598,15 @@ class Board:
 
     def _on_pour(self, isl, g):
         for layer, poly in isl:
-            xs, ys = poly[:, 0], poly[:, 1]
-            bx = (xs.min(), ys.min(), xs.max(), ys.max())
+            _, bx, cu = self.ring(poly)
             pts = [(v.x, v.y) for v in g['vias']]
             pts += [(p.x, p.y) for p in g['pads'] if layer in p.layers]
             pts += [q for s in g['segs'] if s.layer == layer
                     for q in ((s.x1, s.y1), (s.x2, s.y2))]
-            for x, y in pts:
-                if bx[0] <= x <= bx[2] and bx[1] <= y <= bx[3] and \
-                        _inside_np(x, y, poly):
-                    return True
+            if cu.holds([(x, y) for x, y in pts if bx[0] <= x <= bx[2]
+                         and bx[1] <= y <= bx[3]]):
+                return True
         return False
-
-
-def _spans(x, y, grow):
-    """How far points reach along x, y, x + y and x - y: (lows, highs) of the
-    points of each column, `grow` (one per column) further each way."""
-    ways = x, y, (x + y) * _DIAG, (x - y) * _DIAG
-    return np.array([w.min(0) - grow for w in ways]
-                    + [w.max(0) + grow for w in ways])
-
-
-def _meets(spans, a, reach):
-    """Which columns of `spans` come within `reach` of the segment `a` along
-    all four directions: none closer to it is left out."""
-    x0, y0, x1, y1 = a
-    k = True
-    for w, (p, q) in enumerate(((x0, x1), (y0, y1),
-                                ((x0 + y0) * _DIAG, (x1 + y1) * _DIAG),
-                                ((x0 - y0) * _DIAG, (x1 - y1) * _DIAG))):
-        k = k & (spans[w] <= max(p, q) + reach) \
-            & (spans[w + 4] >= min(p, q) - reach)
-    return k
 
 
 def _in_box(items, boxes, x0, y0, x1, y1):
@@ -575,32 +624,6 @@ def _inside_np(x, y, poly):
         return False
     return bool(np.count_nonzero(
         x < (xj[m] - xi[m]) * (y - yi[m]) / (yj[m] - yi[m]) + xi[m]) % 2)
-
-
-def _touch(a, b):
-    """Copper overlap: what KiCad's connectivity counts as joined."""
-    (ka, a), (kb, b) = a, b
-    if ka > kb:
-        ka, a, kb, b = kb, b, ka, a
-    if ka == 0 and kb == 0:
-        if a.layer != b.layer:
-            return False
-        return _seg_seg((a.x1, a.y1, a.x2, a.y2), (b.x1, b.y1, b.x2, b.y2)) \
-            < (a.w + b.w) / 2 - EPS
-    if ka == 0 and kb == 1:
-        return _pt_seg(b.x, b.y, a.x1, a.y1, a.x2, a.y2) \
-            < (a.w + b.size) / 2 - EPS
-    if ka == 0:
-        return a.layer in b.layers and _seg_polys(
-            (a.x1, a.y1, a.x2, a.y2), b.polys) - b.r < a.w / 2 - EPS
-    if ka == 1 and kb == 1:
-        return math.hypot(a.x - b.x, a.y - b.y) < (a.size + b.size) / 2 - EPS
-    if ka == 1:
-        return _seg_polys((a.x, a.y, a.x, a.y), b.polys) - b.r \
-            < a.size / 2 - EPS
-    return bool(a.layers & b.layers) and min(
-        _seg_polys((*p[i], *p[(i + 1) % len(p)]), b.polys)
-        for p in a.polys for i in range(len(p))) - a.r - b.r < EPS
 
 
 # ---------------------------------------------------------------------------
@@ -627,15 +650,6 @@ class _Win:
             return None
         return slice(j0, j1), slice(i0, i1)
 
-    def dist_seg(self, sl, x1, y1, x2, y2):
-        X, Y = self.xs[sl[1]][None, :], self.ys[sl[0]][:, None]
-        dx, dy = x2 - x1, y2 - y1
-        d2 = dx * dx + dy * dy
-        if d2 == 0:
-            return np.hypot(X - x1, Y - y1)
-        t = np.clip(((X - x1) * dx + (Y - y1) * dy) / d2, 0.0, 1.0)
-        return np.hypot(X - x1 - t * dx, Y - y1 - t * dy)
-
     def inside(self, sl, poly):
         """Even-odd inside test of the slab's cells, by scanline."""
         P = np.asarray(poly, float)
@@ -650,16 +664,29 @@ class _Win:
                            minlength=len(Y) * nx).reshape(len(Y), nx)
         return np.cumsum(flip, axis=1)[:, :-1] % 2 == 1
 
-    def dist_polys(self, sl, polys):
-        best = None
-        for poly in polys:
-            for i in range(len(poly)):
-                q = poly[(i + 1) % len(poly)]
-                d = self.dist_seg(sl, *poly[i], *q)
-                best = d if best is None else np.minimum(best, d)
-            if len(poly) > 2:
-                best[self.inside(sl, poly)] = 0.0
-        return best
+    def dist_polys(self, sl, cu):
+        return cu.raster(self.x0, self.y0, self.step, sl[0].start, sl[0].stop,
+                         sl[1].start, sl[1].stop)
+
+    def stamp(self, T, V, items):
+        """Lay `items` on the rasters, in order: ((x1, y1, x2, y2), reach, less,
+        slack, copper or None, [(layer, under, kind, amount), ...]). A cell
+        whose distance to the segment (or copper, the segment then being its
+        box), less `less` and `slack`, is under `under` is shut (SHUT), costs
+        `amount` more (ADD) or `amount` times what is missing (RAMP); the
+        cells looked at reach `reach` past the box. Layer len(T) is V."""
+        if items:
+            shove_stamp(
+                T, V, self.x0, self.y0, self.step,
+                np.array([(*s, m, less, slack)
+                          for s, m, less, slack, _, _ in items], float),
+                np.array([(i, *op) for i, it in enumerate(items)
+                          for op in it[5]], float).reshape(-1, 5),
+                [it[4] for it in items]
+                if any(it[4] is not None for it in items) else None)
+
+
+SHUT, ADD, RAMP = 0, 1, 2         # what an item does to a cell (_Win.stamp)
 
 
 def _maps(bd: Board, net, win: _Win, walls):
@@ -698,7 +725,10 @@ def _maps(bd: Board, net, win: _Win, walls):
                    for n, wx, wy, wr in walls)
     # (every item of the board is asked for its reach here: remembered)
     clear, clear_all = {}, {}
-    for o in bd.segs:
+    laid = []
+    far = bd.wide + bd.most_asked(net) + max(vr, dr, *hws)
+    far = X0 - far, Y0 - far, X1 + far, Y1 + far
+    for o in bd.segs.within(*far):
         if o.net == net:
             continue
         ohw = o.w / 2
@@ -711,24 +741,15 @@ def _maps(bd: Board, net, win: _Win, walls):
         if max(o.x1, o.x2) + m < X0 or min(o.x1, o.x2) - m > X1 or \
                 max(o.y1, o.y2) + m < Y0 or min(o.y1, o.y2) - m > Y1:
             continue
-        sl = win.slab(min(o.x1, o.x2) - m, min(o.y1, o.y2) - m,
-                      max(o.x1, o.x2) + m, max(o.y1, o.y2) + m)
-        if sl is None:
-            continue
-        d = win.dist_seg(sl, o.x1, o.y1, o.x2, o.y2)
-        t, v = T[o.layer][sl], V[sl]
-        k = bd.price(o)
+        l, k = o.layer, bd.price(o)
         if k is None or seg_walled(o):
-            t[d < nt] = np.inf
-            v[d < nv] = np.inf
+            ops = [(l, nt, SHUT, 0), (nl, nv, SHUT, 0)]
         else:
-            near = d < nt
-            t[near] += (k * RING_COST * (nt - d[near]) / nt).astype(np.float32)
-            t[d < CORE_HALF] += k * CORE_COST
-            near = d < nv
-            v[near] += k * VIA_HIT_COST
-            v[d < ohw + vr] += k * VIA_HIT_COST
-    for o in bd.vias:
+            ops = [(l, nt, RAMP, k * RING_COST), (l, CORE_HALF, ADD, k * CORE_COST),
+                   (nl, nv, ADD, k * VIA_HIT_COST),
+                   (nl, ohw + vr, ADD, k * VIA_HIT_COST)]
+        laid.append(((o.x1, o.y1, o.x2, o.y2), m, 0, 0, None, ops))
+    for o in bd.vias.within(*far):
         same = o.net == net
         c = clear_all.get(o.net)
         if c is None:
@@ -740,39 +761,27 @@ def _maps(bd: Board, net, win: _Win, walls):
                  o.size / 2 + R.hole_clearance + dr) - S
         nh = o.drill / 2 + dr + R.hole_to_hole - S
         m = max(*nts, nv, nh)
-        sl = win.slab(o.x - m, o.y - m, o.x + m, o.y + m)
-        if sl is None:
-            continue
-        d = win.dist_seg(sl, o.x, o.y, o.x, o.y)
-        v = V[sl]
         if same:
-            v[d < nh] = np.inf
-            continue
-        k = bd.price(o)
-        if k is None or walled(o, o.x, o.y):
-            for l, nt in enumerate(nts):
-                T[l][sl][d < nt] = np.inf
-            v[d < max(nv, nh)] = np.inf
+            ops = [(nl, nh, SHUT, 0)]
+        elif (k := bd.price(o)) is None or walled(o, o.x, o.y):
+            ops = [(l, nt, SHUT, 0) for l, nt in enumerate(nts)]
+            ops.append((nl, max(nv, nh), SHUT, 0))
         else:
-            for l, nt in enumerate(nts):
-                t = T[l][sl]
-                near = d < nt
-                t[near] += (k * RING_COST * (nt - d[near]) / nt).astype(np.float32)
-                t[d < o.size / 2] += k * VIA_MOVE_COST
-            v[d < max(nv, nh)] += 2 * k * VIA_HIT_COST
-            v[d < o.size / 2 + vr] += 3 * k * VIA_HIT_COST
+            ops = [op for l, nt in enumerate(nts) for op in (
+                (l, nt, RAMP, k * RING_COST),
+                (l, o.size / 2, ADD, k * VIA_MOVE_COST))]
+            ops += [(nl, max(nv, nh), ADD, 2 * k * VIA_HIT_COST),
+                    (nl, o.size / 2 + vr, ADD, 3 * k * VIA_HIT_COST)]
+        laid.append(((o.x, o.y, o.x, o.y), m, 0, 0, None, ops))
     for n, x1, y1, x2, y2, on in bd.lanes:   # the way out of a shut-in pad
         if n == net:
             continue
         for l in on:
             nt = R.track(n, l) / 2 + R.clear(net, n, l)
-            sl = win.slab(min(x1, x2) - nt - vr, min(y1, y2) - nt - vr,
-                          max(x1, x2) + nt + vr, max(y1, y2) + nt + vr)
-            if sl is None:
-                continue
-            d = win.dist_seg(sl, x1, y1, x2, y2)
-            T[l][sl][d < nt + hws[l] - S] += LANE_COST
-            V[sl][d < nt + vr - S] += LANE_COST * vr
+            laid.append(((x1, y1, x2, y2), nt + vr, 0, 0, None, [
+                (l, nt + hws[l] - S, ADD, LANE_COST),
+                (nl, nt + vr - S, ADD, LANE_COST * vr)]))
+    win.stamp(T, V, laid)
     shut_t, shut_v = _fixed_map(bd, net, win, hws, vr, dr, S)
     T[shut_t] = np.inf
     V[shut_v] = np.inf
@@ -788,39 +797,37 @@ def _fixed_map(bd, net, win, hws, vr, dr, S):
     if key in bd.fixed_maps:
         return bd.fixed_maps[key]
     R, nl = bd.rules, len(bd.layers)
-    T = np.zeros((nl, win.ny, win.nx), bool)
-    V = np.zeros((win.ny, win.nx), bool)
     hw = max(hws)        # how far to look
-    for p in bd.pads:
+    X0, Y0, X1, Y1 = win.xs[0], win.ys[0], win.xs[-1], win.ys[-1]
+    far = bd.most_asked(net) + max(vr, dr, hw) + bd.slack + 1e-6
+    laid = []
+    for p in _in_box(bd.pads, bd.pad_box, X0 - far, Y0 - far, X1 + far,
+                     Y1 + far):
         same = p.net == net and p.net != 0
         c = max(p.clear, max((R.clear(net, p.net, l) for l in p.layers),
                              default=0.0))
         m = max(c, R.hole_clearance) + max(vr, hw) + p.slack
-        b = p.box
-        sl = win.slab(b[0] - m, b[1] - m, b[2] + m, b[3] + m)
-        if sl is not None and p.layers:
-            d = win.dist_polys(sl, p.polys) - p.r
-            v = V[sl]
-            if same:
-                if not p.hole:
-                    v[d < vr - S] = True
-            else:
-                d = d - p.slack
-                for l in p.layers:
-                    T[l][sl][d < c + hws[l] - S] = True
-                v[d < max(c + vr, R.hole_clearance + dr) - S] = True
+        if p.layers and same and not p.hole:
+            laid.append((p.box, m, p.r, 0, p.cu, [(nl, vr - S, SHUT, 0)]))
+        elif p.layers and not same:
+            laid.append((p.box, m, p.r, p.slack, p.cu, [
+                (l, c + hws[l] - S, SHUT, 0) for l in p.layers] + [
+                (nl, max(c + vr, R.hole_clearance + dr) - S, SHUT, 0)]))
         if p.hole:
             hx, hy, hr = p.hole
             m = hr + max(p.hole_t + hw, p.hole_v + vr, R.hole_to_hole + dr)
-            sl = win.slab(hx - m, hy - m, hx + m, hy + m)
-            if sl is None:
-                continue
-            d = win.dist_seg(sl, hx, hy, hx, hy) - hr
-            V[sl][d < dr + R.hole_to_hole - S] = True
+            ops = [(nl, dr + R.hole_to_hole - S, SHUT, 0)]
             if not same:
-                for l in range(nl):
-                    T[l][sl][d < p.hole_t + hws[l] - S] = True
-                V[sl][d < p.hole_v + vr - S] = True
+                ops += [(l, p.hole_t + hws[l] - S, SHUT, 0) for l in range(nl)]
+                ops.append((nl, p.hole_v + vr - S, SHUT, 0))
+            laid.append(((hx, hy, hx, hy), m, hr, 0, None, ops))
+    m = R.edge_clearance + max(vr, hw)
+    far = m + 1e-6
+    ops = [(l, R.edge_clearance + hws[l] - S, SHUT, 0) for l in range(nl)] \
+        + [(nl, R.edge_clearance + vr - S, SHUT, 0)]
+    laid += [(e, m, 0, 0, None, ops) for e in _in_box(
+        bd.edges, bd.edge_box, X0 - far, Y0 - far, X1 + far, Y1 + far)]
+    T, V = _shut(win, nl, laid)
     full = (slice(0, win.ny), slice(0, win.nx))
     if bd.outer:
         ok = np.zeros((win.ny, win.nx), bool)
@@ -830,25 +837,14 @@ def _fixed_map(bd, net, win, hws, vr, dr, S):
             ok &= ~win.inside(full, r)
         T[:, ~ok] = True
         V[~ok] = True
-    for e in bd.edges:
-        m = R.edge_clearance + max(vr, hw)
-        sl = win.slab(min(e[0], e[2]) - m, min(e[1], e[3]) - m,
-                      max(e[0], e[2]) + m, max(e[1], e[3]) + m)
-        if sl is None:
-            continue
-        d = win.dist_seg(sl, *e)
-        for l in range(nl):
-            T[l][sl][d < R.edge_clearance + hws[l] - S] = True
-        V[sl][d < R.edge_clearance + vr - S] = True
     for k in bd.keepouts:
         if not bd.binds(k, net):
             continue
-        P = np.asarray(k['polygon'], float)
-        sl = win.slab(P[:, 0].min() - vr, P[:, 1].min() - vr,
-                      P[:, 0].max() + vr, P[:, 1].max() + vr)
+        _, b, cu = bd.ring(k['polygon'])
+        sl = win.slab(b[0] - vr, b[1] - vr, b[2] + vr, b[3] + vr)
         if sl is None:
             continue
-        d = win.dist_polys(sl, [list(map(tuple, P))])
+        d = win.dist_polys(sl, cu)
         on = [l for l in range(nl) if bd.layers[l] in k['layers']]
         if not k.get('tracks_allowed', True):
             for l in on:
@@ -861,28 +857,31 @@ def _fixed_map(bd, net, win, hws, vr, dr, S):
     return T, V
 
 
-def _copper_cells(bd, win, group, T, layer_ok=None):
+def _shut(win, nl, laid):
+    """(T, V) as masks: the cells the items `laid` (_Win.stamp) shut."""
+    T = np.zeros((nl, win.ny, win.nx), np.float32)
+    V = np.zeros((win.ny, win.nx), np.float32)
+    win.stamp(T, V, laid)
+    return T != 0, V != 0
+
+
+def _copper_cells(bd, win, group, T):
     """Mask of the cells that lie in the group's own copper."""
-    nl = len(bd.layers)
-    M = np.zeros(T.shape, bool)
+    nl, laid = len(bd.layers), []
     for s in group['segs']:
         h = s.w / 2 - 0.005
-        sl = win.slab(min(s.x1, s.x2) - h, min(s.y1, s.y2) - h,
-                      max(s.x1, s.x2) + h, max(s.y1, s.y2) + h)
-        if sl is not None:
-            M[s.layer][sl] |= win.dist_seg(sl, s.x1, s.y1, s.x2, s.y2) < h
+        laid.append(((s.x1, s.y1, s.x2, s.y2), h, 0, 0, None,
+                     [(s.layer, h, SHUT, 0)]))
     for v in group['vias']:
         h = v.size / 2 * 0.6
-        sl = win.slab(v.x - h, v.y - h, v.x + h, v.y + h)
-        if sl is not None:
-            M[:, sl[0], sl[1]] |= win.dist_seg(sl, v.x, v.y, v.x, v.y) < h
+        laid.append(((v.x, v.y, v.x, v.y), h, 0, 0, None,
+                     [(l, h, SHUT, 0) for l in range(nl)]))
     for p in group['pads']:
-        sl = win.slab(*p.box)
-        if sl is not None:
-            d = win.dist_polys(sl, p.polys) - p.r
-            for l in p.layers:
-                M[l][sl] |= d < -0.005 if p.r else d <= 0.0
-    return M & np.isfinite(T)
+        # (a pad drawn as an outline: the cells on it or inside, at 0)
+        under = -0.005 if p.r else math.ulp(0.0)
+        laid.append((p.box, 0, p.r, 0, p.cu,
+                     [(l, under, SHUT, 0) for l in p.layers]))
+    return _shut(win, nl, laid)[0] & np.isfinite(T)
 
 
 def _reach(bd, net):
@@ -909,7 +908,8 @@ def _search_key(bd, net, src, dst, box, walls, pour, at):
     for n, wx, wy, wr in walls:
         held[n].append((wx, wy, wr))
     segs, vias = [], []
-    for o in bd.segs:
+    far = x0 - bd.wide, y0 - bd.wide, x1 + bd.wide, y1 + bd.wide
+    for o in bd.segs.within(*far):
         h = o.w / 2
         if (o.x1 + h < x0 and o.x2 + h < x0) or \
                 (o.x1 - h > x1 and o.x2 - h > x1) or \
@@ -921,7 +921,7 @@ def _search_key(bd, net, src, dst, box, walls, pour, at):
                          _pt_seg(wx, wy, o.x1, o.y1, o.x2, o.y2) < wr
                          for wx, wy, wr in held[o.net]),
                      side.get(id(o), 0)))
-    for o in bd.vias:
+    for o in bd.vias.within(*far):
         h = max(o.size, o.drill) / 2
         if x0 <= o.x + h and o.x - h <= x1 and y0 <= o.y + h \
                 and o.y - h <= y1:
@@ -957,8 +957,6 @@ def _find_path(bd, net, src, dst, box, walls, pour=False, at=None):
     `pour`, to a new via on the net's pour) as [('t', layer, [(x, y), ...]),
     ('v', x, y), ...], or None. The raster runs through the centre of the pad
     `at` (default: the first of `src`)."""
-    from scipy.sparse import csr_matrix
-    from scipy.sparse.csgraph import dijkstra
     nl = len(bd.layers)
     side = max(box[2] - box[0], box[3] - box[1])
     step = STEP_FINE if side <= FINE_WINDOW else STEP
@@ -984,59 +982,18 @@ def _find_path(bd, net, src, dst, box, walls, pour=False, at=None):
     if not A.any() or not (Bm.any() or land.any()):
         return None
     n = win.ny * win.nx
-    idx = np.arange(n, dtype=np.int32).reshape(win.ny, win.nx)
-    rows, cols, vals = [], [], []
-
-    def link(u, v, w):
-        ok = np.isfinite(w)
-        rows.append(u[ok].astype(np.int32))
-        cols.append(v[ok].astype(np.int32))
-        vals.append(w[ok].astype(np.float32))
-    r2 = math.sqrt(2.0)
-    for l in range(nl):
-        t = T[l]
-        o = l * n
-        link(idx[:, :-1] + o, idx[:, 1:] + o,
-             (t[:, :-1] + t[:, 1:]) * (step / 2))
-        link(idx[:-1] + o, idx[1:] + o, (t[:-1] + t[1:]) * (step / 2))
-        link(idx[:-1, :-1] + o, idx[1:, 1:] + o,
-             (t[:-1, :-1] + t[1:, 1:]) * (step * r2 / 2) + 1e-5)
-        link(idx[:-1, 1:] + o, idx[1:, :-1] + o,
-             (t[:-1, 1:] + t[1:, :-1]) * (step * r2 / 2) + 1e-5)
-        w = np.where(np.isfinite(t), V / 2, np.inf)
-        link(idx + o, idx + nl * n, w)
-    S, D = (nl + 1) * n, (nl + 1) * n + 1
-    for m, node in ((A, S), (Bm, D)):
-        f = np.nonzero(m.ravel())[0]
-        rows.append(np.full(len(f), node, np.int32))
-        cols.append(f.astype(np.int32))
-        vals.append(np.full(len(f), 1e-4, np.float32))
-    f = np.nonzero(land.ravel())[0]
-    rows.append(np.full(len(f), D, np.int32))
-    cols.append((f + nl * n).astype(np.int32))
-    vals.append(V.ravel()[f] / 2 + 1e-4)
-    rows, cols, vals = map(np.concatenate, (rows, cols, vals))
     asked = {}                    # steps the exact check was asked about
+    refused = set()
     for turn in range(MAX_REFUSED + 1):
-        G = csr_matrix((vals, (rows, cols)), shape=(D + 1, D + 1))
-        dist, pred = dijkstra(G, directed=False, indices=S,
-                              return_predecessors=True)
-        if not np.isfinite(dist[D]):
+        nodes = shove_search(T, V, A, Bm, land, step, list(refused))
+        if nodes is None:
             return None
-        nodes, k = [], int(pred[D])
-        while k != S and k >= 0:
-            nodes.append(k)
-            k = int(pred[k])
-        nodes.reverse()
         bad = _refused(bd, net, win, nodes, asked)
         if not bad:
             break
         if turn == MAX_REFUSED:
             return None
-        lo, hi = np.minimum(rows, cols), np.maximum(rows, cols)
-        keep = ~np.isin(lo.astype(np.int64) * (D + 1) + hi,
-                        [u * (D + 1) + v for u, v in bad])
-        rows, cols, vals = rows[keep], cols[keep], vals[keep]
+        refused |= bad
     out, run, layer = [], [], None
     for k in nodes:
         l, rest = divmod(k, n)
@@ -1601,8 +1558,8 @@ def _prune(bd, net):
     """Take away the loose ends the cuts left on pieces of the net: a track
     end that touches nothing goes back to the last thing it touches."""
     for _ in range(40):
-        mine = [s for s in bd.segs if s.net == net]
-        vias = [v for v in bd.vias if v.net == net]
+        mine = bd.segs.of(net)
+        vias = bd.vias.of(net)
         pads = [p for p in bd.pads if p.net == net]
         isl = bd.pours.get(net) or []
         done = True
@@ -1618,7 +1575,7 @@ def _prune(bd, net):
                     continue
                 if any(math.hypot(v.x - x, v.y - y) < (v.size + s.w) / 2 - EPS
                        for v in vias) or \
-                        any(s.layer in p.layers and _seg_polys(pt, p.polys)
+                        any(s.layer in p.layers and p.cu.seg(pt)
                             - p.r < s.w / 2 - EPS for p in pads) or \
                         any(l == s.layer and _inside_np(x, y, poly)
                             for l, poly in isl):
@@ -1686,7 +1643,7 @@ def _weld(bd, net):
     """Run each loose end of the net's new track on to the track end it only
     overlaps: round caps that touch carry current but are no joint to the
     connectivity checks."""
-    mine = [s for s in bd.segs if s.net == net]
+    mine = bd.segs.of(net)
     ends = {}       # track end -> what it hangs together with, end on end
 
     def at(x, y, layer):
@@ -1696,10 +1653,9 @@ def _weld(bd, net):
         return k
     for s in mine:
         ends[at(s.x1, s.y1, s.layer)] = at(s.x2, s.y2, s.layer)
-    for v in bd.vias:
-        if v.net == net:
-            for l in range(1, len(bd.layers)):
-                ends[at(v.x, v.y, l)] = at(v.x, v.y, 0)
+    for v in bd.vias.of(net):
+        for l in range(1, len(bd.layers)):
+            ends[at(v.x, v.y, l)] = at(v.x, v.y, 0)
     # (which tracks come near enough to an end at all, asked of all at once)
     M = np.array([(s.x1, s.y1, s.x2 - s.x1, s.y2 - s.y1, s.w, s.layer)
                   for s in mine], float).reshape(-1, 6).T
@@ -1751,8 +1707,8 @@ def _weld(bd, net):
                     if not bd.conflicts(t):
                         # (an earlier weld's piece still reads as a loose end
                         # where it meets o part way: laid once, never again)
-                        if not any(_same_run(t, m) for m in bd.segs
-                                   if m.net == net):
+                        if not any(_same_run(t, m)
+                                   for m in bd.segs.of(net)):
                             bd.segs.append(t)
                         if to == end:
                             ends[at(x, y, s.layer)] = at(*to, s.layer)
@@ -1769,6 +1725,7 @@ def _widen(bd, widths):
             if w <= s.w + 1e-9:
                 break
             was, s.w = s.w, round(w, 4)
+            bd.segs.grown(s)
             if not bd.conflicts(s):
                 break
             s.w = was
@@ -1777,6 +1734,7 @@ def _widen(bd, widths):
         if big and big[0] > v.size:
             was = v.size, v.drill
             v.size, v.drill = big
+            bd.vias.grown(v)
             if bd.conflicts(v):
                 v.size, v.drill = was
     for o in bd.segs + bd.vias:

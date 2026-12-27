@@ -55,11 +55,13 @@ Design constraints (#331/#371 review):
 import env_knobs
 import contextlib
 import hashlib
+import marshal
 import math
+import operator
 import os
 import collections as _c
 import time
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 from typing import Dict, List, Optional, Tuple
 
 import mask_openings
@@ -1235,7 +1237,97 @@ _EXHAUSTED_HITS = [0]
 def exhausted_reset() -> None:
     """A new board: forget the last board's exhausted searches."""
     _EXHAUSTED.clear()
+    _LARGE.clear()
     _EXHAUSTED_HITS[0] = 0
+
+
+#: Dataclass type -> (the fields its repr shows, a getter of them as a tuple).
+_SHOWN: Dict[type, tuple] = {}
+
+
+def _shown(cls):
+    got = _SHOWN.get(cls)
+    if got is None:
+        names = [f.name for f in fields(cls) if f.repr]
+        get = operator.attrgetter(*names) if names else lambda _x: ()
+        got = _SHOWN[cls] = (names, get if len(names) != 1 else
+                             lambda x, _g=get: (_g(x),))
+    return got
+
+
+#: id -> (a large dict or list, the items it had, its `_value_bytes`). A config
+#: carries the board's rules, hundreds of KB on a large board, and every rung
+#: of the rescue makes a key of them.
+_LARGE: Dict[int, tuple] = {}
+_LARGE_BYTES = 4096
+
+
+def _items_of(v) -> list:
+    return [*v, *v.values()] if type(v) is dict else list(v)
+
+
+def _same_items(v, items) -> bool:
+    """Whether `v` holds the very objects of `items`, in their order."""
+    now = _items_of(v)
+    return len(now) == len(items) and all(map(operator.is_, now, items))
+
+
+def _never_changes(x) -> bool:
+    kind = type(x)
+    if kind is tuple or kind is frozenset:
+        return all(map(_never_changes, x))
+    return x is None or kind in (str, int, float, bool, bytes)
+
+
+def _value_bytes(v) -> bytes:
+    """Bytes that are equal only where repr(v) is, for a digest: marshal walks
+    numbers, strings and lists of them about ten times faster than repr writes
+    them out. What marshal cannot take goes in as its repr, and a large dict or
+    list as the hash of its bytes, kept while it holds the same objects. (Equal values can
+    give different bytes, a set in another order: that costs one more search,
+    never a wrong skip.)"""
+    kind = type(v)
+    seen = _LARGE.get(id(v)) if kind is dict or kind is list else None
+    if seen is not None and seen[0] is v and _same_items(v, seen[1]):
+        return seen[2]
+    try:
+        got = b'm' + marshal.dumps(v, 2)
+    except ValueError:
+        pass
+    else:
+        if len(got) < _LARGE_BYTES or (kind is not dict and kind is not list):
+            return got
+        got = b'h' + hashlib.sha256(got).digest()
+        items = _items_of(v)
+        if all(map(_never_changes, items)):
+            while len(_LARGE) >= 32:
+                del _LARGE[next(iter(_LARGE))]
+            _LARGE[id(v)] = (v, items, got)
+        return got
+    if is_dataclass(v) and not isinstance(v, type):
+        names, get = _shown(kind)
+        return b'd' + _joined([kind.__qualname__.encode()]
+                              + [_value_bytes(x) for x in get(v)])
+    return b'r' + repr(v).encode('utf-8', 'surrogatepass')
+
+
+def _joined(parts) -> bytes:
+    """`parts` end to end, each after its length."""
+    return b''.join(x for p in parts for x in (len(p).to_bytes(8, 'little'), p))
+
+
+def _items_bytes(items) -> bytes:
+    """`_value_bytes` of a list of board objects of one dataclass, in one go."""
+    items = list(items or ())
+    if not items:
+        return b''
+    cls = type(items[0])
+    if is_dataclass(cls) and all(type(x) is cls for x in items):
+        try:
+            return b'l' + marshal.dumps(list(map(_shown(cls)[1], items)), 2)
+        except ValueError:
+            pass
+    return b'v' + _joined([_value_bytes(x) for x in items])
 
 
 def _exhausted_key(net_id, cfg, src, tgt, bounds):
@@ -1248,11 +1340,11 @@ def _exhausted_key(net_id, cfg, src, tgt, bounds):
         # (opt-in, #2244: the cache is part of the --escalation board passes)
         return None
     try:
-        # (a digest, not the text: the key is kept for the rest of the run, and
-        # the text runs to tens of MB on a board with many keep-outs)
-        c = hashlib.sha256(
-            repr(sorted(vars(cfg).items(), key=lambda kv: kv[0]))
-            .encode('utf-8', 'surrogatepass')).digest()
+        # (a digest, not the bytes: the key is kept for the rest of the run, and
+        # they run to MBs on a board with many keep-outs)
+        c = hashlib.sha256(_joined(
+            [x for k, v in sorted(vars(cfg).items(), key=lambda kv: kv[0])
+             for x in (k.encode(), _value_bytes(v))])).digest()
         # the escalation policy steers necks and via shrinks inside the
         # search; a lap sub-run turns it off, so it belongs in the key
         import fab_tiers
@@ -1278,19 +1370,19 @@ def _window_digest(window, net_id) -> int:
     """Exact digest of what the search reads off the window board: its bounds,
     the keep-outs binding the net, and every track, via, zone and pad in it,
     field for field."""
-    parts = [repr(window.board_info.board_bounds),
-             _net_ban_digest(window, net_id)]
-    parts.extend(repr(x) for x in (window.segments or ()))
-    parts.extend(repr(x) for x in (window.vias or ()))
-    parts.extend(repr(x) for x in (getattr(window, 'zones', None) or ()))
+    parts = [repr(window.board_info.board_bounds).encode(),
+             _net_ban_digest(window, net_id).encode('utf-8', 'surrogatepass'),
+             _items_bytes(window.segments), _items_bytes(window.vias),
+             _items_bytes(getattr(window, 'zones', None))]
     for nid in sorted(window.pads_by_net or {}):
-        parts.append(repr((nid, window.pads_by_net[nid])))
-    return hash('\x1f'.join(parts))
+        parts.append(b'%d' % nid)
+        parts.append(_items_bytes(window.pads_by_net[nid]))
+    return hash(_joined(parts))
 
 
 def _exact_digest(obstacles, window, net_id):
     try:
-        return (obstacles.content_digest(), _window_digest(window, net_id))
+        return (obstacles.search_digest(), _window_digest(window, net_id))
     except Exception:                                          # noqa: BLE001
         return None
 
@@ -1554,6 +1646,45 @@ def attempt_edge_at_last(pcb_data, net_id, gap, config, net_clearances, **kw):
     return (*got, got[0] is not None)
 
 
+def _ground(runs, shape, margin=0.0, rim=False):
+    """The cells (x, lo..hi) of `runs` (rows x, lo, hi from the window's corner) that a window of `shape` holds, as
+    (x0, y0, their mask from there), or None where it holds none. `margin`: the cells within it of one as well. `rim`:
+    less the cells all of whose eight neighbours are of them (beyond the window's edge counts as of them).
+
+    Worked in the box the cells lie in, not in the whole window: a net's copper is a sliver of it."""
+    import numpy as np
+    x = runs[:, 0]
+    lo, hi = np.maximum(runs[:, 1], 0), np.minimum(runs[:, 2], shape[1] - 1)
+    held = (x >= 0) & (x < shape[0]) & (lo <= hi)
+    if not held.any():
+        return None
+    x, lo, hi = x[held].astype(np.int64), lo[held].astype(np.int64), hi[held].astype(np.int64)
+    far = int(np.ceil(margin)) if margin > 0 else 0
+    x0, y0 = max(int(x.min()) - far, 0), max(int(lo.min()) - far, 0)
+    x1, y1 = min(int(x.max()) + far, shape[0] - 1), min(int(hi.max()) + far, shape[1] - 1)
+    w, h = x1 - x0 + 1, y1 - y0 + 1
+    # each run opens at its first cell and shuts past its last: the cells with more opened than shut
+    at, size = (x - x0) * (h + 1) - y0, w * (h + 1)
+    steps = np.bincount(at + lo, minlength=size) - np.bincount(at + hi + 1, minlength=size)
+    mask = np.cumsum(steps.reshape(w, h + 1), axis=1)[:, :h] > 0
+    if margin > 0:
+        from scipy import ndimage
+        mask = ndimage.distance_transform_edt(~mask) <= margin if not mask.all() else mask
+    if rim:
+        across = mask.copy()
+        across[1:] &= mask[:-1]
+        across[:-1] &= mask[1:]
+        across[0] &= x0 == 0
+        across[-1] &= x1 == shape[0] - 1
+        full = across.copy()
+        full[:, 1:] &= across[:, :-1]
+        full[:, :-1] &= across[:, 1:]
+        full[:, 0] &= y0 == 0
+        full[:, -1] &= y1 == shape[1] - 1
+        mask = mask & ~full
+    return x0, y0, mask
+
+
 def _price_lifted(obstacles, cfg, net_id, lifted, window):
     """THE GROUND OF COPPER TAKEN OFF THE BOARD FOR A SEARCH, PRICED -> the search's config.
 
@@ -1571,7 +1702,6 @@ def _price_lifted(obstacles, cfg, net_id, lifted, window):
     Vias and length decide, so the search is asked without its leaning to a layer's main direction, and at heuristic
     weight 1: a weighted search heads for the target first and takes a crossing where a way round it was cheaper."""
     import numpy as np
-    from scipy import ndimage
     from obstacle_cache import _NetItems, precompute_net_obstacles
     from routing_config import GridCoord
     coord, n_layers = GridCoord(cfg.grid_step), len(cfg.layers)
@@ -1583,41 +1713,46 @@ def _price_lifted(obstacles, cfg, net_id, lifted, window):
     bare = replace(window, pads_by_net={})
     stamp_cfg = replace(cfg, via_size=max(cfg.via_size, cfg.net_via(net_id)[0]))
     margins = cfg.track_margins_for_net(net_id)
-    track = np.zeros((n_layers,) + shape, dtype=np.int64)
-    via = np.zeros(shape, dtype=np.int64)
+    grounds = [[] for _ in range(n_layers)]         # (each net's rim on the layer)
+    places = []                                     # (each net's closed via places)
 
-    def _mark(mask, xs, lo, hi):
-        """the cells (x, lo..hi) of `mask`, those of them the window holds"""
-        for x, a, b in zip(xs - gx0, np.maximum(lo - gy0, 0), np.minimum(hi - gy0, shape[1] - 1)):
-            if 0 <= x < shape[0] and a <= b:
-                mask[x, a:b + 1] = True
+    def _runs(cells, spans):
+        """rows (x, lo, hi) from the window's corner of cells (x, y) and spans (x, lo, hi)"""
+        return np.concatenate([cells[:, [0, 1, 1]], spans[:, :3]]).astype(np.int64) - (gx0, gy0, gy0)
+
+    def _priced(boxes, price):
+        """(x, y, price times the boxes that hold it) of the cells in any of them, on the map's grid"""
+        boxes = [g for g in boxes if g is not None]
+        if not boxes or price <= 0:
+            return ()
+        x0, y0 = min(g[0] for g in boxes), min(g[1] for g in boxes)
+        x1, y1 = (max(g[k] + g[2].shape[k] for g in boxes) for k in (0, 1))
+        times = np.zeros((x1 - x0, y1 - y0), dtype=np.int64)
+        for x, y, mask in boxes:
+            times[x - x0:x - x0 + mask.shape[0], y - y0:y - y0 + mask.shape[1]] += mask
+        x, y = np.nonzero(times)
+        return x + x0 + gx0, y + y0 + gy0, times[x, y] * price
 
     for nid, copper in lifted:
         items = _NetItems()
         for o in copper:
             (items.vias if hasattr(o, 'drill') else items.segments).append(o)
         data = precompute_net_obstacles(bare, nid, stamp_cfg, _items=items)
-        near, vias = np.zeros((n_layers,) + shape, dtype=bool), np.zeros(shape, dtype=bool)
         for li in range(n_layers):
-            c = data.blocked_cells[data.blocked_cells[:, 2] == li]
-            sp = data.blocked_cell_spans[data.blocked_cell_spans[:, 3] == li]
-            _mark(near[li], c[:, 0], c[:, 1], c[:, 1])
-            _mark(near[li], sp[:, 0], sp[:, 1], sp[:, 2])
-            m = margins[li] if hasattr(margins, '__len__') else margins
-            if m > 0 and near[li].any():            # (a net wider than the stamps reserve: its search's own margin)
-                near[li] = ndimage.distance_transform_edt(~near[li]) <= m
-            if near[li].any():
-                inside = ndimage.binary_erosion(near[li], np.ones((3, 3), dtype=bool), border_value=1)
-                track[li] += (near[li] & ~inside) * int(round(unit / 2))
-        _mark(vias, data.blocked_vias[:, 0], data.blocked_vias[:, 1], data.blocked_vias[:, 1])
-        _mark(vias, data.blocked_via_spans[:, 0], data.blocked_via_spans[:, 1], data.blocked_via_spans[:, 2])
-        via += vias * int(round(unit / _VIA_TIMES))
-    rows = np.argwhere(track > 0)
-    if len(rows):
-        obstacles.set_layer_region_cost_batch(np.column_stack(
-            [rows[:, 0], rows[:, 1] + gx0, rows[:, 2] + gy0, track[tuple(rows.T)]]).astype(np.int32))
-    for i, j in np.argwhere(via > 0):
-        obstacles.set_stub_proximity(int(i + gx0), int(j + gy0), int(via[i, j]))
+            runs = _runs(data.blocked_cells[data.blocked_cells[:, 2] == li],
+                         data.blocked_cell_spans[data.blocked_cell_spans[:, 3] == li])
+            # (the margin: a net wider than the stamps reserve has its search's own)
+            grounds[li].append(_ground(runs, shape, margins[li] if hasattr(margins, '__len__') else margins, rim=True))
+        places.append(_ground(_runs(data.blocked_vias, data.blocked_via_spans), shape))
+    for li, boxes in enumerate(grounds):
+        got = _priced(boxes, int(round(unit / 2)))
+        if len(got):
+            obstacles.set_layer_region_cost_batch(
+                np.column_stack([np.full(len(got[0]), li), *got]).astype(np.int32))
+    got = _priced(places, int(round(unit / _VIA_TIMES)))
+    if len(got):
+        for x, y, price in zip(*(v.tolist() for v in got)):
+            obstacles.set_stub_proximity(x, y, price)
     return replace(cfg, heuristic_weight=1.0, direction_preference_cost=0, via_proximity_cost=float(_VIA_TIMES),
                    stub_proximity_cost=0)
 

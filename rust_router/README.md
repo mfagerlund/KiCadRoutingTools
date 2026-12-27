@@ -6,7 +6,7 @@ searches and obstacle map, the search of the nets planned together, the placer's
 per-move kernels, and the inner loops of the `awx/` bus step. The rest is Python
 that calls in here.
 
-**Current Version: 0.25.0** (the crate version in `Cargo.toml`)
+**Current Version: 0.25.1** (the crate version in `Cargo.toml`)
 
 > **Release note:** the newest published release is
 > [v0.25.0](https://github.com/drandyhaas/KiCadRoutingTools/releases/tag/v0.25.0)
@@ -507,6 +507,20 @@ src/
 - **Placement kernels**: the trees and gap trees keep the Python's float expressions in order; the crossing and pad-hit kernels skip pairs whose boxes cannot meet; the congestion kernels sum a move's change over the cells it reaches, so their totals can differ from a whole-window Python sum in the last bits
 
 ## Version History
+
+### 0.25.1
+
+- **`shove_search`: the shove stage's raster search** (`shove_search.rs`, `py_router/shove_escape.py`). The path scipy's
+  dijkstra found on a graph of the window, node for node, without the graph: an A* over the cost rasters that settles
+  ties as scipy does. A flood from both ends answers "no way" first. `tests/test_shove_search_parity.py` holds the two
+  to each other.
+- **`shove_pt_seg`, `shove_seg_seg`, `shove_stamp`, `shove_groups`, `ShovePolys`: the shove stage's distances** (`shove_geom.rs`).
+  Point, track and polygon distances, the cost raster's stamps and a net's joined groups, float for float what the Python
+  and numpy they replace gave. `tests/test_shove_geom_parity.py` holds them to that.
+- **`plan_search`: the costs swept a tile at a time first** (`plan_sweep.rs`). The search in order then enters only the cells a best way
+  can lie on: the same way, some 8 times sooner on the costly searches of a dense board. Costs are counted in whole units there, so no
+  rounding error builds up along a way. Without AVX2 it runs as before.
+  `tests/test_plan_search_same_way.py` holds it to the Python's.
 
 ### 0.25.0 (2026-12-25)
 
