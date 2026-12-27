@@ -15,7 +15,7 @@ router. A board without a mirrored pair is not touched.
 """
 import math
 
-MIN_SHARED = 8          # nets on both parts: fewer is an array or a connector, not a bus
+MIN_SWAPPED = 8         # nets on both parts at different places: fewer is no bus
 
 
 def _at(p):
@@ -37,14 +37,15 @@ def mirrored_pairs(pcb_data):
     sides = {'F.Cu': {}, 'B.Cu': {}}
     for fp in pcb_data.footprints.values():
         copper = {l for p in fp.pads for l in p.layers if l.endswith('.Cu')}
-        if len(fp.pads) >= MIN_SHARED and len(copper) == 1 and copper <= set(sides) \
+        if len(fp.pads) >= MIN_SWAPPED and len(copper) == 1 and copper <= set(sides) \
                 and not any(p.drill for p in fp.pads):
             sides[copper.pop()][frozenset(map(_at, fp.pads))] = fp.pads
     lines = {}
     for places, front in sides['F.Cu'].items():
         back = sides['B.Cu'].get(places) or ()
-        shared = {p.net_id for p in front} & {p.net_id for p in back} - {0}
-        for axis in (0, 1) if len(shared) >= MIN_SHARED else ():
+        on_front, on_back = ({(p.net_id, _at(p)) for p in pads} for pads in (front, back))
+        swapped = {n for n, _ in on_front - on_back} & {n for n, _ in on_back - on_front} - {0}
+        for axis in (0, 1) if len(swapped) >= MIN_SWAPPED else ():
             cols = sorted({xy[axis] for xy in places})
             rows = sorted({xy[1 - axis] for xy in places})
             if len(cols) == 2 and len(rows) * 2 >= len(front):
@@ -110,17 +111,20 @@ def lay_mirror_pads(pcb_data, config, net_ids):
     """Lay the shared vias, stubs and trunks of every mirrored pair as copper
     of their nets. Returns (vias, segments) laid."""
     lines = mirrored_pairs(pcb_data)
-    trunk_layers = [l for l in config.routable_layers() if l not in ('F.Cu', 'B.Cu')]
-    if not lines or not trunk_layers:
+    costs = config.get_layer_costs()
+    usable = sorted(config.routable_layers(), key=lambda l: costs[config.layers.index(l)])
+    trunk_layers = [l for l in usable if l not in ('F.Cu', 'B.Cu')]
+    if not lines or not trunk_layers or len(usable) - len(trunk_layers) < 2 or config.via_span:
         return [], []
     from diff_pair_hand import legs_refusal
+    from geometry_utils import segments_intersect
     from kicad_parser import Segment, Via, pour_zones
     from pcb_modification import bump_copper_epoch
     wanted = set(net_ids) - {0} - {z.net_id for z in pour_zones(pcb_data.zones or [])}
     ends_at = {(s.net_id, *xy) for s in pcb_data.segments
                for xy in ((round(s.start_x, 2), round(s.start_y, 2)),
                           (round(s.end_x, 2), round(s.end_y, 2)))}
-    g, size, drill = config.grid_step, config.via_size, config.via_drill
+    g = config.grid_step
     new_vias, new_segs = [], []
 
     def lay(nid, axis, pts, layer):
@@ -130,7 +134,12 @@ def lay_mirror_pads(pcb_data, config, net_ids):
         segs = [Segment(start_x=a[0], start_y=a[1], end_x=b[0], end_y=b[1], width=w,
                         layer=layer, net_id=nid)
                 for a, b in zip(xy, xy[1:]) if math.dist(a, b) > 1e-6]
-        if legs_refusal({'add_segs': segs, 'add_vias': []}, pcb_data, config):
+        # The refusal measures from track ends, so it does not see two tracks
+        # that cross in the middle.
+        if any(t.layer == layer and t.net_id != nid and segments_intersect(
+                s.start_x, s.start_y, s.end_x, s.end_y, t.start_x, t.start_y, t.end_x, t.end_y)
+               for s in segs for t in pcb_data.segments) \
+                or legs_refusal({'add_segs': segs, 'add_vias': []}, pcb_data, config):
             return False
         pcb_data.segments.extend(segs)
         new_segs.extend(segs)
@@ -143,6 +152,7 @@ def lay_mirror_pads(pcb_data, config, net_ids):
         axis = line[0][2]
         order = sorted(bus, key=lambda n: _slot_key(line, bus[n]))
         clr = max(config.get_net_clearance(n) for n in order)
+        size, drill = map(max, zip(*(config.net_via(n) for n in order)))
         width = max(config.get_net_track_width(n, l) for n in order
                     for l in ['F.Cu', 'B.Cu'] + trunk_layers)
         # One track passes between two vias of a column; the next slot, in
@@ -165,7 +175,8 @@ def lay_mirror_pads(pcb_data, config, net_ids):
                         if j == i and (nid, *_at(p)) not in ends_at]
                 at = (c0 + k % 2 * du, v0 + k * pitch)
                 x, y = at if axis == 0 else at[::-1]
-                via = Via(x=x, y=y, size=size, drill=drill, layers=['F.Cu', 'B.Cu'], net_id=nid)
+                d, h = config.net_via(nid)
+                via = Via(x=x, y=y, size=d, drill=h, layers=['F.Cu', 'B.Cu'], net_id=nid)
                 if mine and not legs_refusal({'add_segs': [], 'add_vias': [via]}, pcb_data, config):
                     pcb_data.vias.append(via)
                     vias[i, nid] = (via, at)
