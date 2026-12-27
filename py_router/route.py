@@ -11656,7 +11656,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # that leaves the board worse does not end them: the best
                 # board goes on (hand_on_best, below).
                 _rfail, _rt = 0, 0.0
-                for _lap10 in range(5):
+                for _lap10 in range(env_knobs.RECONCILE_LAPS):
                     _lrok, _lrfail, _lrt = batch_route(
                         output_file, output_file, _lap_names, **_rk)
                     _stage_clock(f'reconcile lap {_lap10 + 1} done, '

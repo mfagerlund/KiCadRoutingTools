@@ -541,6 +541,8 @@ def refresh() -> None:
     g['BOXED_ONCE'] = _opt_in('KICAD_BOXED_ONCE')
     # ...and the plan asked to give way once more after the rescue (0: not; the shove asks for the same pads later).
     g['LATE_GIVE_WAY'] = _s('KICAD_LATE_GIVE_WAY') != '0'
+    # ...and the most reconciliation laps on the board file (0: none, nor the pair and stranded-pad laps after them).
+    g['RECONCILE_LAPS'] = min(5, max(0, _i('KICAD_RECONCILE_LAPS', 5)))
     # ...and the routes of a plan's round found this many at once, each on the ground as it stands before any of them
     # moves, by every core there is (plan_together.found_at_once; 0: one after the other, as laid). The batches, and
     # so the copper, are the same at any number of cores.
