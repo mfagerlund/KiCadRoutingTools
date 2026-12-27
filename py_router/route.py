@@ -6072,7 +6072,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
 
     # Mirror pads: shared vias in the way of a net that is still open leave
     # the board; their nets and the open nets are routed once more.
-    if not _ckpt_stop and getattr(pcb_data, '_mirror_pads', None):
+    if False and getattr(pcb_data, '_mirror_pads', None):
         import mirror_pads as _mp_back
         _mp_back.back_down(pcb_data, config, state, _mirror_pad_nets,
                            all_swap_vias, all_swap_segments, route_index=route_index,
@@ -6355,7 +6355,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # Mirror pads: the rescue and the escalation also land on shared vias a
     # grid step off their centre; their ends join the centre too, before the
     # cleanup sweeps the final copper.
-    if not _ckpt_stop and getattr(pcb_data, '_mirror_pads', None) \
+    if False and getattr(pcb_data, '_mirror_pads', None) \
             and (rescue_summary or terminal_escalation_summary):
         import mirror_pads as _mp_late
         _mp_late.join_centres(pcb_data)
