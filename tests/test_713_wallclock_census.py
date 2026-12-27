@@ -195,6 +195,7 @@ REGISTRY = {
         'reporting', "a part's `secs` and `lattice_secs` on its QFN_FANOUT_PATH line and in "
         "JSON_SUMMARY's fanout_paths; nothing compares them"),
     'py_router/leg_rip.py': ('reporting', 'per-rip ms print'),
+    'py_router/par.py': ('reporting', "seconds saved, on the report's Cores line"),
     'py_router/net_rescue.py': ('reporting', "per-net timing and summary['time']"),
     'py_router/pour_guard.py': (
         'reporting', "PourSplitCheck's `secs`, the time its pour checks took: "

@@ -297,15 +297,15 @@ class _Hub:
         that has started nothing the parent has not asked for is on the parent's path, and will come to it."""
         self.asked.add(key)
         self.drain()
-        t0 = None
+        waits, t0 = False, 0.0
         while key not in _KEPT:
             kid = self.running.get(key)
             if kid is None:
                 kid = next((c for c in self.kids if c.item == self.k and c.alive and c.started <= self.asked), None)
             if kid is None:
                 break
-            if t0 is None:
-                t0 = time.perf_counter()
+            if not waits:
+                waits, t0 = True, time.perf_counter()
                 _SAID['waits'] += 1
             if not select.select([self.r], [], [], 0.5)[0] and not self.reap(kid):
                 self.drain()                            # (gone, and what it said last is read)
@@ -313,7 +313,7 @@ class _Hub:
                     del self.running[key]
                 continue
             self.drain()
-        if t0 is not None:
+        if waits:
             _SAID['waited'] += time.perf_counter() - t0
         return _KEPT.get(key)
 
