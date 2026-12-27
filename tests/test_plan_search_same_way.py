@@ -14,13 +14,17 @@ written, one heap and nothing left out, on random grids of up to five layers:
 3. prices below one (the copper of a net's own other tap), where a cell is taken out again at a lower cost;
 4. what the fast search leaves to the plain one: a pad outside the window, a board open to its rim, via offsets;
 5. what is dear to the net handed over as tables -- the room of wide nets, the ground a net of a width of its own has no room on, two sizes
-   of via -- against the same prices written into the tables beforehand.
+   of via -- against the same prices written into the tables beforehand;
+6. where the way has to cross ground a thousand times as dear as open ground, as in the last rounds of a plan, the search that first
+   sweeps for the cells a best way may lie on takes no longer than the one that does not (a price below nothing, off the way, keeps it from
+   sweeping).
 """
 import heapq
 import math
 import os
 import random
 import sys
+import time
 
 import numpy as np
 
@@ -190,6 +194,31 @@ for what, many, kw in (('1. random grids', 700, {}), ('2. boxes of several tiles
         if got != want:
             wrong.append((k, want and len(want), got and len(got)))
     check(f'{what}: the same way in all {many} ({ways} have one)', not wrong and ways > many / 6, wrong[:5] or ways)
+
+r, (w, hh, nl) = np.random.default_rng(3), (900, 500, 4)
+n = w * hh
+own = np.where(r.random((nl, hh, w)) < 0.03, -1, 0).astype(np.int32)
+used = np.zeros((nl, hh, w), np.int32)
+used[:, :, 440:460] = 300
+inz = np.zeros((hh, w), np.uint8)
+inz[1:-1, 1:-1] = 1
+a, b = 250 * w + 60, 260 * w + 840
+own[0, 250, 60] = own[0, 260, 840] = 0
+took, ways = [], []
+for low in (0.0, -1e-12):
+    hist = np.zeros(n * nl)
+    hist[a + 1] = low
+    c = (own.reshape(-1), np.zeros(n, np.int32), used.reshape(-1), np.zeros(n, np.int32), hist, np.zeros(n), inz.reshape(-1), [1.0] * nl, w, 5, 0.1, 1.0,
+         7.5, 9.0, [a], [b], [(840, 260)], [])
+    t = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        way = plan_search(*c)
+        t.append(time.perf_counter() - t0)
+    took.append(min(t))
+    ways.append(way)
+check('6. a dear stretch: the same way swept and not', ways[0] is not None and ways[0] == ways[1])
+check(f'6. a dear stretch: swept is no slower ({took[0]:.2f} s, not swept {took[1]:.2f} s)', took[0] < 1.3 * took[1], took)
 
 print(f'\n{N[0] - len(BAD)}/{N[0]} checks passed')
 sys.exit(1 if BAD else 0)
