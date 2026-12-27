@@ -1485,6 +1485,20 @@ def _write(pcb_data, net_id, new):
             led.update(got)
 
 
+def _table_parts(pcb_data, window) -> list:
+    """The rest of what a call in `window` reads off the board, as bytes: the parse's tables and `_READ_BESIDE`."""
+    parts = []
+    whole = vars(pcb_data.board_info)
+    for owner, name, v in ([('b', k, v) for k, v in sorted(vars(window.board_info).items())]
+                           + [('w', k, v) for k, v in sorted(vars(window).items())
+                              if k[0] != '_' and k not in ('segments', 'vias', 'pads_by_net', 'board_info', 'zones')]):
+        the_boards = v is (whole if owner == 'b' else vars(pcb_data)).get(name)
+        parts += [owner.encode(), name.encode(), _static_bytes(v) if the_boards else _value_bytes(v)]
+    for name in _READ_BESIDE:
+        parts.append(_value_bytes(getattr(pcb_data, name, None)))
+    return parts
+
+
 def _attempt_key(pcb_data, net_id, gap, config, net_clearances, asked, was):
     """A key of everything `_attempt_edge_here` reads (par.leaf), or None: this call is always worked out."""
     try:
@@ -1506,14 +1520,7 @@ def _attempt_key(pcb_data, net_id, gap, config, net_clearances, asked, was):
                        resolve_hole_clearance(window, config), defaults.MASK_KEEPOUTS)).encode()]
         parts += _window_parts(window, net_id)
         parts.append(_items_bytes(pcb_data.pads_by_net.get(net_id)))
-        whole = vars(pcb_data.board_info)
-        for owner, name, v in ([('b', k, v) for k, v in sorted(vars(window.board_info).items())]
-                               + [('w', k, v) for k, v in sorted(vars(window).items())
-                                  if k[0] != '_' and k not in ('segments', 'vias', 'pads_by_net', 'board_info', 'zones')]):
-            the_boards = v is (whole if owner == 'b' else vars(pcb_data)).get(name)
-            parts += [owner.encode(), name.encode(), _static_bytes(v) if the_boards else _value_bytes(v)]
-        for name in _READ_BESIDE:
-            parts.append(_value_bytes(getattr(pcb_data, name, None)))
+        parts += _table_parts(pcb_data, window)
         for name, led in was.items():
             if led is None or name == '_via_unblock_blame':        # (the blame is written here, never read)
                 parts.append(b'none' if led is None else b'some')
@@ -1566,6 +1573,89 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
         for k, v in tally.items():
             stats[k] = stats.get(k, 0) + v
     return result, cfg
+
+
+#: mm round a part's pads that an escape off one of its balls reads: its grid ends `exit_margin` + 0.5 past the array.
+_FANOUT_REACH = 5.0
+
+
+def _fanout_key(fp, pcb_data, net_id, asked, held):
+    """A key of everything the bare ball's fanout reads (par.leaf), or None."""
+    try:
+        import fab_tiers
+        import par
+        from bga_fanout.geometry import movable_passive
+        from plane_pad_tap import make_local_window
+        if getattr(pcb_data, '_fanout_plane_ways', False):
+            return None
+        xs, ys = [p.global_x for p in fp.pads], [p.global_y for p in fp.pads]
+        half = [(max(v) - min(v)) / 2.0 + _FANOUT_REACH for v in (xs, ys)]
+        window = make_local_window(pcb_data, (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0, *half)
+        # `held` is read only as: which foreign parts would a later step move? With none in reach both askings are one.
+        moves = [] if held else sorted(
+            o.reference for o in pcb_data.footprints.values() if o.reference != fp.reference
+            and movable_passive(o, pcb_data, [p for p in o.pads if any(str(l).endswith('.Cu') for l in p.layers)])
+            and any(min(xs) - _FANOUT_REACH <= p.global_x <= max(xs) + _FANOUT_REACH
+                    and min(ys) - _FANOUT_REACH <= p.global_y <= max(ys) + _FANOUT_REACH for p in o.pads))
+        parts = [b'fanout', fp.reference.encode('utf-8', 'surrogatepass'), _value_bytes(net_id), _value_bytes(moves),
+                 _value_bytes(sorted(asked.items(), key=lambda kv: kv[0])),
+                 repr((fab_tiers.get_escalation_policy(), fab_tiers._DEFAULT_TIER, sorted((fab_tiers._DEFAULT_OVERRIDES or {}).items()),
+                       sorted((fab_tiers._BOARD_FLOORS or {}).items(), key=repr), fab_tiers._BOARD_RULE_CLEARANCE,
+                       fab_tiers._VIA_HOLE_CLEARANCE, fab_tiers._BOARD_THICKNESS, env_knobs.TERMINAL_ESCALATION,
+                       defaults.MASK_KEEPOUTS)).encode()]
+        parts += _window_parts(window, net_id)
+        parts += _table_parts(pcb_data, window)
+        parts += [_items_bytes([x for x in items if x.net_id == net_id]) for items in (pcb_data.segments, pcb_data.vias)]
+        parts.append(_items_bytes(pcb_data.pads_by_net.get(net_id)))
+        return par.key_of(*parts)
+    except Exception:                                          # noqa: BLE001
+        if env_knobs.PAR_CHECK:
+            raise
+        return None
+
+
+def _fanout_of(fp, pcb_data, net_id, net_name, config, track_width, held):
+    """(tracks, vias) of the fanout ladder for one net's bare balls on `fp`; `held`: every foreign part is immovable
+    (`_fanout_all_foreign_immovable`). Under --escalation board an answer is kept (par.leaf), with what the call leaves
+    beside it: the run's via rule floors, its rows in the fab ledger and the marks on the board."""
+    import fab_tiers
+    import par
+    from bga_fanout import generate_bga_fanout
+    asked = dict(net_filter=[net_name], layers=list(config.layers), track_width=track_width, clearance=config.clearance,
+                 via_size=config.via_size, via_drill=config.via_drill, escape_method='dogbone',
+                 layer_costs=getattr(config, 'layer_costs', None), plane_drop='off',
+                 # #1070: THIS run's drill floor, not the board's min_hole_to_hole.
+                 hole_to_hole_clearance=config.hole_to_hole_clearance,
+                 # #1529: the route step's own class map (ceiling-capped), not the file's.
+                 net_clearances=dict(config.net_clearances or {}))
+    here = [False]
+    marks = ('_fanout_immovable_refs', '_fanout_plan_report')
+
+    def _work():
+        here[0] = True
+        n = {k: len(fab_tiers._LEDGER[k]) for k in ('narrowed', 'fab_tier')}
+        if held:
+            pcb_data._fanout_all_foreign_immovable = True
+        try:
+            tracks, vias, *_ = generate_bga_fanout(fp, pcb_data, **asked)
+        finally:
+            if held:
+                pcb_data._fanout_all_foreign_immovable = False
+        return (tracks, vias, fab_tiers.get_rule_via_floors(), {k: fab_tiers._LEDGER[k][n[k]:] for k in n},
+                {k: getattr(pcb_data, k) for k in marks if hasattr(pcb_data, k)})
+
+    if not par.wanted():
+        return _work()[:2]
+    was = {k: len(fab_tiers._LEDGER[k]) for k in ('narrowed', 'fab_tier')}
+    tracks, vias, floors, rows, mark = par.leaf(_fanout_key(fp, pcb_data, net_id, asked, held), _work, 'a fanout')
+    if not here[0] or env_knobs.PAR_CHECK:
+        fab_tiers.set_rule_via_floors(floors)
+        for k, new in rows.items():
+            fab_tiers._LEDGER[k][was[k]:] = new
+        fab_tiers._escalation_warned.update(rows['fab_tier'])
+        for k, v in mark.items():
+            setattr(pcb_data, k, v)
+    return tracks, vias
 
 
 @in_rescue
@@ -3622,36 +3712,11 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                     _capmv666 = []
                     if _fp is not None and len(_fp.pads) >= 12:
                         try:
-                            from bga_fanout import generate_bga_fanout
                             # Post-route: nothing will move a cap off a
                             # rescue via -- every foreign passive is
                             # immovable for via legality (see
                             # immovable_foreign_pads).
-                            pcb_data._fanout_all_foreign_immovable = True
-                            try:
-                                _ft, _fv, *_ = generate_bga_fanout(
-                                    _fp, pcb_data, net_filter=[net_name],
-                                    layers=list(config.layers),
-                                    track_width=_fan_tw,
-                                    clearance=config.clearance,
-                                    via_size=config.via_size,
-                                    via_drill=config.via_drill,
-                                    escape_method='dogbone',
-                                    layer_costs=getattr(config,
-                                                        'layer_costs',
-                                                        None),
-                                    plane_drop='off',
-                                    # #1070: THIS run's drill floor, not
-                                    # the board's min_hole_to_hole.
-                                    hole_to_hole_clearance=(
-                                        config.hole_to_hole_clearance),
-                                    # #1529: the route step's own class
-                                    # map (ceiling-capped), not the file's.
-                                    net_clearances=dict(
-                                        config.net_clearances or {}))
-                            finally:
-                                pcb_data._fanout_all_foreign_immovable = \
-                                    False
+                            _ft, _fv = _fanout_of(_fp, pcb_data, net_id, net_name, config, _fan_tw, True)
                         except Exception as _fe:
                             print(f"    (fanout-rescue error for "
                                   f"{_pad.component_ref}.{_pad.pad_number}:"
@@ -3677,21 +3742,7 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                         if not _got_own \
                                 and env_knobs.RESCUE_CAP_MOVE:
                             try:
-                                _ft, _fv, *_ = generate_bga_fanout(
-                                    _fp, pcb_data, net_filter=[net_name],
-                                    layers=list(config.layers),
-                                    track_width=_fan_tw,
-                                    clearance=config.clearance,
-                                    via_size=config.via_size,
-                                    via_drill=config.via_drill,
-                                    escape_method='dogbone',
-                                    layer_costs=getattr(
-                                        config, 'layer_costs', None),
-                                    plane_drop='off',
-                                    hole_to_hole_clearance=(
-                                        config.hole_to_hole_clearance),
-                                    net_clearances=dict(
-                                        config.net_clearances or {}))
+                                _ft, _fv = _fanout_of(_fp, pcb_data, net_id, net_name, config, _fan_tw, False)
                             except Exception:
                                 _ft, _fv = [], []
                             if _ft or _fv:
