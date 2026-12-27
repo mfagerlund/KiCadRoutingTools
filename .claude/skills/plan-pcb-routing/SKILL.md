@@ -1137,7 +1137,11 @@ Look for DDR signal patterns in the net list that may need length matching:
 - Clocks: CLK, CK
 
 If DDR signals detected:
-- Note that `--length-match-group auto` should be used
+- The finishing command (`autoroute.py --finish`, the plan's last) matches them by the
+  time a signal takes: each byte to its strobe, the addresses to the clock, within 10 ps,
+  and inside the board's own `.kicad_dru` length and skew rules where it has any. No route
+  step needs a flag for it. `--length-match-group auto` in the route step is for a match
+  the user asked for there
 - DQ0-7 + DQS0 (+ DM0 or LPDDR's DMI0) form byte lane 0, DQ8-15 + DQS1 form byte lane 1,
   etc.; address/command/clock form `command_address`. Each DRAM interface
   (prefix, and `_A`/`_B` channel) gets its own lanes, so two channels' lanes
@@ -1770,7 +1774,8 @@ Based on the analysis, generate a step-by-step plan. The general order is:
 1a. **Buses — the topo bus step (EXPERIMENTAL)** — `awx/route_bus.py`, on the
    poured board, before any other fanout, on the buses Step 3's `--find` says:
    with the bus step ON, every bus it lists (a ball array to another ball array
-   -- a DDR, an LVDS bus -- or to a fine-pitch row part: a QFN PHY, an FFC);
+   -- a DDR, two memories on the same lines, an LVDS bus -- or to a fine-pitch
+   row part: a QFN PHY, an FFC);
    OFF, every bus between two ball arrays, or a ball array and a QFN/QFP. It
    plans and lays each whole -- its fanout at both ends, the order and layers
    of every lane, the vias -- handing it on protected. It is still experimental
@@ -2006,6 +2011,10 @@ leaves to the router with why, and the `--bus` line that names the buses. A bus 
 the nets between a BALL ARRAY and another part:
 
 - another ball array sharing 8 nets or more (a memory bus first, then the larger);
+- SEVERAL BALL ARRAYS ON THE SAME LINES (two memories on one controller), 8 nets or
+  more with a ball on the same three: each is laid to the one chip and on from there
+  to the next, a pair together on both halves. The way from chip to chip is a bus of its
+  own in the list (`U2 -> U3 .. from chip to chip, the lines both share with U1`);
 - a ROW PART (a QFN, a fine-pitch connector or FFC) no track passes between the
   pads of at the chain's sizes -- its lanes must arrive in its pins' order. Each row
   part is a bus of its own: off one face of the source those of 4 nets or more when
@@ -2043,7 +2052,9 @@ python3 -X utf8 awx/route_bus.py board_step1.kicad_pcb board_step1a.kicad_pcb \
   find no room, and the step routes the group again, up to twice. `autoroute.py`
   sizes it so too.
 - `--bus SRC:DEST` (repeatable) names buses instead -- to route fewer than the
-  step finds, never to add a mode or layers (there are none to add).
+  step finds, never to add a mode or layers (there are none to add). Two chips on
+  the same lines are three: `--bus U1:U2 --bus U1:U3 --bus U2:U3`. Without the third
+  the halves from chip to chip are `route.py`'s, net by net, their pairs uncoupled.
 - **Time and memory:** 1 to 4 minutes for 45 to 75 nets, 14 to 18 for 120 to 230
   in several buses (Mac minis; the tables in `awx/README.md`), twice as long where
   a group is laid once more; 2 to 3 GB for one bus, 5 to 8 GB for four to seven; up
@@ -2109,7 +2120,8 @@ them. So:
   such an array can close the way out of one of its escapes;
 - `route_diff.py` (Step 2a) gets only the pairs the bus did NOT hand on:
   a multipoint pair (a DDR clock to two channels and its termination parts)
-  is no bus lane, and the bus's own pairs are already routed. (The autorouter first
+  is no bus lane, unless it is one of the lines that go on from chip to chip (a
+  strobe two memories share), and the bus's own pairs are already routed. (The autorouter first
   takes up the step's escapes of such pairs and fans those balls out again as pairs;
   no command does that for a plan, so read whether they coupled.);
 - `route.py --nets "*"` finishes everything else, as always, but **with no plane
@@ -2140,9 +2152,9 @@ what, at which point). Name it in your report with that cause. (`--rounds`,
 `--feedback-rounds` and `--round-edits` of older recorded chains are taken and
 do nothing.)
 
-**Known limits (it is experimental):** the lanes are matched to no length, and
-locked, so no later step tunes them: a board with length rules is told so rule by
-rule (`NOT obeyed by the bus step`); a pair stands as far apart as its net class
+**Known limits (it is experimental):** the step matches no length: a board with length
+rules is told so rule by rule (`NOT obeyed by the bus step`), and the finishing
+command matches them at the end, once it has taken the lanes' locks off; a pair stands as far apart as its net class
 asks only where that is more than the step's own spacing (0.24 mm centre to centre
 at 0.1 mm track and clearance), a class that asks less gets the step's, so state
 it where impedance matters; coarse-pitch connectors and an edge connector the bus
@@ -2825,7 +2837,11 @@ ddr_groups = ddr['groups']           # {'byte_lane_0': [...], 'command_address':
 left_out = ddr['lane_undeterminable'] + ddr['no_group_token']
 ```
 
-If DDR or length-matched signals detected, add to the plan:
+The finishing command matches a DDR's lanes, and the nets of the board's own length and
+skew rules, on the finished board, where it is known how long the longest net is and
+what room is left. A group that is neither (another parallel bus the user wants matched), or
+one the user wants closer than 1 mm on a board without rules, or matched in time, is
+the route step's:
 - `--length-match-group auto` for automatic DDR byte lane grouping. It
   groups only that step's `--nets`, so put the DDR nets the group needs in
   the same step. Any DDR net in `left_out` needs explicit patterns
@@ -3894,6 +3910,7 @@ step graded and kept only where no net more is open and no violation more stands
 | `route.py`, up to four passes | only while a net is open: every net once more at the standard sizes, then at the fab floor; ships only where it beats your board | the closing repair |
 | `supply_blocks.py`, then `route.py` on those nets | 4+ layers: each supply that still lies in tracks gets an area on an inner layer where the signals leave room, as designers draw it, and its pads their vias | poured earlier it would be filled again by every step and take the arrays' room |
 | `pull_straight.py` | the stairs taken out of signal tracks and of both tracks of a pair | each lane was laid in the room there was, stepped where its neighbour stepped |
+| `match_lengths.py`, only on a board with a length or skew rule of its own, or a DDR | the nets of each such rule drawn equally long, and each DDR byte to arrive with its strobe, the addresses with the clock (within 10 ps), by meanders in the ground left beside them | how late the last is, and what room is left, is known only now |
 | `switch_patches.py` | a patch of copper at a converter's input, its switch node and behind its coil | the whole current runs there, and its net's name says nothing of it |
 | `route.py --rails-only` | the power tracks as wide as they fit | a step after it would find less room |
 | `pour_last.py` | ground on every copper layer that has none, clear of impedance tracks, antennas and connector fingers | what the tracks leave is known now |
@@ -3909,7 +3926,12 @@ lists is a defect to report. The finishing command writes
 what it did to `<out>.autoroute/plan.json` and prints it as `AUTOROUTE_*` lines;
 its `AUTOROUTE_SUMMARY` names the supplies left in tracks thinner than asked of
 them (`thin_supplies`): one tight spot, or a pour that wants a second layer; say
-so in the summary. Under `no_way` it names each net still open that no order of
+so in the summary. Under `memory_timing` it says for each byte lane and the addresses of a
+DDR how far from its strobe or clock the farthest net arrives, and which speeds of a DDR3
+AMD's published limits allow with that: report it. Under `lengths_left` it names each net
+still out of its limits, in ps and mm (below 0: too short); the log of its step `lengths`
+says what stands beside each, and which strobe or clock has gone astray
+(docs/matched-lengths.md): report them too. Under `no_way` it names each net still open that no order of
 routing closes, with the pads, keep-outs or locked copper that shut it in: spend no
 further route step on it, report it as a finding about the placement or the board. In the GUI plan it is the `finish` action, which the converter
 makes of this line; by hand it is the Autorouter tab with *Finish only*.

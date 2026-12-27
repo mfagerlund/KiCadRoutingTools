@@ -30,8 +30,26 @@ declared SKIP listed apart, anything else FAIL; a gate past `--timeout` is
 killed with its process group and FAILS) and exits 1 on any failure. Each
 gate's output is kept in `--log-dir` (default: a temp dir).
 
+To run them in another KiCad than the installed one -- the oldest that
+`metadata.json` promises, the newest -- copy its app anywhere, install numpy,
+scipy and shapely into its python, and name it; it is never started:
+
+    python3 tests/gui_parity/run_gui_parity.py --kicad ~/old/KiCad.app
+
+Most gates name the installed KiCad themselves, so `KICAD_PYTHON` given to a
+single gate may not reach it; the runner starts every gate in that python.
+KiCad 9 cannot open the boards here that KiCad 10 saved, so the gates that use
+one fail in it. What a run in one KiCad cannot see -- a call that another
+lacks -- `tests/test_pcbnew_names_per_version.py` looks up without any KiCad.
+
+Three gates fail in another KiCad 10 for a reason of their own: in 10.0.0
+`test_714_mirror_pcbnew_parity.py` (its Flip leaves the inner layers where they
+are) and `test_via_type_parse_parity.py` (it asks for names 10.0.0 lacks); from
+10.0.7 on `test_bus_tab_gui.py` (a plain save there drops the board's records,
+#1906).
+
 Plain `python3` is right: a gate that needs pcbnew or wx re-execs itself into
-KiCad's bundled python (`KICAD_PYTHON` names one explicitly), and the dialog is
+KiCad's bundled python, and the dialog is
 built headless (`parent=None`, never shown), so no window appears. Without a
 KiCad python a gate either prints `SKIP:` or refuses with exit 2 (`NOT RUN`);
 neither is a pass. `tests/run_all.py` never collects this directory; many
@@ -121,8 +139,10 @@ part's courtyard), `test_1853_route_hole_clearance_gui.py` (hole clearance),
 Planes tab: `test_plane_all_layers_parity.py`, `test_plane_layer_costs_gui.py`,
 `test_gnd_vias_gui.py`, `test_skip_existing_zones_gui.py`,
 `test_1299_multilayer_zone_replace_gui.py`, `test_1056_renamed_layers_gui.py`,
-`test_1698_plane_step_leaves.py` (all described below), and
-`test_2066_planes_brief_refusal_gui.py` — a design brief the stitching pass
+`test_1698_plane_step_leaves.py` (all described below),
+`test_pour_keepouts_gui.py` — the rule areas that keep a pour off a milled slot
+and a printed antenna reach the live board as `route_planes.py` writes them —
+and `test_2066_planes_brief_refusal_gui.py` — a design brief the stitching pass
 cannot read is refused before the run, as `route_planes.py` refuses it (#2066).
 
 Fanout tab and cap placement:
@@ -693,7 +713,9 @@ pass. Run any directly:
   the user's settings -- this gate is what catches that. Key parity cannot see
   a VALUE that silently fails to come back, so it also round-trips one: a
   non-current Escalation choice must reappear in a fresh dialog (it never did
-  from #857 until the fix: a swallowed NameError on `wx.NOT_FOUND`).
+  from #857 until the fix: a swallowed NameError on `wx.NOT_FOUND`). And the
+  Autorouter tab's box *Match lengths*, the one that is ticked by default, has to
+  reach the command: `--no-match-lengths` where it is not ticked, nothing where it is.
 - `test_900_live_class_clearance.py` -- `apply_targets_to_board` must write the
   net classes at the ROUTED clearance, never at the `rules.min_clearance` value
   capped at a pad's `(clearance ...)` override (#530/#900). The signal, planes

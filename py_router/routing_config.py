@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from typing import List, Optional, Tuple, Dict, FrozenSet
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from mask_openings import keep as mask_keep
 from routing_constants import FORBIDDEN_LAYER_COST
@@ -533,6 +533,9 @@ class GridRouteConfig:
     # at least the class spacing to it (get_net_clearance() is the #326-only view).
     net_clearances: Dict[int, float] = field(default_factory=dict)
     net_clearance_floor: Optional[float] = None
+    # True where the floor is the NARROWEST class routed and a net of a wider
+    # class is held to its own by an overlay (pair_floor; `--escalation board`).
+    per_net_floor: bool = False
     # Per-layer clearance from the board's .kicad_dru custom rules (#498),
     # {layer_name: mm}. REPLACEMENT semantics, mirroring KiCad's precedence
     # (custom rules outrank netclasses and the CLI ceiling, tightening OR
@@ -1293,6 +1296,11 @@ class GridRouteConfig:
         already reserve on each layer, phase-corrected per obstacle class
         (see _phase_exact_margin). Uniform for power nets, per-layer for
         impedance widths, all-zero for base-width nets."""
+        if self.per_net_floor:
+            own = self.net_clearances.get(net_id, self.clearance)
+            if own > self.net_clearance_floor:     # its overlay stamps at `own`
+                return replace(self, per_net_floor=False,
+                               net_clearance_floor=own).track_margins_for_net(net_id)
         return [self._phase_exact_margin(layer, self.get_net_track_width(net_id, layer))
                 for layer in self.layers]
 

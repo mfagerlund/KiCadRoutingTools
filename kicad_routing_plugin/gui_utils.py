@@ -587,6 +587,11 @@ def apply_via_free(pcb_via, free):
         return False
 
 
+#: Has apply_via_protection said yet that this KiCad cannot set these? (The
+#: bindings of 10.0.0 have the setters and none of the values they take.)
+_SAID_NOT_SETTABLE = []
+
+
 def apply_via_protection(pcb_via, tenting_attrs):
     """Put a Via's parsed protection spec back onto a pcbnew PCB_VIA (#489 §8).
 
@@ -608,7 +613,11 @@ def apply_via_protection(pcb_via, tenting_attrs):
     import re
 
     def _sides(inner):
-        """'(front no) (back yes)' -> {'front': False, 'back': True}"""
+        """'(front no) (back yes)' -> {'front': False, 'back': True}. KiCad 9
+        names the tented sides alone, 'front back', 'back' or 'none': the
+        other side is not tented."""
+        if inner and '(' not in inner:
+            return {side: side in inner.split() for side in ('front', 'back')}
         return {m.group(1): (m.group(2) == 'yes')
                 for m in re.finditer(r'\((front|back)\s+(yes|no)\)', inner or '')}
 
@@ -625,6 +634,10 @@ def apply_via_protection(pcb_via, tenting_attrs):
         yes_const = getattr(pcbnew, yes_name, None)
         no_const = getattr(pcbnew, no_name, None)
         if yes_const is None or no_const is None:
+            if not _SAID_NOT_SETTABLE:
+                _SAID_NOT_SETTABLE.append(token)
+                print("(this KiCad's scripting cannot set a via's own tenting, covering "
+                      "or plugging: a via laid again takes the board's setting)")
             continue
         sides = _sides(tenting_attrs[token])
         for side, setter_name in (('front', front_set), ('back', back_set)):
@@ -799,6 +812,19 @@ def apply_teardrops_to_board(board):
     if pads or vias:
         print(f"Teardrops enabled on {pads} pad(s) and {vias} via(s)")
     return (pads, vias)
+
+
+def bar_the_pour(zone):
+    """Make a pcbnew ZONE a rule area that keeps the pours out and lets tracks,
+    vias, pads and footprints in, as kicad_writer.generate_keepout_zone_sexpr
+    writes one. The pour's switch is SetDoNotAllowZoneFills in KiCad 10 and
+    SetDoNotAllowCopperPour in KiCad 9."""
+    zone.SetIsRuleArea(True)
+    (getattr(zone, 'SetDoNotAllowZoneFills', None) or zone.SetDoNotAllowCopperPour)(True)
+    zone.SetDoNotAllowTracks(False)
+    zone.SetDoNotAllowVias(False)
+    zone.SetDoNotAllowPads(False)
+    zone.SetDoNotAllowFootprints(False)
 
 
 def refill_all_zones(board):

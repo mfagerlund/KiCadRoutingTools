@@ -6282,7 +6282,12 @@ def graded_via_hole_clearance(pcb_data, input_file) -> float:
     can record). Both routing engines install it on
     their config (route.batch_route, route_diff.batch_route_diff_pairs)."""
     import fab_tiers
+    from pair_exchange import board_run
     if not fab_tiers.routes_to_graded_rules():
+        return 0.0
+    if board_run() and fab_tiers.project_writeback():
+        # a lap's sub-run at 'off' inside a board-policy run: the rule table
+        # holds the minimum there as in the run itself (hold_board_hole_rule)
         return 0.0
     v, _src = declared_hole_clearance(pcb_data, input_file)
     if v and v > 0:

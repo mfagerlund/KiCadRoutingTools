@@ -327,3 +327,12 @@ def opt_in_reset(policy: str) -> None:
 def opt_in() -> bool:
     """True when this board's run asked for the board-rules recovery passes."""
     return _OPT_IN[0]
+
+
+def board_run() -> bool:
+    """True when copper is laid for a board routed under `--escalation board`,
+    a lap's sub-run included. The laps switch the policy to 'off' so that no
+    width, clearance or via shrinks; what the board's own rules ask of the
+    copper stays the same there, and is asked for here."""
+    from fab_tiers import get_escalation_policy
+    return get_escalation_policy()[0] == 'board' or _OPT_IN[0]

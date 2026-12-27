@@ -127,8 +127,10 @@ CONSUMED_KINDS = CLEARANCE_KINDS | SIZE_KINDS | {'disallow', 'via_count'}
 # Kinds no routing step honours but a grader does: check_drc grades every
 # `length` window (kicad_dru.read_board_length_rules, #1313) and every
 # diff-pair `skew` / `diff_pair_uncoupled` rule through the same channel
-# (#1303).
+# (#1303). A length window and a skew group are met on the finished board
+# (match_lengths.py).
 GRADED_ONLY_KINDS = frozenset({'length', 'skew', 'diff_pair_uncoupled'})
+MATCHED_KINDS = frozenset({'length', 'skew'})
 # Kinds the resolver models that a routing step does not hold every via to
 # (#1490): a via a step sizes itself meets an annular_width rule (#1676,
 # `DesignRules.via_meeting_rules`), an explicit via size and a last-resort
@@ -3133,7 +3135,8 @@ class DesignRules:
                for n, why in self.unsupported()]
         for n, kinds in self.unconsumed():
             out.append(f".kicad_dru rule '{n}': {', '.join(kinds)} not routed to"
-                       + (' (graded only)' if set(kinds) <= GRADED_ONLY_KINDS else ''))
+                       + ('' if not set(kinds) <= GRADED_ONLY_KINDS else ' (graded; met on the finished board, match_lengths.py)'
+                          if set(kinds) & MATCHED_KINDS else ' (graded only)'))
         out.extend(f".kicad_pro {k}: not read" for k in self.unread_keys)
         return out
 
@@ -3157,7 +3160,10 @@ class DesignRules:
             if graded:
                 out.append(f".kicad_dru rule '{name}': {', '.join(graded)} is not "
                            f"routed to (a --length-match-group aims its target "
-                           f"into a length window); check_drc grades it")
+                           f"into a length window); "
+                           + ("match_lengths.py draws the nets out to it on the finished board, "
+                              if set(graded) & MATCHED_KINDS else '')
+                           + "check_drc grades it")
         out.extend(self.notes)
         return out
 
@@ -4514,9 +4520,10 @@ def hold_board_hole_rule(rules, pcb_data, board_path=None) -> None:
     bind replaces it, a smaller value included. An unconditional rule ahead of
     the file's own says exactly that, and every reader of the rule table (the
     base map, the generators' gates, the step's grade) then holds it. Nothing
-    is added under another policy, or where the project ignores the check."""
-    from fab_tiers import get_escalation_policy
-    if (get_escalation_policy()[0] != 'board' or pcb_data is None
+    is added under another policy, or where the project ignores the check. A
+    lap's sub-run of a board-policy run holds it too (`pair_exchange.board_run`)."""
+    from pair_exchange import board_run
+    if (not board_run() or pcb_data is None
             or any(r.board_setup for r in rules.rules)
             or rules.severity_of('hole_clearance') == 'ignore'):
         return

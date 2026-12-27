@@ -5,7 +5,8 @@
 
 1. two lanes of two buses whose ways meet run on two layers, though each stands in its bus's order as if the other were not there; two whose ways do not
    meet share a layer, though their places in the two orders would have them cross;
-2. held to one layer, the meeting costs the cheaper of their dives, once in the whole; where neither can dive one is put off for the other;
+2. held to one layer, the meeting costs the cheaper of their dives, once in the whole; where neither can dive one is put off for the other -- and near an end of its own no lane
+   can: the change before the place has no room. A field searched without knowing of that says who crosses so, and stays as it is; one that is told has no such crossing, or not all have a way;
 3. a passage between things that stand is counted for both buses, by its place on the board;
 4. a party on its way to a pad close by, in one bus's order, pays for the lanes of the other whose ways it meets;
 5. a pad's track across a lane's way between the parts, on its layer and of another net: whichever of the two comes puts the other off;
@@ -16,6 +17,9 @@
    the source array carries them in its state.
 8. WHAT THE OTHER BUS'S LANES COST A LANE AT THE LEAST (Choice's `least`) is read of all its ways at once: never more than a way is found to cost once it is asked, the
    same way found as with every way asked by itself, and hardly any asked; the table is made once a few have been (Choice.ASKS).
+9. WHERE A BUS BEGINS AT A PART ANOTHER ENDS AT (Search's `inside`) a lane that runs along the edge another bus's goes in at goes over it, whichever way round it runs and
+   whichever of the two asks; one that ends before it, on the edge or in the part, does not. What it costs at the least holds there too, and a party on its way to a pad close by
+   is in no way of its own net.
 """
 import os
 import sys
@@ -25,6 +29,7 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [os.path.join(ROOT, 'awx')]
+import lane_ways  # noqa: E402
 import lattice_ends as FL  # noqa: E402
 import one_buses as OB  # noqa: E402
 import one_search as OS  # noqa: E402
@@ -56,9 +61,13 @@ class Straight:
 
     def __init__(self, A, B, gate=None):
         self.p, self.q, self.gate = [A.xy(int(c)) for c in A.edge], [B.xy(int(c)) for c in B.edge], gate or {}
+        self.at = tuple([s.xy(min(max(c // s.nj, 1), s.ni - 2) * s.nj + min(max(c % s.nj, 1), s.nj - 2)) for c in s.edge.tolist()] for s in (A, B))
 
     def way(self, L, a, b, round_=False):
         return np.array([self.p[a], self.q[b]], float)
+
+    def inside(self, a, b):
+        return tuple(np.array([v[i]], float) for v, i in zip(self.at, (a, b)))
 
     def ask(self, L, a, b, asks=None, own=(None, True), second=None):
         (x0, y0), (x1, y1) = self.p[a], self.q[b]
@@ -66,15 +75,15 @@ class Straight:
         for (x, lo, hi), room in self.gate.items():
             if min(x0, x1) < x < max(x0, x1) and lo < y0 + (y1 - y0) * (x - x0) / (x1 - x0) < hi:
                 at[(L, (x, lo, hi))] = room
-        return (asks((), at, (L, self.way(L, a, b), own)) if asks else 0.0), (L, False, 0.0, (), at) if at else None
+        return (asks((), at, (L, self.way(L, a, b), own, None, self.inside(a, b))) if asks else 0.0), (L, False, 0.0, (), at) if at else None
 
 
-def two(b_y, layers=('F', 'B'), only=None, gate=None, dive=(2.0, 1.0, 12.0), short=False, free=True):
-    """a source and two parts to the east of it, the first straight on, the second `b_y` mm above that; lane a (bus 0) leaves high and lane b (bus 1) low,
-    each by its own row and no other: with the second part above the first their ways cross, with it below they do not. `only` {lane: its
+def two(b_y, layers=('F', 'B'), only=None, gate=None, dive=(2.0, 1.0, 12.0), short=False, free=True, apart=5, inside=False):
+    """a source and two parts to the east of it, the first straight on, the second `b_y` mm above that; lane a (bus 0) leaves high and lane b (bus 1) low, `apart` rows
+    between the two, each by its own row and no other: with the second part above the first their ways cross, with it below they do not. `only` {lane: its
     layers}, `free` False: no place for a change of layer"""
     A, B, C = side('A', layers, 0.0, 0.0), side('B', layers, 12.0, 0.0), side('C', layers, 12.0, b_y)
-    lanes, gaps, rows = [], {}, {'a': (7, 5), 'b': (2, 5)}
+    lanes, gaps, rows = [], {}, {'a': ((9 + apart) // 2, 5), 'b': ((9 - apart) // 2, 5)}
     for bus, (S, key) in enumerate(((B, 'a'), (C, 'b'))):
         d = Straight(A, S, gate)
         run = np.array([[0.05 * float(np.hypot(p[0] - q[0], p[1] - q[1])) for q in d.q] for p in d.p])
@@ -86,7 +95,7 @@ def two(b_y, layers=('F', 'B'), only=None, gate=None, dive=(2.0, 1.0, 12.0), sho
         ends = [(s, [(4 * s.nj + j, 0.0, [], [])], np.zeros(s.n)) for s, j in ((A, rows[key][0]), (S, rows[key][1]))]
         lanes.append(OS.Lane(key, 1 + bus, ends, 1 + bus))
         gaps[key] = g
-    return OS.Search([A, B, C], lanes, gaps, [q.key for q in lanes], log=lambda *a, **k: None)
+    return OS.Search([A, B, C], lanes, gaps, [q.key for q in lanes], log=lambda *a, **k: None, inside=inside)
 
 
 def on(Q):
@@ -102,12 +111,12 @@ check('1. two whose ways part share the layer they like best, though their place
 
 # ---- 2
 one = {'a': ('F',), 'b': ('F',)}
-Q = two(8.0, only=one)
+Q = two(4.0, only=one, apart=7)
 ok, own = Q.run(), None
 own = Q.own('a') + Q.own('b')
 check('2. held to one layer, with a place for a dive: they meet, at the cheaper of the two dives, once in the whole', ok and on(Q) == {'a': 'F', 'b': 'F'} and abs(Q.total() - own - 2.0) < 1e-9
       and abs(Q.crossed_cost('a') - 2.0) < 1e-9 and Q.in_way('a', Q.way['a']) == set(), (ok, on(Q), Q.total(), own))
-Q = two(8.0, only=one, free=False)
+Q = two(4.0, only=one, free=False, apart=7)
 Q.pen, Q.cu, Q.off_grid = True, {}, {}
 Q.set_('b', Q.ask('b'))
 w = Q.ask('a')
@@ -115,6 +124,35 @@ check('2. ...with none, one must be put off for the other, and it pays that one\
 Q.p['b'] = 7.0
 Q.set_('b', Q.way['b'])
 check('2. ...whatever that is', abs(Q.ask('a')[0] - (Q.alone('a') + 7.0)) < 1e-6, Q.ask('a')[0])
+# (as they come out of the source: 1.5 and 2 mm from their ends there, where the solve between the buses grants neither a change of layer before the place)
+Q = two(8.0, only=one)
+Q.pen, Q.cu, Q.off_grid, Q.dives_told = True, {}, {}, True
+Q.set_('b', Q.ask('b'))
+w = Q.ask('a')
+(L, line), = Q.between('a', w)
+_m, mine, theirs = OB.meet(OB.pieces(line), OB.pieces(Q.between('b', Q.way['b'])[0][1]))
+check('2. ...nor where they meet too near the end of either for the change before it: one is put off', mine.tolist() == theirs.tolist() == [True] and w[5]['dive'] == 2.0 and Q.in_way('a', w) == {'b'},
+      (mine, theirs, Q.in_way('a', w)))
+got = []
+for p in (1.0, 7.0):
+    Q.p['b'] = p
+    Q.set_('b', Q.way['b'])
+    got.append(Q.ask('a')[0] - Q.alone('a'))
+check('2. ...at what that one costs, and never for less than the dive', np.allclose(got, (2.0, 7.0)), got)
+# (a dive cheaper than the other layer: they cross by one where it has room, and where it has none one goes to the other layer, if it can)
+got = []
+for b_y, apart, may in ((4.0, 7, None), (8.0, 5, None), (8.0, 5, one)):
+    Q, T_ = (two(b_y, dive=(0.5, 0.5, 12.0), apart=apart, only=may) for _ in range(2))
+    T_.dives_told = True
+    ok, was = Q.run(), dict(Q.way)
+    got.append((ok, sorted(on(Q).values()), Q.no_room(), all(Q.way[k] is was[k] for k in was), T_.run(), sorted(v for v in on(T_).values() if v), T_.no_room()))
+check('2. a field that has settled says who crosses so, and stands as it did; told of it from the start none does, or not all have a way', got ==
+      [(True, ['F', 'F'], [], True, True, ['F', 'F'], []), (True, ['F', 'F'], ['a', 'b'], True, True, ['B', 'F'], []), (True, ['F', 'F'], ['a', 'b'], True, False, ['F'], [])], got)
+over = [OB.pieces([(x, -5.0), (x, 5.0)]) for x in (5.0, 8.0, 12.0)]
+got = OB.meet(OB.pieces([(0.0, 0.0), (2.0, 0.0), (10.0, 0.0)]), tuple(map(np.concatenate, zip(*over))))
+check('2. ...where one way meets others, and whether too near an end of either, by how far along each it is', [v.tolist() for v in got] == [[0, 1], [False, True], [False, False]], got)
+got = OB.meet(OB.pieces([(0.0, 2.0), (0.0, 4.0), (10.0, 4.0)]), OB.pieces([(0.0, -4.0), (0.0, 8.0)]))
+check('2. ...of two that run a while one on the other, where they part', [v.tolist() for v in got] == [[0], [True], [False]], got)
 
 # ---- 3
 for room, want in ((1.0, {'b'}), (2.0, set())):
@@ -159,7 +197,7 @@ w = (0.0, None, None, None, [(0, c - 2 * A.nj), (0, c - A.nj), (0, c)], (0, e))
 got = []
 for y0, y1 in ((-1.0, 1.0), (1.0, -1.0)):
     run = np.array([[A.xy(c)[0], A.xy(c)[1] + y0, A.xy(c)[0], A.xy(c)[1] + y1]])
-    Q._laid = {'F': (run, np.zeros(1, int), ['b'])}
+    Q._laid = {'F': (run, np.zeros(1, int), ['b'], OB.pieces(run.reshape(-1, 2))[1:])}
     got.append((set(Q.meetings('p', w)), bool(Q.meets_from('p')[e]), set(Q.meetings('p', (*w[:4], [(1, c - A.nj)] + w[4][1:], w[5])))))
 check('4. ...and a lane round the part, along the edge it leaves by, lies across its way out', got == [({'b'}, True, {'b'})] * 2, got)
 Q._laid = None
@@ -259,7 +297,7 @@ def lay(Q):
 
 DEAR = (12.0,) * 3
 got = {}
-for what, kw in (('cross on two layers', {'b_y': 8.0, 'dive': DEAR}), ('cross on one, by a dive', {'b_y': 8.0, 'only': {'a': ('F',), 'b': ('F',)}}), ('part', {'b_y': -8.0, 'dive': DEAR})):
+for what, kw in (('cross on two layers', {'b_y': 8.0, 'dive': DEAR}), ('cross on one, by a dive', {'b_y': 4.0, 'apart': 7, 'only': {'a': ('F',), 'b': ('F',)}}), ('part', {'b_y': -8.0, 'dive': DEAR})):
     Q = two(**kw)
     got[what] = lay(Q), len(set(on(Q).values())), Q.kept_apart(0.2)
 check('7. two of two buses whose ways cross, laid on two layers, are both kept to them', got['cross on two layers'] == (True, 2, {'a', 'b'}), got)
@@ -329,6 +367,54 @@ OS.Choice.ASKS = asks
 check('8. what a lane pays for the other bus\'s at the least is never more than the way costs once asked', not high, high[:4])
 check('8. ...the same way is found, at the same price', all(x[:3] == y[:3] for x, y in got), got)
 check('8. ...and hardly one of the ways asked before is asked', sum(y[3] for _x, y in got) * 5 < sum(x[3] for x, _y in got), [(x[3], y[3]) for x, y in got])
+
+# ---- 9
+down, got = OB.pieces([(0.0, -4.0), (0.0, 8.0)]), []
+for x in (-0.4, 0.4):
+    got.append([v.tolist() for v in OB.meet(OB.pieces([(x, 2.0), (0.0, 2.0), (0.0, 4.0), (10.0, 4.0)], (True, False)), down, True)])
+check('9. of two that run a while one on the other: where the one comes to it, from the edge of its part on; not where it leaves on the side it came from', got[0] == [[0], [True], [False]]
+      and len(got[1][0]) % 2 == 0, got)
+Q = two(-8.0, only=one, inside=True)
+Q.pen, Q.cu, Q.off_grid = True, {}, {}
+w = Q.ask('a')
+Q.set_('a', w)
+Q.set_('b', Q.ask('b'))
+S = Q.sides[0]
+(x, y), got = S.xy(int(S.edge[w[4][0]])), {}
+for what, run in (('along it', [(x, y - 1.2), (x, y + 1.2)]), ('along it and off', [(x + 1.0, y - 2.0), (x, y - 1.2), (x, y + 1.2), (x + 1.0, y + 2.0)]), ('ends before it', [(x, y - 1.2), (x, y - 0.4)]),
+                  ('ends in the part before it', [(x, y - 1.2), (x, y - 0.4), (x - 0.4, y - 0.4)])):
+    for pts in (run, run[::-1]):
+        pts = np.array(pts, float)
+        Q._laid = None
+        of_b = [j for j, _two in Q.met('b', 'F', pts, Q.leave('a'), (False, False))]
+        Q._laid = {True: {'F': (OB.pieces(pts)[0], np.zeros(len(pts) - 1, int), ['b'], OB.pieces(pts)[1:])}}
+        got.setdefault(what, []).append((of_b, list(Q.meetings('a', w))))
+yes, no = [(['a'], ['b'])] * 2, [([], [])] * 2
+check('9. a lane that runs along the edge where another bus\'s goes in goes over it, whichever way round it runs and whichever of the two asks, and one that ends before it does not',
+      got == {'along it': yes, 'along it and off': yes, 'ends before it': no, 'ends in the part before it': no}, got)
+high = []
+for b_y in (8.0, -8.0):
+    for free in (True, False):
+        Q = two(b_y, free=free, inside=True)
+        g = Q.gap_of['a']
+        for v in Q.gap_of.values():
+            v.passing.least = lambda L, met, p=v.passing: sum((np.where([[lane_ways.change_sides(np.concatenate([i_, [a_, b_], o_]), np.concatenate([line[:1, :2], line[:, 2:]]), True) for q, b_ in enumerate(p.q)
+                                                               for i_, o_ in (p.inside(n, q),)] for n, a_ in enumerate(p.p)], w_, 0.0) for _j, line, w_ in met), np.zeros((len(p.p), len(p.q))))
+        Q.pen, Q.cu, Q.off_grid = True, {}, {}
+        Q.set_('b', Q.ask('b'))
+        for L in g.run:
+            low = Q.at_least('a')(L, np.full(g.run[L].shape, free), g.dive[0])
+            high += [(L, a, b) for a in range(0, low.shape[0], 5) for b in range(0, low.shape[1], 5)
+                     if low[a, b] > Q.meeting('a', (L, g.passing.way(L, a, b), (g.dive[0] if free else None, False), None, g.passing.inside(a, b))) + 1e-9]
+check('9. ...and what a lane pays for the other bus\'s at the least is there too no more than any way of its is found to cost', not high, high[:4])
+A, pad = Q.sides[0], (5.5, 1.0)
+U = [A.xy(int(c)) for c in A.edge]
+Q.others['p'] = types.SimpleNamespace(goal=OS.Goal('F', np.zeros(len(U)), None, Q.gap_of['a'], lambda i: [pad], None, 0.0, []), side=A, net=9)
+got = [bool(Q.meets_from('p').any())]
+Q.others['p'].net = Q.lanes['b'].net
+got.append(bool(Q.meets_from('p').any()))
+check('9. ...a party to a pad close by pays there for the lanes of the other bus whose ways it meets, but for none of its own net', got == [True, False], got)
+Q._laid = None
 
 print(f'\n{NCHK[0] - len(BAD)}/{NCHK[0]} checks passed')
 sys.exit(1 if BAD else 0)

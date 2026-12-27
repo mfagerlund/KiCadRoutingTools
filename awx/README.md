@@ -313,7 +313,9 @@ is the router's too (`find_buses`' `left`).
 ([below](#each-sources-buses-one-group)): its array buses first -- a memory
 bus first of those (`memory_bus`: half its nets or more read as a DRAM byte
 lane or command and address group, `length_matching.classify_ddr_nets`),
-then the larger -- then its row buses, the larger first. The groups go
+then the larger -- then those from chip to chip
+([below](#lines-that-go-on-from-chip-to-chip)), then its row buses, the
+larger first. The groups go
 largest bus first, each on the board the one before handed on, and no array
 is two groups': a bus that would share an array with an earlier group is
 left, named.
@@ -325,9 +327,10 @@ which buses the plan skill plans it for), then the `--bus` line that names
 them, and stops.
 `--bus SRC:DEST`, repeated, names the buses and their order instead (DEST a
 part, or several, `U4+U3`: a group bus); the buses it names off one source
-are one group too, and a bus that shares an array with another source's is
-a usage error. `--src SRC --dest DEST` names one bus, as `--bus SRC:DEST`
-does.
+are one group too, and with them one between two parts that they end at
+(`U1:U2`, `U1:U3` and `U2:U3`, `bus_groups`). Any other bus that shares an
+array with another source's is a usage error. `--src SRC --dest DEST` names
+one bus, as `--bus SRC:DEST` does.
 
 Every stage runs under the chain's own policy (`step_policy`), the step's own
 imports of the chain's modules included: a module reads its policy when it is
@@ -501,6 +504,22 @@ holds its way and site reserved while the next is routed: a lane routed
 again for the ground pad took the site it had just been routed round for the
 rail pad beside it, and walled that pad in once more.
 
+Where a lane's band has no room round the way it is routed again in no band,
+and there it keeps off what every OTHER BUS of the group has planned, laid or
+not and whatever the standing order (`joint_lanes.foreign`'s `every`), as it
+does off its own bus's lanes not laid yet: they planned round it where it
+lay. One lane of the first bus, moved so for a capacitor's pad onto an inner
+layer, lay there across eleven of another bus's sixteen, and all eleven were
+left to the group's router; kept off them, another via site of that pad
+serves. Where none does, those no lane found a way round are asked again
+without the other buses' plans, last of all: a pad shut in for good weighs
+more than lanes still to be laid (`tests/test_622_supply_way_lanes.py`).
+The few lanes a bus's lay leaves open, planned again by themselves
+(`whole_route.mini_reroute`), are held to the same: first round what the
+buses after it have planned (`JOINT_EVERY`), and without it only where that
+lays no more of them. Two lanes planned again across the next bus's plans
+cost it three of its ten.
+
 A ball that leaves walled in all the same has its WHOLE way out kept,
 BETWEEN the lanes (`route_bus.ball_channel`): the cage test's own way from
 the end of the ball's copper to the rest of its net or the edge of its view,
@@ -621,14 +640,19 @@ across its legs, and a net with a test point on it. The stub pads come off
 their nets for the step and go back on in OUT, for the chain to connect the
 stub.
 
-A net with a pad on the parts of several buses of one group -- an address
-line to two memories off one array -- is ONE bus's lane
-(`route_bus.lane_owners`): the bus whose end of it is nearest its source
-ball, a tie the earlier bus of the group, a pair whole to the bus its two
-legs together are nearest. Every bus's process reads the group's buses
-(`negotiated_buses.GROUP_BUSES`) and names the same owner off the board. To
-the other buses it is no bus net, and its pad on their parts a stub off that
-lane. The group's field gives that pad its way out as it gives every pad of
+A net with a pad on the parts of several buses off one source -- an address
+line to two memories -- is ONE lane from that source
+(`route_bus.lane_owners`). Which bus's is decided for all that has to arrive
+together: a byte with its strobe, the addresses with their clock
+(`length_matching.classify_ddr_nets`), a pair, else the net by itself. It is
+the bus whose ends of them all are nearest their source balls, a tie the
+earlier bus of the group. Net by net a byte came apart, and some of its bits
+arrived by way of the farther memory, 120 ps after their strobe. Every bus's
+process reads the group's buses (`negotiated_buses.GROUP_BUSES`) and names
+the same owner off the board. To the other buses off that source it is no bus
+net, and its pad on their parts a stub off that lane, unless its line goes on
+there ([below](#lines-that-go-on-from-chip-to-chip)). The group's field gives
+that pad its way out as it gives every pad of
 its parts, so it carries copper of the lane's net before any lane is laid:
 the lanes' connectivity is read without the copper that stands on a pull pad
 alone (`route_bus.lane_view`), as a row of that copper against its own pad is
@@ -725,6 +749,50 @@ far face left 0.19 mm apart, less than a track and its clearance. The
 embedding parted them round a berth's via the wrong way, across that berth's
 own lane, in the stretch past the route's end where no solve and no layer
 cut has a say, and that net was left open (`tests/test_622_two_end.py`).
+
+#### Lines that go on from chip to chip
+
+A controller's lines to two memories have a ball on three arrays. With a bus
+to either memory alone, such a line is a lane of one of the two, and its other
+half is left to the router, net by net: the strobes came out uncoupled there,
+one of them 82 mm long for bits of 8 to 28. A hand lays two buses in a row, to
+the one memory and straight on from there to the other. So does the step.
+Where `MIN_BUS_NETS` nets or more have one ball each on the same three arrays
+or more (`route_bus.shared_lines`), the way from chip to chip is a bus of the
+group as well (`chip_hops`: each chip joined to the nearest of those before
+it), and each of these nets is a lane of that bus too (`line_buses`). The two
+lanes of a line end at one ball.
+
+- **The ends.** The group's one search has both lanes in its queue. Inside the
+  chip where they meet they share the ball's stub and its via, counted once;
+  from the chip's edge on they are two lanes like any two, leave it at two
+  places and cross at a dive's price. A pair goes through on its two vias,
+  coupled into the chip and out of it.
+- **Where two of them cross.** The lanes of the one bus run along the very edge
+  that those of the other go in at. Read from edge to edge the two only touch
+  there, and ten of forty-five lanes from chip to chip went over one of the
+  source's unseen. In such a group every lane is taken from a step inside its
+  part, and two cross where they CHANGE SIDES (`lane_ways.over`,
+  `one_buses.py`).
+- **The lanes.** To every stage of the one bus the other bus's lane of the same
+  line is a net of another name with no pad (`joint_lanes.foreign`): in the way
+  of all of its lanes, and none of them. The field says whose each piece of the
+  ends is (group.json's `whose`), and what both stand on is locked until the
+  buses are merged, so that neither moves the other's via.
+- **Its name.** A bus off the group's source is called by its destination, one
+  from chip to chip by both its parts, `U2-U3` (`bus_name`): on the console, in
+  the work folders and in the group's plan. Buses that share a line are routed
+  again together, on a rung too.
+
+`tests/test_622_lines_chip_to_chip.py`. Two boards of the stress corpus have
+such lines, 45 to two DDR3 memories and 18 to two SRAMs. On both every bus is
+whole at once, with no net open and no violation. The 45 lines take 126 vias
+where they took 152 with their second halves left to the router, and 133 on
+the designer's board; with the lengths matched at the end of the chain
+([docs/matched-lengths.md](../docs/matched-lengths.md)) their addresses arrive
+within 11 ps of the clock at the one memory and 4 at the other. The 18 lines
+take 60 vias, 64 before and 54 by hand, but the hand keeps all of them off the
+two planes, where the step has 217 mm.
 
 #### After a group's lanes: last hops, ties and packs
 
@@ -1334,12 +1402,20 @@ cuts), which the lay after it reads. A group has one round.
   the passages it takes and how many lanes fit them, and whether a change of
   layer has a place (`change_places.py`, the one reading of it for this
   search and for the lanes' solve). Two lanes of two buses cross where their
-  ways meet as drawn (`one_buses.py`).
+  ways meet as drawn (`one_buses.py`), and one dives there only where the
+  place is farther than `whole_joint.STRETCH` from both its ends: the solve
+  between the buses grants it no change of layer nearer. A search does not know
+  of that at first: a field that has settled says who crosses so
+  (`Search.no_room`), and the best start, where it has such a crossing, is
+  searched once more, told of it from its first round on
+  (`lattice_group.batches`). No other start is touched, nor a field without one.
 - **Several buses** (`one_buses.py`). Each bus's own solve chooses its lanes'
   layers again and knows nothing of the others': the lanes whose layers are
   what keeps them off another bus's are held to them (`kept_apart`, the
   plan's `held_layers`), but one that has to leave its layer for a lane of
-  its own bus.
+  its own bus. Where one bus begins at a part another ends at, two of their
+  lanes cross where they change sides
+  ([above](#lines-that-go-on-from-chip-to-chip)).
 - **Pairs** (`one_pairs.py`): the two legs walk side by side, each with a way
   of its own between its own two places. Pairs are those the names say and
   those the project declares by net class (`net_queries.board_class_pairs`),
@@ -1816,7 +1892,15 @@ corridor, branch or path:
   berths round the destination -- two lanes at one place round a box (within
   `TIE_MM`: a stack, one exit on two layers) in the order the other end gives
   them, so a stack makes no crossing, as the ends count them;
-- each lane's taut **reference path**.
+- each lane's taut **reference path**: its chord, pushed off what it runs
+  along. A track it crosses does not push it, so where it lies across a
+  track of another bus on the lane's own layer it is drawn anew, the shortest
+  way that crosses none (`past_tracks.py`): that bus's tracks go from the
+  array the two share to a part in front of it, and the chord to a part
+  behind that one lies across them all, though the layer is open round their
+  outer side. Lanes that go round together share the passages out, as many
+  through each as it holds; a way longer than the chord and the two vias of a
+  dive is none.
 
 Its lanes are the run's nets that start at its source: each net's source the
 part of its pad nearest its tooth, the destination's own pads never one (a
@@ -2184,6 +2268,10 @@ starts from its layout where that stage is run.
   middle (`whole_geo.static_sides`). Each via given a side of its own, a lane
   was sent above one via of a part's dog-bone row and below the next, through
   a ring gap of 0.06 mm.
+- **A lane drawn past another bus's tracks** has its sides read off that line,
+  not off the first pass, which knows of nothing that stands there: told by
+  the one to pass south of those tracks and by the other north of the part
+  just behind them, it went through both.
 - **Each column measured on its own line:** a part's rows hold a lane off
   where that column's offset line meets the part's pads (`corridor.line_extent`),
   within the frame's box of the part and the lane's reach; the box of its four
@@ -3405,7 +3493,7 @@ With nothing supplied, as on the benches:
 | `replay_stage.py`, `replay_loop.py`, `replay_round.py` | a bus's recorded run again in pieces, nothing before them run: ONE stage of a round under the environment its loop gave it (a snap from the loop's plan, a repair re-solve from its hold and cut files -- seconds; `replay_stage.round_env`), the round's LOOP from a given plan with a later round's cuts, history and flips, and the round on its recorded ENDS |
 | `frame_render.py`, `snap_render.py` | a round drawn with its frame -- trunk, arrival, rings and their handoffs, a group's front -- and a plan's lanes; a snap's laid lanes at track level: a pair's two legs by layer, its dive and crossover barrels as the router stands them, the lanes not laid crossed out |
 | `synth_ab.py` | two runs of the generated cases compared case by case (`tests/test_622_synth_ab.py`) |
-| `whole_movie.py`, `whole_movie_sound.py` | a film of one run on any number of layers, five minutes at most (colour for layers only: each copper layer its colour, apart by lightness as well as hue, a via a ring split in its two layers, every other meaning in greys and shapes; a legend of the board's stack-up), the ends to the copper: a cold open on the laid copper; for a bus step's run on its group's field, the group's ends (its buses, the lattices, its search run again from its recorded inputs and watched -- every state on the way to the one laid, compared with the run's by `--check` and kept as `trace_ends.json` -- and the field as laid), then one bus end to end -- its round's solve and geometry (the 2-D geometry too, where the loop ran it) run again under observation and filmed only where each writes what the chain wrote (`--check`: that comparison alone; a negotiated bus's first solve compared with its `solve.solo.json`, the coupled solve's plan then a scene of its own, and the negotiation from the step's records: every bus on one clock, the coupled solve's couplings, every bus laying its copper, all together on the merged board) -- the lay, its loop told plainly, the negotiation and every bus together, what the step lays last on the merged board (its router's nets, the ties, the starts of pairs no bus routes, the pairs' widths), and a closing on the board it hands on; of a group it follows the featured bus, whichever bus's run is named; `--sound` adds a sound track (`whole_movie_sound.py`): every scene narrated from the run's own numbers, effects on what the scenes draw and music, mixed by ffmpeg, the film's timeline fitted to the narration -- spoken by default in the neural Kokoro-82M voice `kokoro:am_puck` (installed into `~/.cache/krt_tts` and its weights fetched there on first use only; `whole_movie_sound.py --fetch` ahead of time), or `--voice NAME` a macOS `say` voice; without `--sound` the film is unchanged; `--short` cuts the run instead into a 30 s short of a few of its moments (a hook on the laid copper, the group's search, the taut strings, the solve's plans on the strings, the 2-D geometry's rounds, the snap, the lay last), each an excerpt of the film at one framing of the bus, chosen from the run's own records, cut on the pulse of the film's own music, with its effects at -14 LUFS and no words, captions or cards |
+| `whole_movie.py`, `whole_movie_sound.py` | a film of one run on any number of layers, five minutes at most (colour for layers only: each copper layer its colour, apart by lightness as well as hue, a via a ring split in its two layers, every other meaning in greys and shapes; a legend of the board's stack-up), the ends to the copper: a cold open on the laid copper; for a bus step's run on its group's field, the group's ends (its buses, the lattices, its search run again from its recorded inputs and watched -- every state on the way to the one laid, compared with the run's by `--check` and kept as `trace_ends.json` -- and the field as laid), then one bus end to end -- its round's solve and geometry (the 2-D geometry too, where the loop ran it) run again under observation and filmed only where each writes what the chain wrote (`--check`: that comparison alone; a negotiated bus's first solve compared with its `solve.solo.json`, the coupled solve's plan then a scene of its own, and the negotiation from the step's records: every bus on one clock, the coupled solve's couplings, every bus laying its copper, all together on the merged board) -- the lay, its loop told plainly, the negotiation and every bus together, what the step lays last on the merged board (its router's nets, the ties, the starts of pairs no bus routes, the pairs' widths), and a closing on the board it hands on; of a group it follows the featured bus, whichever bus's run is named, each bus called as in the step's log (`U2-U3` from chip to chip) and another bus's lane of a line they share drawn as the copper in the way it is; `--sound` adds a sound track (`whole_movie_sound.py`): every scene narrated from the run's own numbers, effects on what the scenes draw and music, mixed by ffmpeg, the film's timeline fitted to the narration -- spoken by default in the neural Kokoro-82M voice `kokoro:am_puck` (installed into `~/.cache/krt_tts` and its weights fetched there on first use only; `whole_movie_sound.py --fetch` ahead of time), or `--voice NAME` a macOS `say` voice; without `--sound` the film is unchanged; `--short` cuts the run instead into a 30 s short of a few of its moments (a hook on the laid copper, the group's search, the taut strings, the solve's plans on the strings, the 2-D geometry's rounds, the snap, the lay last), each an excerpt of the film at one framing of the bus, chosen from the run's own records, cut on the pulse of the film's own music, with its effects at -14 LUFS and no words, captions or cards |
 | `plane_render.py` | a board drawn with its planes: each zone as KiCad fills it (its outline without KiCad's python), each (net, layer) its own colour at alpha, outlined thin black; the buses' tracks (route_bus summaries, or every net's) by layer over them, the arrays boxed, the page turned by quarter turns (`tests/test_622_plane_render.py`) |
 | `baseline_render.py` | boards of one bus drawn alike in a grid, to compare them by eye: the bus's nets by layer, every other net's copper grey |
 | `stage_cache.py`, `stage_memo.py`, `lp_memo.py`, `awx_settings.py`, `detmath.py` | the stage cache on disk, a harness's; a stage and an LP asked again in one process answered from memory; the settings every module reads by name; one answer per LP |
@@ -3428,6 +3516,7 @@ With nothing supplied, as on the benches:
 | `ship_vias.py`, `rules.py` | Type VII on a via in a pad; the routing numbers |
 | `board_rules.py`, `copper_gates.py`, `pair_rules.py`, `pours.py` | the board's own rules as the router applies them (a hole with no copper, a pad's own clearance, cut-outs, the edge); what a track or a via a stage lays itself keeps off (the outline, keep-out areas, filled copper); a clearance rule between two kinds of nets, held pair by pair; every pour of the board named once, and those the step cut (the summary's `pours_cut`: a cost, no part of the verdict) |
 | `detect_buses.py`, `taut_clean.py` | a bus's nets grouped by the way they go, read off taut strings; a relaxed string checked clear of copper |
+| `past_tracks.py` | the lines of the lanes that lie across another bus's tracks, drawn past them (`tests/test_622_past_tracks.py`) |
 
 **The braid's pieces:** `braid.py`.
 
@@ -3500,7 +3589,9 @@ The step is in the production chains: `autoroute.py --bus-step`, the
 4. **Multi-drop nets.** Of a net with pads on other parts only the run between
    the bus's two parts is a lane, each other pad a stub left to the chain
    (`pulled_nets`), and a net with more than one pad on either part is no lane.
-   To try: a fly-by net's legs in daisy order.
+   Lines that three ball arrays share go on
+   [from chip to chip](#lines-that-go-on-from-chip-to-chip). To try: the same
+   to a row part, and for fewer than 8 nets.
 5. **Stages as functions.** Each stage is a script driven by its arguments and
    the settings, and importing `whole_ctx` changes the working directory.
 
