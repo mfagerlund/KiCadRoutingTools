@@ -47,6 +47,45 @@ impl Ord for Entry {
     }
 }
 
+/// The nodes to visit, roughly the least f first: shelves of a width, each a stack, and a heap for what lies past the
+/// last shelf. The final distances do not depend on the order, a node reached for less is only visited again.
+struct Queue {
+    shelves: Vec<Vec<Entry>>,
+    at: usize,
+    per: f64,
+    far: BinaryHeap<Entry>,
+}
+
+const SHELVES: usize = 1 << 14;
+
+impl Queue {
+    fn new(step: f64) -> Self {
+        Queue { shelves: Vec::new(), at: 0, per: 2.0 / step, far: BinaryHeap::new() }
+    }
+    #[inline(always)]
+    fn push(&mut self, e: Entry) {
+        let i = ((e.f * self.per) as usize).max(self.at); // (a rounding may put it a hair back)
+        if i >= SHELVES {
+            self.far.push(e);
+            return;
+        }
+        if i >= self.shelves.len() {
+            self.shelves.resize_with(i + 1, Vec::new);
+        }
+        self.shelves[i].push(e);
+    }
+    #[inline(always)]
+    fn pop(&mut self) -> Option<Entry> {
+        while let Some(s) = self.shelves.get_mut(self.at) {
+            if let Some(e) = s.pop() {
+                return Some(e);
+            }
+            self.at += 1;
+        }
+        self.far.pop()
+    }
+}
+
 struct Raster<'a> {
     t: &'a [f32],
     v: &'a [f32],
@@ -60,9 +99,9 @@ struct Raster<'a> {
 }
 
 impl Raster<'_> {
-    /// Every edge of node `k`, as (other node, cost).
+    /// Every edge of node `k`, as (other node, its cell, cost).
     #[inline(always)]
-    fn edges<F: FnMut(usize, f32)>(&self, k: usize, mut f: F) {
+    fn edges<F: FnMut(usize, usize, f32)>(&self, k: usize, mut f: F) {
         let n = self.ny * self.nx;
         let (l, c) = (k / n, k % n);
         let ban = !self.near_ban.is_empty() && self.near_ban[k];
@@ -75,7 +114,7 @@ impl Raster<'_> {
                 for m in 0..self.nl {
                     let o = m * n + c;
                     if self.t[o].is_finite() && open(o) {
-                        f(o, w);
+                        f(o, c, w);
                     }
                 }
             }
@@ -91,16 +130,17 @@ impl Raster<'_> {
             if yy < 0 || xx < 0 || yy >= self.ny as i64 || xx >= self.nx as i64 {
                 continue;
             }
-            let o = l * n + yy as usize * self.nx + xx as usize;
+            let cell = yy as usize * self.nx + xx as usize;
+            let o = l * n + cell;
             let sum = here + self.t[o];
             let w = if i < 4 { sum * self.straight } else { sum * self.diagonal + DIAGONAL };
             if w.is_finite() && open(o) {
-                f(o, w);
+                f(o, cell, w);
             }
         }
         let w = self.v[c] / 2.0;
         if w.is_finite() && open(self.nl * n + c) {
-            f(self.nl * n + c, w);
+            f(self.nl * n + c, c, w);
         }
     }
 
@@ -122,7 +162,7 @@ impl Raster<'_> {
             let mut next = Vec::new();
             let mut met = false;
             for &k in &front[s] {
-                self.edges(k as usize, |o, _| {
+                self.edges(k as usize, |o, _, _| {
                     if seen[o] == 0 {
                         seen[o] = mine;
                         next.push(o as u32);
@@ -266,16 +306,16 @@ fn search(r: &Raster, from: &[u32], to: &[u32], step: f64) -> Option<Vec<u32>> {
         let k = k as usize;
         last[k] = if k < first_via { END } else { r.v[k - first_via] / 2.0 + END };
     }
-    let mut heap = BinaryHeap::with_capacity(1 << 16);
+    let mut open = Queue::new(step);
     for &k in from {
         let g = END as f64;
         d[k as usize] = g;
-        heap.push(Entry { f: g + h[k as usize % n], d: g, k });
+        open.push(Entry { f: g + h[k as usize % n], d: g, k });
     }
     let mut best = f64::INFINITY;
-    while let Some(e) = heap.pop() {
+    while let Some(e) = open.pop() {
         if e.f > best * (1.0 + 1e-9) {
-            break;
+            continue; // (the entries of a shelf come in no order)
         }
         let k = e.k as usize;
         if d[k] < e.d {
@@ -284,13 +324,13 @@ fn search(r: &Raster, from: &[u32], to: &[u32], step: f64) -> Option<Vec<u32>> {
         if last[k] > 0.0 {
             best = best.min(e.d + last[k] as f64);
         }
-        r.edges(k, |o, w| {
+        r.edges(k, |o, cell, w| {
             let g = e.d + w as f64;
             if g < d[o] {
                 d[o] = g;
-                let f = g + h[o % n];
+                let f = g + h[cell];
                 if f <= best * (1.0 + 1e-9) {
-                    heap.push(Entry { f, d: g, k: o as u32 });
+                    open.push(Entry { f, d: g, k: o as u32 });
                 }
             }
         });
@@ -312,7 +352,7 @@ fn search(r: &Raster, from: &[u32], to: &[u32], step: f64) -> Option<Vec<u32>> {
     loop {
         // the source itself explains a source cell first: its distance is 0
         let mut prev = None;
-        r.edges(at, |o, w| {
+        r.edges(at, |o, _, w| {
             if d[o] + w as f64 == d[at] {
                 prev = pick(prev, o);
             }

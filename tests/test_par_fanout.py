@@ -9,6 +9,7 @@ copper on the board for the next, asked first with the foreign parts held and th
   3. asked again on the same board: all from the store, ledger rows added as the call adds them.
   4. a foreign track by the array moved: worked out again.
   5. off the board path nothing is kept.
+  6. a store with room for a few answers only: the same copper, the newest kept, never over its room.
 
     python3 tests/test_par_fanout.py
 """
@@ -108,6 +109,26 @@ def main():
         net_rescue._fanout_of(*ask)
     check(again, '3. asked again: from the store, the same')
     check(par._SAID['kept'] == kept, '4. a moved track by the array is another question')
+    room, par._KEPT_MAX = par._KEPT_MAX, 0
+    try:
+        par._KEPT_MAX = max(map(len, par._KEPT.values())) * 3
+        for cores in (1, 6):
+            got, pcb, said, _log = _run(base, nets, cfg, cores)
+            held = sum(map(len, par._KEPT.values()))
+            check(got == want and said['gone'] > 0 and held <= par._KEPT_MAX,
+                  f"6. {cores} core(s), a small store: the same, {said['gone']} dropped, {held} of {par._KEPT_MAX} bytes")
+        env_knobs.CORES = 1
+        par.leaf_reset()
+        third = par._KEPT_MAX // 3
+        for k in (b'a', b'b', b'c'):
+            par._keep(k, bytes(third))
+        par._used(b'a')
+        par._keep(b'd', bytes(third))
+        check(list(par._KEPT) == [b'c', b'a', b'd'], '6. the one longest unused goes first')
+        par._keep(b'e', bytes(par._KEPT_MAX + 1))
+        check(list(par._KEPT) == [b'c', b'a', b'd'], '6. an answer larger than the store is not kept')
+    finally:
+        par._KEPT_MAX = room
     print('ALL PASS' if not FAILS else f'{len(FAILS)} FAIL(S)')
     return 1 if FAILS else 0
 

@@ -4,9 +4,10 @@
 //! EXACT: every function gives the number the Python it stands in for gives, to the bit, so a board comes out the
 //! same. Hence two lengths of a vector: `length` is Python's math.hypot, `f64::hypot` is numpy's.
 
-use numpy::ndarray::{ArrayViewMut2, ArrayViewMut3};
+use numpy::ndarray::{ArrayViewMut2, ArrayViewMut3, Axis};
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2, PyReadwriteArray2, PyReadwriteArray3};
 use pyo3::prelude::*;
+use std::sync::Mutex;
 
 type Quad = (f64, f64, f64, f64);
 
@@ -244,11 +245,65 @@ fn lay(t: &mut ArrayViewMut3<f32>, v: &mut ArrayViewMut2<f32>, ops: &[Op], j: us
     }
 }
 
+/// An item to lay: its segment (or its copper's box), what the distance is shortened by, how far it reaches, the
+/// cells of its box, its ops and its copper.
+struct Laid<'a> {
+    seg: Quad,
+    less: f64,
+    slack: f64,
+    far: f64,
+    slab: (usize, usize, usize, usize),
+    ops: &'a [Op],
+    polys: Option<&'a ShovePolys>,
+}
+
+/// Lay the items, in order, on the rows from `top` on that `t` and `v` hold. No row reads another, so the rasters
+/// come out the same however they are cut into bands.
+fn lay_rows(w: &Win, items: &[Laid], top: usize, t: &mut ArrayViewMut3<f32>, v: &mut ArrayViewMut2<f32>) {
+    let (nl, rows, _) = t.dim();
+    for it in items {
+        let (j0, j1, i0, i1) = (it.slab.0.max(top), it.slab.1.min(top + rows), it.slab.2, it.slab.3);
+        if j0 >= j1 {
+            continue;
+        }
+        if let Some(p) = it.polys {
+            let d = p.cells(w, (j0, j1, i0, i1), it.far);
+            for (c, d) in d.into_iter().enumerate() {
+                if d < f64::INFINITY {
+                    let (j, i) = (j0 + c / (i1 - i0), i0 + c % (i1 - i0));
+                    lay(t, v, it.ops, j - top, i, d - it.less - it.slack);
+                }
+            }
+            continue;
+        }
+        let near = it.far * it.far * (1.0 + 1e-9) + 1e-12;
+        for j in j0..j1 {
+            let y = w.y(j);
+            for i in i0..i1 {
+                let (a, b) = legs(w.x(i), y, it.seg);
+                if a * a + b * b > near {
+                    continue;
+                }
+                // (a cell shut on every layer the item touches stays as it is)
+                let open = |o: &Op| if o.layer < nl { t[(o.layer, j - top, i)] } else { v[(j - top, i)] } < f32::INFINITY;
+                if it.ops.iter().any(open) {
+                    lay(t, v, it.ops, j - top, i, a.hypot(b) - it.less - it.slack);
+                }
+            }
+        }
+    }
+}
+
+/// Fewest cells to look at that are worth another thread, and the bands of rows per thread.
+const CELLS_A_THREAD: usize = 60_000;
+const BANDS: usize = 4;
+
 /// Lay the items on the rasters `t` (layer, y, x) and `v` (y, x), in order. `items`: rows (x1, y1, x2, y2, reach,
 /// less, slack), the reach of the box looked at and what the distance is shortened by; `ops`: rows (item, layer,
-/// under, kind, amount), by item. An item with copper in `polys` is that copper, its row's segment its box.
+/// under, kind, amount), by item. An item with copper in `polys` is that copper, its row's segment its box. The work
+/// is shared by up to `threads` threads; the rasters are the same for any number.
 #[pyfunction]
-#[pyo3(signature = (t, v, x0, y0, step, items, ops, polys=None))]
+#[pyo3(signature = (t, v, x0, y0, step, items, ops, polys=None, threads=1))]
 #[allow(clippy::too_many_arguments)]
 pub fn shove_stamp(
     py: Python<'_>,
@@ -260,6 +315,7 @@ pub fn shove_stamp(
     items: PyReadonlyArray2<f64>,
     ops: PyReadonlyArray2<f64>,
     polys: Option<Vec<Option<Py<ShovePolys>>>>,
+    threads: usize,
 ) -> PyResult<()> {
     let bad = |m: &str| Err(pyo3::exceptions::PyValueError::new_err(m.to_string()));
     let (mut t, mut v) = (t.as_array_mut(), v.as_array_mut());
@@ -279,38 +335,39 @@ pub fn shove_stamp(
         of[o[0] as usize].push(Op { layer: o[1] as usize, under: o[2], kind: o[3] as u8, amount: o[4] });
     }
     let w = Win { x0, y0, step, nx, ny };
-    py.detach(|| {
-        for (k, r) in items.rows().into_iter().enumerate() {
-            let ops = &of[k];
-            let (seg, m, less, slack) = ((r[0], r[1], r[2], r[3]), r[4], r[5], r[6]);
-            let b = (seg.0.min(seg.2) - m, seg.1.min(seg.3) - m, seg.0.max(seg.2) + m, seg.1.max(seg.3) + m);
-            let far = ops.iter().fold(f64::NEG_INFINITY, |a, o| a.max(o.under)) + less + slack;
-            let s = match w.slab(b) {
-                Some(s) if far > 0.0 => s,
-                _ => continue,
-            };
-            let (j0, j1, i0, i1) = s;
-            if let Some(p) = polys.as_ref().and_then(|p| p[k].as_ref()) {
-                let d = p.get().cells(&w, s, far);
-                for (c, d) in d.into_iter().enumerate() {
-                    if d < f64::INFINITY {
-                        let (j, i) = (j0 + c / (i1 - i0), i0 + c % (i1 - i0));
-                        lay(&mut t, &mut v, ops, j, i, d - less - slack);
-                    }
-                }
-                continue;
-            }
-            let near = far * far * (1.0 + 1e-9) + 1e-12;
-            for j in j0..j1 {
-                let y = w.y(j);
-                for i in i0..i1 {
-                    let (a, b) = legs(w.x(i), y, seg);
-                    if a * a + b * b <= near {
-                        lay(&mut t, &mut v, ops, j, i, a.hypot(b) - less - slack);
-                    }
-                }
-            }
+    let mut laid = Vec::with_capacity(of.len());
+    let mut cells = 0;
+    for (k, r) in items.rows().into_iter().enumerate() {
+        let (seg, m, less, slack) = ((r[0], r[1], r[2], r[3]), r[4], r[5], r[6]);
+        let b = (seg.0.min(seg.2) - m, seg.1.min(seg.3) - m, seg.0.max(seg.2) + m, seg.1.max(seg.3) + m);
+        let far = of[k].iter().fold(f64::NEG_INFINITY, |a, o| a.max(o.under)) + less + slack;
+        if let Some(slab) = w.slab(b).filter(|_| far > 0.0) {
+            cells += (slab.1 - slab.0) * (slab.3 - slab.2);
+            let polys = polys.as_ref().and_then(|p| p[k].as_ref()).map(|p| p.get());
+            laid.push(Laid { seg, less, slack, far, slab, ops: &of[k], polys });
         }
+    }
+    let crew = threads.min(1 + cells / CELLS_A_THREAD).min(ny.max(1));
+    py.detach(|| {
+        if crew < 2 {
+            return lay_rows(&w, &laid, 0, &mut t, &mut v);
+        }
+        let rows = ny.div_ceil(crew * BANDS);
+        let bands = t.axis_chunks_iter_mut(Axis(1), rows).zip(v.axis_chunks_iter_mut(Axis(0), rows)).enumerate();
+        let bands = Mutex::new(bands);
+        let serve = || loop {
+            let band = bands.lock().unwrap().next();
+            match band {
+                Some((k, (mut t, mut v))) => lay_rows(&w, &laid, k * rows, &mut t, &mut v),
+                None => break,
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..crew {
+                s.spawn(serve);
+            }
+            serve();
+        });
     });
     Ok(())
 }

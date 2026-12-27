@@ -684,7 +684,8 @@ class _Win:
                 np.array([(i, *op) for i, it in enumerate(items)
                           for op in it[5]], float).reshape(-1, 5),
                 [it[4] for it in items]
-                if any(it[4] is not None for it in items) else None)
+                if any(it[4] is not None for it in items) else None,
+                par.threads())
 
 
 SHUT, ADD, RAMP = 0, 1, 2         # what an item does to a cell (_Win.stamp)
@@ -866,18 +867,18 @@ def _shut(win, nl, laid):
     return T != 0, V != 0
 
 
-def _copper_cells(bd, win, group, T):
-    """Mask of the cells that lie in the group's own copper."""
+def _copper_cells(bd, win, groups, T):
+    """Mask of the cells that lie in the groups' own copper."""
     nl, laid = len(bd.layers), []
-    for s in group['segs']:
+    for s in (s for g in groups for s in g['segs']):
         h = s.w / 2 - 0.005
         laid.append(((s.x1, s.y1, s.x2, s.y2), h, 0, 0, None,
                      [(s.layer, h, SHUT, 0)]))
-    for v in group['vias']:
+    for v in (v for g in groups for v in g['vias']):
         h = v.size / 2 * 0.6
         laid.append(((v.x, v.y, v.x, v.y), h, 0, 0, None,
                      [(l, h, SHUT, 0) for l in range(nl)]))
-    for p in group['pads']:
+    for p in (p for g in groups for p in g['pads']):
         # (a pad drawn as an outline: the cells on it or inside, at 0)
         under = -0.005 if p.r else math.ulp(0.0)
         laid.append((p.box, 0, p.r, 0, p.cu,
@@ -975,11 +976,8 @@ def _find_path(bd, net, src, dst, box, walls, pour=False, at=None):
     a = at or (src['pads'][0] if src['pads'] else None)
     win = _Win(box, step, a.x if a else 0.0, a.y if a else 0.0)
     T, V = _maps(bd, net, win, walls)
-    A = _copper_cells(bd, win, src, T)
-    Bm = np.zeros(T.shape, bool)
-    for g in dst:
-        Bm |= _copper_cells(bd, win, g, T)
-    Bm &= ~A
+    A = _copper_cells(bd, win, [src], T)
+    Bm = _copper_cells(bd, win, dst, T) & ~A
     land = np.zeros((win.ny, win.nx), bool)
     if pour:
         for layer, poly in bd.pours.get(net) or ():

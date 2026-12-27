@@ -37,7 +37,8 @@ import time
 
 import env_knobs
 
-#: The answers kept: key -> the pickled answer (`leaf_reset` with each board).
+#: The answers kept: key -> the pickled answer (`leaf_reset` with each board), the one longest unused first: that one goes
+#: when they are more than _KEPT_MAX bytes (most of what children run ahead is for a board that never comes).
 _KEPT = {}
 _KEPT_BYTES = [0]
 _KEPT_MAX = 1 << 30
@@ -47,7 +48,7 @@ CHECKING = [False]
 
 #: What the run did, for `report`.
 _SAID = dict(calls=0, kept=0, ahead=0, forks=0, waits=0, waited=0.0, fork_s=0.0, work=0.0, wrong=0, aside=0,
-             aside_s=0.0)
+             aside_s=0.0, gone=0)
 
 _HUB = None         # the parent's end of the children there are (_Hub)
 _ME = None          # in a child: its own end (_Child)
@@ -114,6 +115,7 @@ def report() -> None:
         print(f"Cores: {cores()}; {s['calls']} kept call(s): {s['kept']} answered from the store, {s['ahead']} of them run "
               f"ahead; {s['work']:.1f}s worked out here, {s['waits']} wait(s) {s['waited']:.1f}s, {s['forks']} fork(s) "
               f"{s['fork_s']:.1f}s, {_KEPT_BYTES[0] / 1e6:.0f} MB"
+              + (f", {s['gone']} dropped for room" if s['gone'] else '')
               + (f"; {s['aside']} call(s) aside, {s['aside_s']:.1f}s waited for" if s['aside'] else '')
               + (f"; {s['wrong']} WRONG" if s['wrong'] else ''))
 
@@ -130,9 +132,21 @@ def key_of(*parts) -> bytes:
 
 
 def _keep(key, blob):
-    if key not in _KEPT and _KEPT_BYTES[0] + len(blob) <= _KEPT_MAX:
+    if key in _KEPT or len(blob) > _KEPT_MAX:
+        return
+    _KEPT[key] = blob
+    _KEPT_BYTES[0] += len(blob)
+    while _KEPT_BYTES[0] > _KEPT_MAX:
+        _KEPT_BYTES[0] -= len(_KEPT.pop(next(iter(_KEPT))))
+        _SAID['gone'] += 1
+
+
+def _used(key):
+    """The answer under `key`, now the one last used; None: there is none."""
+    blob = _KEPT.pop(key, None)
+    if blob is not None:
         _KEPT[key] = blob
-        _KEPT_BYTES[0] += len(blob)
+    return blob
 
 
 def leaf(key, fn, what=''):
@@ -141,7 +155,7 @@ def leaf(key, fn, what=''):
     if key is None or not _opt_in():
         return fn()
     _SAID['calls'] += 1
-    blob = _KEPT.get(key)
+    blob = _used(key)
     if blob is None and _HUB is not None:
         blob = _HUB.wait(key)
         _SAID['ahead'] += blob is not None
@@ -438,7 +452,7 @@ class _Hub:
             self.drain()
         if waits:
             _SAID['waited'] += time.perf_counter() - t0
-        return _KEPT.get(key)
+        return _used(key)
 
     def close(self):
         """The pass is over: what the children have is kept, and they go."""
