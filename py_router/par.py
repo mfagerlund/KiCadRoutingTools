@@ -27,6 +27,7 @@ import ctypes
 import gc
 import hashlib
 import io
+import mmap
 import os
 import pickle
 import select
@@ -57,6 +58,7 @@ _ASIDE = set()      # the children of `aside` there are
 _MSG = struct.Struct('<iBi16sQQ')
 _BEGIN, _END, _START, _DONE, _FAIL = range(5)
 _NO_KEY = b'\0' * 16
+_TEAM_MSG = struct.Struct('<qqqq')
 
 
 def _opt_in():
@@ -110,6 +112,8 @@ def leaf_reset() -> None:
 
 def report() -> None:
     """One line on what was kept and what ran ahead, where anything was."""
+    if _ME is None and _SAID.get('teams'):
+        print(f"Teams: {_SAID['teams']} over {cores()} core(s), {_SAID.get('shared', 0)} batch(es) shared out")
     if _ME is None and _SAID['calls']:
         s = _SAID
         print(f"Cores: {cores()}; {s['calls']} kept call(s): {s['kept']} answered from the store, {s['ahead']} of them run "
@@ -496,6 +500,143 @@ class _Hub:
         if self.holds:
             self.holds = False
             os.write(self.turns_w, b'.')
+
+
+class Team:
+    """THE SAME LOOP IN EVERY PROCESS, its calls shared out: `mates` children are forked and go through the loop as this
+    process does, each with tables of its own. `share(n, work)`: `work(i)` of every i below n, each worked out by one of
+    them and handed to all, as a list. The answers do not depend on who gave them, so every process goes on alike, and the
+    loop's outcome is the same with no mates at all.
+
+    `work(i)` leaves the process as it found it, and its answer pickles. A child whose work fails goes; this process does
+    what it had taken, and meets the error itself."""
+
+    def __init__(self, mates, most):
+        self.rank, self.n, self.most, self.base = 0, mates + 1, most, 0
+        self.pids, self.early = {}, {}
+        if not mates:
+            return
+        self.stores = [os.memfd_create('krt-team') for _ in range(self.n)]
+        self.end = 0
+        self.inbox = [os.pipe() for _ in range(self.n)]
+        self.lock = os.pipe()
+        os.write(self.lock[1], b'.')
+        # (how many calls were taken; who took each of the batch's; which children are gone)
+        self.mem = mmap.mmap(-1, 8 * (1 + most + self.n))
+        sys.stdout.flush()
+        sys.stderr.flush()
+        for r in range(1, self.n):
+            pid = os.fork()
+            if pid == 0:
+                global _HUB, _ME
+                self.rank, self.pids = r, {}
+                null = os.open(os.devnull, os.O_WRONLY)
+                _settle_in(null, null)
+                _HUB, _ME = None, _Child(0, null, null)
+                return
+            self.pids[r] = pid
+        _SAID['teams'] = _SAID.get('teams', 0) + 1
+        _search_threads(1)
+
+    def _slot(self, k, value=None):
+        if value is None:
+            return struct.unpack_from('<q', self.mem, 8 * k)[0]
+        struct.pack_into('<q', self.mem, 8 * k, value)
+
+    def _take(self, n):
+        """The next call of the batch nobody has taken, or None."""
+        os.read(self.lock[0], 1)
+        try:
+            at = self._slot(0)
+            if at >= self.base + n:
+                return None
+            self._slot(0, at + 1)
+            self._slot(1 + at - self.base, self.rank)
+            return at - self.base
+        finally:
+            os.write(self.lock[1], b'.')
+
+    def _tell(self, i, answer):
+        blob = pickle.dumps(answer, 5)
+        at, done = self.end, 0
+        self.end += len(blob)
+        while done < len(blob):
+            done += os.pwrite(self.stores[self.rank], memoryview(blob)[done:], at + done)
+        for r in range(self.n):
+            if r != self.rank and not self._slot(1 + self.most + r):
+                os.write(self.inbox[r][1], _TEAM_MSG.pack(self.base + i, self.rank, at, len(blob)))
+
+    def _heard(self, wait):
+        """An answer another process told of, read into `early`; False where none came in `wait` seconds."""
+        if not select.select([self.inbox[self.rank][0]], [], [], wait)[0]:
+            return False
+        at_, r, at, size = _TEAM_MSG.unpack(os.read(self.inbox[self.rank][0], _TEAM_MSG.size))
+        if at_ >= self.base:                          # (it may be of a batch this process has not come to)
+            self.early[at_] = pickle.loads(os.pread(self.stores[r], size, at))
+        return True
+
+    def _do(self, i, work):
+        self.early[self.base + i] = answer = work(i)
+        self._tell(i, answer)
+        _SAID['shared'] = _SAID.get('shared', 0) + 1
+
+    def share(self, n, work):
+        if self.n == 1 or n < 1:
+            return [work(i) for i in range(n)]
+        if n > self.most:
+            raise ValueError(f'a team of {self.most} calls at once asked for {n}')
+        want = range(self.base, self.base + n)
+        while (i := self._take(n)) is not None:
+            self._do(i, work)
+        while not all(k in self.early for k in want):
+            if self._heard(0.5) or self.rank:         # (a child goes with its parent: _settle_in)
+                continue
+            for r in [r for r, pid in self.pids.items() if os.waitpid(pid, os.WNOHANG)[0]]:
+                del self.pids[r]
+                self._slot(1 + self.most + r, 1)
+            while self._heard(0):
+                pass
+            for i in range(n):
+                by = self._slot(1 + i)
+                if by and by not in self.pids:        # (told again: it may have gone between two of the others)
+                    if self.base + i in self.early:
+                        self._tell(i, self.early[self.base + i])
+                    else:
+                        self._do(i, work)
+                    self._slot(1 + i, 0)
+        self.base += n
+        return [self.early.pop(k) for k in want]
+
+    def close(self):
+        """The loop is over: a child ends here."""
+        if self.rank:
+            os._exit(0)
+        if self.n == 1:
+            return
+        for pid in self.pids.values():
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        for fd in (*self.stores, *self.lock, *(fd for ends in self.inbox for fd in ends)):
+            os.close(fd)
+        self.mem.close()
+        self.n = 1
+        _search_threads(threads())
+
+
+def _search_threads(n):
+    """The threads of the crate's plan search, in this process."""
+    try:
+        import grid_router
+        grid_router.plan_search_threads(n)
+    except (ImportError, AttributeError):
+        pass
+
+
+def team(most):
+    """A Team of every core for batches of `most` calls, or one of this process alone. In a child the loop ends in `close`:
+    call it in a `finally`."""
+    alone = _HUB is not None or _ME is not None or not _opt_in()
+    return Team(0 if alone else min(cores(), most) - 1, most)
 
 
 def spread(items, board=None):

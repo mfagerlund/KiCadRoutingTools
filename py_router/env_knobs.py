@@ -539,7 +539,11 @@ def refresh() -> None:
     # way for asked in one turn per pass, not in turns of other orders.
     g['SHOVE_FIRST'] = _opt_in('KICAD_SHOVE_FIRST')
     g['BOXED_ONCE'] = _opt_in('KICAD_BOXED_ONCE')
-    # A line with the run's clock at the start of each late stage (printing only).
+    # ...and the routes of a plan's round found this many at once, each on the ground as it stands before any of them
+    # moves, by every core there is (plan_together.found_at_once; 0: one after the other, as laid). The batches, and
+    # so the copper, are the same at any number of cores.
+    g['PLAN_BATCH'] = _i('KICAD_PLAN_BATCH', 0)
+    # A line with the run's clock at the start of each late stage, and the plan's rounds (printing only).
     g['STAGE_CLOCK'] = _opt_in('KICAD_STAGE_CLOCK')
     g['PLAN_ONLY'] = _s('KICAD_PLAN_ONLY')
     # ...and, with it, THE NETS WITH NO WAY ALONE (plan_together.plan_routes' `verdict`): each net's first leg
