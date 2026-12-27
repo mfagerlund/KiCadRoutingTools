@@ -68,6 +68,7 @@ REGISTRY = {
     # stamp only for a composed caller (the call graph is checked)
     'obstacle_map.py:add_rule_area_keepout_obstacles': ('exempt', 'a keep-out area, not a clearance pair'),
     'obstacle_map.py:add_pour_barrier_obstacles': ('inside', 'build_base_obstacle_map'),
+    'obstacle_map.py:_ViaDiscs.stamp_discs': ('inside', 'build_base_obstacle_map'),
     'obstacle_map.py:_add_segment_obstacle_with_exclusion': ('inside', 'net stubs'),
     'obstacle_map.py:_stamp_rungs_at_own_via': ('inside', 'net stubs / pads / vias'),
     'obstacle_map.py:_mirror_rungs_add': ('inside', 'list stamps'),
@@ -114,6 +115,8 @@ REGISTRY = {
     'obstacle_map.py:_add_edge_contour_obstacles': ('exempt', 'board edge rule'),
     'obstacle_map.py:_add_rectangular_edge_obstacles._sweep': ('exempt', 'board edge rule'),
     'obstacle_map.py:_add_polygon_edge_obstacles': ('exempt', 'board edge rule'),
+    'obstacle_map.py:_add_polygon_edge_obstacles.vias': ('exempt', 'board edge rule'),
+    'obstacle_map.py:_add_polygon_edge_obstacles.cells': ('exempt', 'board edge rule'),
     'plane_obstacle_builder.py:_add_board_edge_via_obstacles': ('exempt', 'board edge rule'),
     'plane_obstacle_builder.py:_add_board_edge_track_obstacles': ('exempt', 'board edge rule'),
     'obstacle_map.py:block_via_cells_near_drills': ('exempt', 'hole-to-hole, not copper clearance'),

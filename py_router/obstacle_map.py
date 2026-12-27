@@ -991,6 +991,7 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
 
     # Add vias as obstacles (excluding nets we'll route)
     _n_vias = len(_vias)
+    _via_discs = _ViaDiscs()
     for _via_i, via in enumerate(_vias):
         if (_via_i & 255) == 0:
             _report("vias", _via_i, _n_vias)
@@ -1021,10 +1022,15 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
         # diagonal_margin=DIAGONAL_MARGIN to MATCH the per-net cache (_collect_via_obstacles):
         # the base map holds the excluded nets' (GND/P3.3V) fanout vias, and without
         # the diagonal margin a 45deg track grazes them a sub-cell under clearance.
+        if not via_exact:
+            _via_discs.add(via, coord, num_layers, via_track_expansion_grid,
+                           via_via_expansion_grid, defaults.DIAGONAL_MARGIN, config.layers)
+            continue
         _add_via_obstacle(obstacles, via, coord, num_layers, via_track_expansion_grid,
                           via_via_expansion_grid, diagonal_margin=defaults.DIAGONAL_MARGIN, routing_layers=config.layers,
-                          exact=None if not via_exact else (_reach_mm, via_via_mm) if via_exact is True
+                          exact=(_reach_mm, via_via_mm) if via_exact is True
                           else ([via_exact(r) for r in _reach_mm], via_via_mm, False))
+    _via_discs.stamp_discs(obstacles)
     if _only_copper is not None:
         # The vias' drills, as add_drill_hole_obstacles stamps every via's
         # (net-independent, one additive disc per hole); nothing else a
@@ -2877,6 +2883,101 @@ def _add_rectangular_edge_obstacles(obstacles: GridObstacleMap, coord: GridCoord
            lambda gy: gy >= v_hi_y, False)
 
 
+def _with_layer(rows, layer_idx: int):
+    """`rows` (int32) with a last column holding the layer."""
+    out = np.empty((rows.shape[0], rows.shape[1] + 1), dtype=np.int32)
+    out[:, :-1] = rows
+    out[:, -1] = layer_idx
+    return out
+
+
+def _run_cells(runs):
+    """The cells of (gx, lo, hi) column runs, as (N, 2) rows in row order."""
+    from obstacle_cache import expand_via_spans
+    c = np.asarray(expand_via_spans(runs), dtype=np.int32).reshape(-1, 2)
+    return np.ascontiguousarray(c[np.lexsort((c[:, 0], c[:, 1]))])
+
+
+def _column_runs(mask, gx_lo: int, gy_lo: int):
+    """The True cells of a (rows, columns) mask as (gx, lo, hi) runs."""
+    t = np.zeros((mask.shape[1], mask.shape[0] + 2), dtype=np.int8)
+    t[:, 1:-1] = mask.T
+    step = np.diff(t, axis=1)
+    col, lo = np.nonzero(step == 1)
+    hi = np.nonzero(step == -1)[1]
+    return np.column_stack([col + gx_lo, lo + gy_lo, hi + gy_lo - 1]).astype(np.int32)
+
+
+# The board edge's keep-out runs by outline, box and reaches. Every rescue
+# window at one spot asks for the same ones, on each of its tries. They do
+# not depend on the net or on any copper. LRU on a byte budget.
+_EDGE_RUNS_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_EDGE_RUNS_BYTES = 0
+_EDGE_RUNS_BUDGET = 32_000_000
+
+
+def _polygon_edge_runs(polygons, grid_step: float, gx_lo: int, gx_hi: int,
+                       gy_lo: int, gy_hi: int, reaches, via_reach: float, progress=None):
+    """``(outside, [band per track reach], via band)`` of the box, each as
+    (gx, lo, hi) column runs: the cells off the board, and the cells on it
+    nearer an edge than each reach. Read-only, shared between callers."""
+    global _EDGE_RUNS_BYTES
+    rings = [np.array(p, dtype=np.float64) for p in polygons]
+    key = (tuple(r.tobytes() for r in rings), grid_step, gx_lo, gx_hi, gy_lo, gy_hi,
+           reaches, via_reach)
+    hit = _EDGE_RUNS_CACHE.get(key)
+    if hit is not None:
+        _EDGE_RUNS_CACHE.move_to_end(key)
+        return hit
+    nx = gx_hi - gx_lo + 1
+    parts = [[] for _ in range(len(reaches) + 2)]
+    if nx > 0 and gy_hi >= gy_lo:
+        # Per-ring edge arrays. on-board = inside ANY ring; edge distance is
+        # the min over all rings' edges concatenated.
+        ring_edges = [(r[:, 0], r[:, 1], np.roll(r[:, 0], -1), np.roll(r[:, 1], -1))
+                      for r in rings]
+        x1, y1, x2, y2 = (np.concatenate([e[i] for e in ring_edges]) for i in range(4))
+        px_axis = np.arange(gx_lo, gx_hi + 1, dtype=np.int32).astype(np.float64) * grid_step
+        # #546: threshold for the banded distance kernel -- strictly above every
+        # reach, so the `<` comparisons are exact.
+        dist_thr = max(max(reaches), via_reach) + grid_step
+        # #423: the box in horizontal ROW BANDS, which bounds the transient
+        # arrays to ~_EDGE_BAND_CELLS cells (they were ~2 GB on a large sparse
+        # board). Each cell falls in exactly one band.
+        rows_per_band = max(1, _EDGE_BAND_CELLS // nx)
+        n_bands = (gy_hi - gy_lo) // rows_per_band + 1
+        for band_i, band_lo in enumerate(range(gy_lo, gy_hi + 1, rows_per_band)):
+            if progress is not None:
+                progress("board edge", band_i, n_bands)   # #556
+            band_hi = min(band_lo + rows_per_band - 1, gy_hi)
+            py_axis = (np.arange(band_lo, band_hi + 1, dtype=np.int32).astype(np.float64)
+                       * grid_step)
+            inside = None
+            for e in ring_edges:
+                ins = _scanline_inside_rows(px_axis, py_axis, *e)
+                inside = ins if inside is None else (inside | ins)
+            parts[0].append(_column_runs(~inside, gx_lo, band_lo))
+            if not inside.any():
+                continue
+            dist = _banded_edge_distance_rows(px_axis, py_axis, x1, y1, x2, y2, dist_thr)
+            for out, reach in zip(parts[1:], (*reaches, via_reach)):
+                out.append(_column_runs(inside & (dist < reach), gx_lo, band_lo))
+    runs = [np.concatenate(p) if p else np.empty((0, 3), dtype=np.int32) for p in parts]
+    for r in runs:
+        r.setflags(write=False)
+    result = (runs[0], runs[1:-1], runs[-1])
+
+    def size(k, v):
+        return (sum(len(b) for b in k[0]) + v[0].nbytes + v[2].nbytes
+                + sum(b.nbytes for b in v[1]) + 500)
+    if size(key, result) <= _EDGE_RUNS_BUDGET:
+        _EDGE_RUNS_CACHE[key] = result
+        _EDGE_RUNS_BYTES += size(key, result)
+        while _EDGE_RUNS_BYTES > _EDGE_RUNS_BUDGET:
+            _EDGE_RUNS_BYTES -= size(*_EDGE_RUNS_CACHE.popitem(last=False))
+    return result
+
+
 def _add_polygon_edge_obstacles(obstacles: GridObstacleMap, polygons,
                                  coord: GridCoord, num_layers: int,
                                  track_groups, via_edge_clearance: float,
@@ -2894,116 +2995,53 @@ def _add_polygon_edge_obstacles(obstacles: GridObstacleMap, polygons,
     if polygons and isinstance(polygons[0], tuple):
         polygons = [polygons]
     grid_margin = max(track_expand, via_expand) + 5
+    reaches = tuple(t for t, _ in track_groups)
+    outside, bands, via_band = _polygon_edge_runs(
+        polygons, coord.grid_step, gmin_x - grid_margin, gmax_x + grid_margin,
+        gmin_y - grid_margin, gmax_y + grid_margin, reaches, via_edge_clearance, progress)
 
-    gx_lo = gmin_x - grid_margin
-    gx_hi = gmax_x + grid_margin
-    gy_lo = gmin_y - grid_margin
-    gy_hi = gmax_y + grid_margin
-    gx_range = np.arange(gx_lo, gx_hi + 1, dtype=np.int32)
-    nx = int(gx_range.size)
-    if nx == 0 or gy_hi < gy_lo:
-        return
+    # #422: board geometry is PERMANENT, so it is stamped into the static
+    # keep-out bitmap (1 bit/cell): the off-board cells on every layer and for
+    # vias, then the band inside the outline, per track reach and for vias.
+    # (A band-only variant that skips the deep off-board was measured
+    # net-negative and perturbed a few routes, so the full fill is kept.)
+    # A map stamps the runs as they are; any other target (a sink, a rung or
+    # rule-area pass) is handed cells.
+    as_runs = isinstance(obstacles, (GridObstacleMap, _StaticStampProxy))
 
-    # Per-ring edge arrays (computed once). on-board = inside ANY ring; edge
-    # distance is the min over all rings' edges concatenated.
-    ring_edges = []
-    for polygon in polygons:
-        poly_arr = np.array(polygon, dtype=np.float64)
-        ring_edges.append((poly_arr[:, 0], poly_arr[:, 1],
-                           np.roll(poly_arr[:, 0], -1), np.roll(poly_arr[:, 1], -1)))
-    x1, y1, x2, y2 = (np.concatenate([e[i] for e in ring_edges]) for i in range(4))
+    def cells(runs, layer_idx):
+        if not len(runs):
+            return
+        if as_runs:
+            obstacles.add_static_blocked_cell_spans_batch(_with_layer(runs, layer_idx))
+        else:
+            obstacles.add_static_blocked_cells_batch(_with_layer(_run_cells(runs), layer_idx))
 
-    # #423: process the bounding box in horizontal ROW BANDS instead of one
-    # whole-board array. On a large sparse board (split keyboard) the off-board
-    # keep-out spans nearly the whole bbox, so the full-board (px, py, inside,
-    # where-index) temporaries were ~2 GB of numpy at grid_step 0.025 -- the
-    # dominant peak of the entire route (build_base_obstacle_map alone hit
-    # ~1.8 GB). Banding bounds the transient set to ~_EDGE_BAND_CELLS cells and
-    # is byte-identical: each cell falls in exactly one band and is stamped with
-    # the same rule (outside -> all layers + via; inside within clearance ->
-    # track/via), just in row-band order.
-    rows_per_band = max(1, _EDGE_BAND_CELLS // nx)
-    px_axis = gx_range.astype(np.float64) * coord.grid_step
-    # #546: threshold for the banded distance kernel -- strictly above both
-    # consumer clearances so their `<` comparisons are exact.
-    _dist_thr = (max(max(t for t, _ in track_groups), via_edge_clearance)
-                 + coord.grid_step)
-    # #556: per-band progress (the edge pass is the long pole on complex
-    # outlines; the band index gives the GUI a real percentage).
-    _n_bands = (gy_hi - gy_lo) // rows_per_band + 1 if gy_hi >= gy_lo else 0
-    for _band_i, band_lo in enumerate(range(gy_lo, gy_hi + 1, rows_per_band)):
-        if progress is not None:
-            progress("board edge", _band_i, _n_bands)
-        band_hi = min(band_lo + rows_per_band - 1, gy_hi)
-        gy_range = np.arange(band_lo, band_hi + 1, dtype=np.int32)
-        gx_grid, gy_grid = np.meshgrid(gx_range, gy_range)  # (nband, nx)
-        gx_flat = gx_grid.ravel()
-        gy_flat = gy_grid.ravel()
-        py_axis = gy_range.astype(np.float64) * coord.grid_step
+    def vias(runs):
+        if not len(runs):
+            return
+        if as_runs:
+            obstacles.add_static_blocked_via_spans_batch(runs)
+        else:
+            obstacles.add_static_blocked_vias_batch(_run_cells(runs))
 
-        inside = None
-        for (rx1, ry1, rx2, ry2) in ring_edges:
-            ins = _scanline_inside_rows(px_axis, py_axis,
-                                        rx1, ry1, rx2, ry2).ravel()
-            inside = ins if inside is None else (inside | ins)
-
-        outside_idx = np.where(~inside)[0]
-        inside_idx = np.where(inside)[0]
-
-        # Block all outside (off-board) points (all layers + vias). #422: board
-        # geometry is PERMANENT, so stamp it into the static keep-out bitmap
-        # (1 bit/cell). (A band-only variant that skips the deep off-board was
-        # measured net-negative -- computing each cell's edge distance to decide
-        # band membership cost more than the stamping it saved, and it perturbed
-        # a few routes -- so the full off-board fill is kept.)
-        if outside_idx.size > 0:
-            out_cells = np.column_stack([gx_flat[outside_idx], gy_flat[outside_idx]])
-            for layer_idx in range(num_layers):
-                layer_col = np.full((out_cells.shape[0], 1), layer_idx, dtype=np.int32)
-                obstacles.add_static_blocked_cells_batch(np.hstack([out_cells, layer_col]))
-            obstacles.add_static_blocked_vias_batch(out_cells)
-
-        # Compute edge distances for inside points (#546: banded kernel --
-        # exact below _dist_thr, which caps both consumer clearances)
-        if inside_idx.size > 0:
-            min_dist = _banded_edge_distance_rows(
-                px_axis, py_axis, x1, y1, x2, y2,
-                _dist_thr).ravel()[inside_idx]
-            in_gx = gx_flat[inside_idx]
-            in_gy = gy_flat[inside_idx]
-
-            # Block tracks if too close to edge (one band per track reach)
-            for track_edge_clearance, layer_idxs in track_groups:
-                track_mask = min_dist < track_edge_clearance
-                if not np.any(track_mask):
-                    continue
-                track_gx = in_gx[track_mask]
-                track_gy = in_gy[track_mask]
-                track_cells = np.column_stack([track_gx, track_gy])
-                # #441: keys for per-layer pad-own-copper exemption (see
-                # _edge_band_pad_layer_exemption). Only layers with an exempt set
-                # pay the filter; every other layer stamps the full band.
-                _le = layer_exempt or {}
-                track_keys = ((track_gx.astype(np.int64) << 32)
-                              + (track_gy.astype(np.int64) & 0xFFFFFFFF)) if _le else None
-                for layer_idx in layer_idxs:
-                    ex = _le.get(layer_idx)
-                    if ex:
-                        keep = ~np.isin(track_keys, np.fromiter(ex, dtype=np.int64, count=len(ex)))
-                        cells_L = track_cells[keep]
-                    else:
-                        cells_L = track_cells
-                    if cells_L.shape[0] == 0:
-                        continue
-                    layer_col = np.full((cells_L.shape[0], 1), layer_idx, dtype=np.int32)
-                    obstacles.add_static_blocked_cells_batch(np.hstack([cells_L, layer_col]))
-
-            # Block vias if too close to edge
-            via_mask = min_dist < via_edge_clearance
-            if np.any(via_mask):
-                via_gx = in_gx[via_mask]
-                via_gy = in_gy[via_mask]
-                obstacles.add_static_blocked_vias_batch(np.column_stack([via_gx, via_gy]))
+    for layer_idx in range(num_layers):
+        cells(outside, layer_idx)
+    vias(outside)
+    for band, (_, layer_idxs) in zip(bands, track_groups):
+        for layer_idx in layer_idxs:
+            # #441: a pad's own copper on its own layer is left out of the
+            # band (see _edge_band_pad_layer_exemption).
+            ex = (layer_exempt or {}).get(layer_idx)
+            if not ex or not len(band):
+                cells(band, layer_idx)
+                continue
+            own = _run_cells(band)
+            keys = (own[:, 0].astype(np.int64) << 32) + (own[:, 1].astype(np.int64) & 0xFFFFFFFF)
+            own = own[~np.isin(keys, np.fromiter(ex, dtype=np.int64, count=len(ex)))]
+            if len(own):
+                obstacles.add_static_blocked_cells_batch(_with_layer(own, layer_idx))
+    vias(via_band)
 
 
 def block_via_cells_near_drills(obstacles: GridObstacleMap,
@@ -5454,6 +5492,59 @@ def _via_track_reach_mm_per_layer(via_size: float, config: GridRouteConfig,
             if reach is not None:
                 out[i] = max(out[i], reach)
     return out
+
+
+class _ViaDiscs:
+    """The discs `_add_via_obstacle` stamps, for many vias: the same cells the
+    same number of times, handed to the map as column runs in two calls."""
+
+    def __init__(self):
+        self._at = []        # gx, gy, layer (-1: via cells) per disc
+        self._discs = []
+
+    @staticmethod
+    def _disc(radius: float):
+        """(column offset, lo, hi) of `circle_offsets`' disc."""
+        rng, sq = int(math.ceil(radius)), radius ** 2
+        runs = _DISC_RUNS_CACHE.get((rng, sq))
+        if runs is None:
+            offs = circle_offsets(rng, sq)      # column by column, ascending
+            first = np.flatnonzero(np.r_[True, offs[1:, 0] != offs[:-1, 0]])
+            last = np.r_[first[1:], len(offs)] - 1
+            runs = np.column_stack([offs[first], offs[last, 1]])
+            _DISC_RUNS_CACHE[(rng, sq)] = runs
+        return runs
+
+    def add(self, via, coord, num_layers, track_expansion, via_expansion,
+            diagonal_margin, routing_layers):
+        gx, gy = coord.to_grid(via.x, via.y)
+        off_cells = math.hypot(via.x - gx * coord.grid_step,
+                               via.y - gy * coord.grid_step) / coord.grid_step
+        for layer_idx in via_span_layer_indices(via, routing_layers, num_layers):
+            grow = (track_expansion[layer_idx] if isinstance(track_expansion, list)
+                    else track_expansion)
+            self._at.append((gx, gy, layer_idx))
+            self._discs.append(self._disc(grow + diagonal_margin + off_cells))
+        self._at.append((gx, gy, -1))
+        self._discs.append(self._disc(via_expansion + off_cells))
+
+    def stamp_discs(self, obstacles):
+        if not self._at:
+            return
+        at = np.repeat(np.array(self._at, dtype=np.int32),
+                       [len(d) for d in self._discs], axis=0)
+        d = np.concatenate(self._discs)
+        rows = np.column_stack([at[:, 0] + d[:, 0], at[:, 1] + d[:, 1],
+                                at[:, 1] + d[:, 2], at[:, 2]]).astype(np.int32)
+        is_via = rows[:, 3] < 0
+        cells, vias = rows[~is_via], np.ascontiguousarray(rows[is_via][:, :3])
+        if len(cells):
+            obstacles.add_blocked_cell_spans_batch(cells)
+        obstacles.add_blocked_via_spans_batch(vias)
+
+
+#: (range, squared radius) -> column runs, beside circle_offsets' own memo
+_DISC_RUNS_CACHE: Dict[tuple, "np.ndarray"] = {}
 
 
 def _add_via_obstacle(obstacles: GridObstacleMap, via, coord: GridCoord,
