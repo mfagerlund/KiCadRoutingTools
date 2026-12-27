@@ -385,6 +385,8 @@ def kicad_python_candidates(system: Optional[str] = None,
     Callers verify -- they want different modules (pcbnew here, pcbnew + wx for
     the GUI launchers) -- so this stays a candidate list, not an answer.
     """
+    if os.environ.get('TRY_NO_KICAD_ACTIVE'):
+        return []
     system = platform.system() if system is None else system
     environ = os.environ if environ is None else environ
     cands: List[str] = [environ.get('KICAD_PYTHON') or '']
