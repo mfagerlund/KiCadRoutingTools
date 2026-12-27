@@ -529,6 +529,7 @@ def refresh() -> None:
     g['PLAN_ESCAPES'] = _i('KICAD_PLAN_ESCAPES', 0)
     g['PLAN_ESCAPE_REACH'] = _f('KICAD_PLAN_ESCAPE_REACH', 0.0)   # (mm; 0 = plan_together.ESCAPE_REACH)
     g['PLAN_ESCAPE_KEEP'] = _opt_in('KICAD_PLAN_ESCAPE_KEEP')     # (held to the plan's end)
+    g['PLAN_ESCAPE_LAY'] = _opt_in('KICAD_PLAN_ESCAPE_LAY')       # (laid as copper for a pin the plan leaves to the search)
     g['PLAN_STALL'] = _i('KICAD_PLAN_STALL', 0)                   # (rounds without gain before it stops; 0 = its own)
     g['PLAN_ONLY'] = _s('KICAD_PLAN_ONLY')
     # ...and, with it, THE NETS WITH NO WAY ALONE (plan_together.plan_routes' `verdict`): each net's first leg

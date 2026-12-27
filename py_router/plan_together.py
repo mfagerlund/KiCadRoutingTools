@@ -652,7 +652,7 @@ def _ground_of(config, size, drill):
 
 def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None, dbg=None, soft=None,
                 start_reach=None, whole=None, exits=0.0, taps=None, cut=None, tap_pads=(),
-                joins=(), verdict=False, small=None, progress=None, pins=None, held=(), hold=0):
+                joins=(), verdict=False, small=None, progress=None, pins=None, held=(), hold=0, lay=False):
     """Whole routes for the nets `net_ids` of `pcb`, found together (the module's text), on the base obstacle map
     `base` (built without those nets), at the run's sizes, layers, layer costs and via cost (`config`).
 
@@ -661,7 +661,8 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
 
     `pins` {net id: [pad, ...]}: THE ESCAPES OF THESE PINS ALONE (the module's text) -> ([(net id, name, way)], report),
     each pin's way to a via within ESCAPE_REACH, found together with the supply pads' vias. `held`: such ways, kept for their
-    own nets at `hold` units of a route's price until the net has a way on nobody's ground.
+    own nets at `hold` units of a route's price until the net has a way on nobody's ground. `lay`: the pins' ways are to be
+    laid as copper: judged as a route kept is -> ([(net id, legs)], report).
 
     -> (routes {net id: [(way [(gx, gy, layer index), ...], the points of the net's copper the way begins at and
     arrives at), ...]} -- a net's legs, on the router's grid, a change of layer two points at one place --, report: nets,
@@ -2548,6 +2549,9 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
             kept.append((runs, vs, box, cl_, s['nid'], zs, bx_))
             if tiny:
                 small_at.setdefault(s['nid'], set()).update((i % W + I0, i // W + J0) for i in own_vias(path) if i in tiny)
+            if s.get('pin'):
+                rep['pins'].append(s)
+                continue
             if s.get('tap'):
                 rep['tap_routes'].append((s['nid'], s['name'], legs))
                 rep['taps']['kept'] += 1
@@ -2589,9 +2593,15 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
         place([])
         its = [s for s in starts if s.get('pin')]
         got = [s for s in its if s['path'] and not s.get('waits') and not shared(s)]
+        if lay:
+            # (as copper: judged as drawn, as a route kept is)
+            rep['pins'] = []
+            keep(rep, log)
+            got = rep['pins']
+            rep['small'].update(small_at)
         got_ = set(map(id, got))
         rep['boxed'] = [s['name'] for s in its if id(s) not in got_]
-        return [(s['nid'], s['name'], s['path'], set(s.get('tiny') or ())) for s in got], rep
+        return [(s['nid'], legs_of(s, s['path'])) if lay else (s['nid'], s['name'], s['path'], set(s.get('tiny') or ())) for s in got], rep
     upto(progress, 0.7, within=True)
     if fast is not None and not soft and rounds > 1:
         # (a tree gives way to every other route: it is not in the rounds, and waits for its turn from the start)
@@ -3350,6 +3360,8 @@ def plan_run(pcb_data, config, net_ids, net_clearances=None, tap_ids=(), progres
     base = plan_base(pcb_data, config, ids + sorted(taps), ncl)
     small, small_ = plan_small(pcb_data, config, ids + sorted(taps), ncl) if not env_knobs.PLAN_ONLY else (None, None)
     held = ()
+    lays = env_knobs.PLAN_ESCAPE_LAY and board_run() and not env_knobs.PLAN_ONLY
+    pins = fine_pins(pcb_data, ids) if lays else {}
     if env_knobs.PLAN_ESCAPES > 0 and board_run() and not env_knobs.PLAN_ONLY:
         pins = fine_pins(pcb_data, ids)
         if pins:
@@ -3422,6 +3434,34 @@ def plan_run(pcb_data, config, net_ids, net_clearances=None, tap_ids=(), progres
     # routes anything, and the run's search finishes the net from it -- route.py, single_ended_loop)
     _part = {nid for nid in routes if pcb_data.nets[nid].name in set(rep['part'])}
     config._planned_parts = {nid: config._planned_routes.pop(nid) for nid in sorted(_part)}
+    if lays:
+        # THE ESCAPES OF THE FINE-PITCH PINS THE PLAN LEAVES TO THE SEARCH, LAID: found among the plan's own copper and laid
+        # with it, so that every pin of a part has its way out before the run routes a net round it. A net searched after the
+        # planned ones began in the pins' ring, its last way out taken by a route or a supply via laid before its turn
+        its = {nid: ps for nid, ps in pins.items() if nid not in config._planned_routes}
+        if its:
+            t1 = time.time()
+            view = _with_the_plan(pcb_data, {**config._planned_routes, **config._planned_parts}, config._planned_taps)
+            small1, small1_ = plan_small(view, config, sorted(its), ncl)
+            got, rep1 = plan_routes(view, config, sorted(its), plan_base(view, config, sorted(its), ncl), small=small1,
+                                    progress=progress, pins=its, lay=True)
+            legs = collections.defaultdict(list)
+            for nid, legs_ in got:
+                legs[nid] += legs_
+            for nid, res in route_results(config, legs, (*small1_, rep1['small']) if small1_ else None, joints).items():
+                part_ = config._planned_parts.setdefault(nid, res)
+                if part_ is not res:
+                    for key in ('new_segments', 'new_vias'):
+                        part_[key] = part_[key] + res[key]
+            config._planned_parts = dict(sorted(config._planned_parts.items()))
+            if small1_ and any(rep1['small'].values()):
+                from dataclasses import replace
+                from net_rescue import _note_rungs
+                _note_rungs(pcb_data, config, [(n, replace(config, via_size=small1_[0], via_drill=small1_[1], net_via_sizes={}))
+                                               for n in sorted(rep1['small']) if rep1['small'][n]], 'escapes of the plan\'s pins')
+            print(f"Plan: {len(got)} escape(s) laid for {len(got) + len(rep1['boxed'])} fine-pitch pin(s) of {len(its)} net(s) "
+                  f"left to the search" + (f"; none for {', '.join(n.split('/')[-1] for n in rep1['boxed'][:8])}"
+                                           if rep1['boxed'] else '') + f' ({time.time() - t1:.1f} s)', flush=True)
     # (THE NETS THE PLAN LEAVES WITH NO ROUTE OF THEIR OWN -- no way at all, a way only over ground a kept route takes,
     # or a way it found and did not keep as drawn -- for the run to ask at its finer grid before it lays a route:
     # net_rescue's route_boxed_first, which leaves to the search every one of them the search has a way for itself.
