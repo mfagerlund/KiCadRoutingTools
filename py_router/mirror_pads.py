@@ -15,7 +15,7 @@ router. A board without a mirrored pair is not touched.
 """
 import math
 
-MIN_PADS = 8            # per part: smaller mirrored parts are passives, not a bus
+MIN_SHARED = 8          # nets on both parts: fewer is an array or a connector, not a bus
 
 
 def _at(p):
@@ -37,13 +37,14 @@ def mirrored_pairs(pcb_data):
     sides = {'F.Cu': {}, 'B.Cu': {}}
     for fp in pcb_data.footprints.values():
         copper = {l for p in fp.pads for l in p.layers if l.endswith('.Cu')}
-        if len(fp.pads) >= MIN_PADS and len(copper) == 1 and copper <= set(sides) \
+        if len(fp.pads) >= MIN_SHARED and len(copper) == 1 and copper <= set(sides) \
                 and not any(p.drill for p in fp.pads):
             sides[copper.pop()][frozenset(map(_at, fp.pads))] = fp.pads
     lines = {}
     for places, front in sides['F.Cu'].items():
-        back = sides['B.Cu'].get(places)
-        for axis in (0, 1) if back else ():
+        back = sides['B.Cu'].get(places) or ()
+        shared = {p.net_id for p in front} & {p.net_id for p in back} - {0}
+        for axis in (0, 1) if len(shared) >= MIN_SHARED else ():
             cols = sorted({xy[axis] for xy in places})
             rows = sorted({xy[1 - axis] for xy in places})
             if len(cols) == 2 and len(rows) * 2 >= len(front):
