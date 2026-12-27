@@ -79,6 +79,26 @@ def _count_copper_layers(content):
     return len(re.findall(r'\(\d+\s+"[^"]*\.Cu"', content)) or 0
 
 
+_BOARD_COPPER_LAYERS = {}
+
+
+def _board_copper_layers(pcb_path):
+    """`_count_copper_layers` of a board file, 0 when it cannot be read. Kept
+    while the file stays as it was (its size and write time): a rescue asks for
+    the board's rules at every net, and each ask read the whole board again."""
+    try:
+        st = os.stat(pcb_path)
+        stamp = (st.st_mtime_ns, st.st_size)
+        held = _BOARD_COPPER_LAYERS.get(os.path.abspath(pcb_path))
+        if held is None or held[0] != stamp:
+            with open(pcb_path, encoding='utf-8') as f:
+                held = (stamp, _count_copper_layers(f.read()))
+            _BOARD_COPPER_LAYERS[os.path.abspath(pcb_path)] = held
+        return held[1]
+    except OSError:
+        return 0
+
+
 def effective_floors(constraints, copper_layers, via_rule_floors=None):
     """Combine the board's own Constraints with the JLC fab floor.
 
@@ -270,12 +290,7 @@ def read_design_rules(pcb_path):
             source = pcb_path
 
     # Copper-layer count (for the fab-floor backstop) from the .kicad_pcb.
-    copper_layers = 0
-    try:
-        with open(pcb_path, encoding='utf-8') as f:
-            copper_layers = _count_copper_layers(f.read())
-    except OSError:
-        pass
+    copper_layers = _board_copper_layers(pcb_path)
 
     return {'classes': classes, 'assignments': assignments, 'patterns': patterns,
             'constraints': constraints, 'copper_layers': copper_layers,
