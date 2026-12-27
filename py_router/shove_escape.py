@@ -25,11 +25,11 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-import env_knobs
 import numpy as np
 from net_keepouts import derive_mating_keepouts
 
 EPS = 1e-4                 # mm, slack of every exact comparison (KiCad: 1 nm)
+_DIAG = math.sqrt(0.5)
 NEAR = 1.0                 # mm of clearance the exact check looks for, at least
 STEP = 0.05                # mm, raster
 STEP_FINE = 0.025          # mm, raster of a small window
@@ -199,7 +199,10 @@ class Board:
         self.avoid = []           # Seg/Via a net may not be laid on again
         self.lanes = []           # ways out of pads others pay to cross (_lane)
         self.stuck = []           # the pads of the last join without a way
-        self.cuts = None          # net -> times cut, where moved nets negotiate
+        self.joins = 0            # joins of an attempt whose moved nets may cut
+        #                           what it laid (0: they may not, MAX_JOINS)
+        self.tries = 0            # tries of a join (0: MAX_TRIES)
+        self.cuts = None          # net -> times cut, where they may
         self.li = {n: i for i, n in enumerate(self.layers)}
         self.pours = pour_islands or {}
         hold = hold or set()
@@ -297,14 +300,53 @@ class Board:
                         + list(rules.track_min_of.values())
                         + [max(v) for v in rules.via_min_of.values()]) / 2
         self.paths = {}           # what _search found, by all it read
+        self.work = [0, 0]
+        self.gaps = {}
+        self.seen = [], None, None, None      # the tracks `beside` was asked of last
 
     def _boxes(self):
         """The boxes of the items no search moves, as arrays."""
         self.pad_box = np.array([p.near for p in self.pads],
                                 float).reshape(-1, 4)
+        # (each pad's copper and hole, grown by what the pad itself asks)
+        spans = [_spans(*[np.array([q[k] for g in p.polys for q in g]
+                                   + ([p.hole[k]] if p.hole else []), float)
+                          for k in (0, 1)],
+                        max(p.r + p.slack, p.hole[2] if p.hole else 0.0)
+                        + max([p.clear] + ([p.hole_t, p.hole_v]
+                                           if p.hole else [])))
+                 for p in self.pads]
+        self.pad_span = np.array(spans, float).reshape(-1, 8).T
         self.edge_box = np.array(
             [(min(e[0], e[2]), min(e[1], e[3]), max(e[0], e[2]),
               max(e[1], e[3])) for e in self.edges], float).reshape(-1, 4)
+
+    def beside(self, net, layer, a, hw):
+        """The tracks of other nets, on `layer` (None = any), that copper of
+        `net` along the segment `a`, `hw` wide to each side, can be too close
+        to, in their order. A track is replaced, never changed, so the same
+        ones have the same array."""
+        if self.seen[1] is None or self.seen[0] != self.segs:
+            t = np.array([(s.x1, s.y1, s.x2, s.y2, s.w / 2, s.layer, s.net)
+                          for s in self.segs], float).reshape(-1, 7).T
+            self.seen = list(self.segs), _spans(
+                t[[0, 2]], t[[1, 3]], t[4]), t[5], t[6]
+        k = _meets(self.seen[1], a, hw + self.gap(net)) & (self.seen[3] != net)
+        if layer is not None:
+            k &= self.seen[2] == layer
+        return [self.segs[i] for i in np.nonzero(k)[0].tolist()]
+
+    def gap(self, net):
+        """The most any rule asks between copper of `net` and a track or pad,
+        but for what the pad itself asks."""
+        if net not in self.gaps:
+            R = self.rules
+            self.gaps[net] = max(
+                [R.hole_clearance, R.hole_to_hole]
+                + [R.clear(net, n, l) for n in {
+                    o.net for o in self.segs + self.vias + self.pads}
+                   for l in range(len(self.layers))]) + 2 * EPS
+        return self.gaps[net]
 
     # -- transactions -----------------------------------------------------
     def price(self, o):
@@ -379,18 +421,9 @@ class Board:
         x0, x1 = min(s[0], s[2]) - hw, max(s[0], s[2]) + hw
         y0, y1 = min(s[1], s[3]) - hw, max(s[1], s[3]) + hw
         pad = self.near(item.net)
-        # (every item of the board passes here, so no call and no min/max)
-        net, layer = item.net, None if is_via else item.layer
+        layer = None if is_via else item.layer
         xa, xb, ya, yb = x0 - pad, x1 + pad, y0 - pad, y1 + pad
-        for o in self.segs:
-            a, b = o.x1, o.x2
-            if (a < xa and b < xa) or (a > xb and b > xb):
-                continue
-            a, b = o.y1, o.y2
-            if (a < ya and b < ya) or (a > yb and b > yb):
-                continue
-            if o.net == net or not (is_via or o.layer == layer):
-                continue
+        for o in self.beside(item.net, layer, s, hw):
             d = _seg_seg(s, (o.x1, o.y1, o.x2, o.y2)) - o.w / 2
             bad = d < hw + R.clear(item.net, o.net, o.layer) - EPS
             if is_via and d < item.drill / 2 + R.hole_clearance - EPS:
@@ -417,7 +450,9 @@ class Board:
                 out.append(v)
         if movable_only:
             return out
-        for p in _in_box(self.pads, self.pad_box, xa, ya, xb, yb):
+        for i in np.nonzero(_meets(self.pad_span, s, hw + self.gap(
+                item.net)))[0].tolist():
+            p = self.pads[i]
             on = [l for l in layers if l in p.layers]
             if p.net != item.net or p.net == 0:
                 if on:
@@ -502,6 +537,27 @@ class Board:
                         _inside_np(x, y, poly):
                     return True
         return False
+
+
+def _spans(x, y, grow):
+    """How far points reach along x, y, x + y and x - y: (lows, highs) of the
+    points of each column, `grow` (one per column) further each way."""
+    ways = x, y, (x + y) * _DIAG, (x - y) * _DIAG
+    return np.array([w.min(0) - grow for w in ways]
+                    + [w.max(0) + grow for w in ways])
+
+
+def _meets(spans, a, reach):
+    """Which columns of `spans` come within `reach` of the segment `a` along
+    all four directions: none closer to it is left out."""
+    x0, y0, x1, y1 = a
+    k = True
+    for w, (p, q) in enumerate(((x0, x1), (y0, y1),
+                                ((x0 + y0) * _DIAG, (x1 + y1) * _DIAG),
+                                ((x0 - y0) * _DIAG, (x1 - y1) * _DIAG))):
+        k = k & (spans[w] <= max(p, q) + reach) \
+            & (spans[w + 4] >= min(p, q) - reach)
+    return k
 
 
 def _in_box(items, boxes, x0, y0, x1, y1):
@@ -1406,10 +1462,12 @@ def _close(bd: Board, net, pads, name, log, max_tries, lead):
     order = False
     tried = set()
     start = bd.snapshot()
-    if env_knobs.SHOVE_NEGOTIATE:    # (kept from try to try: what was fought
+    if bd.joins:                     # (kept from try to try: what was fought
         bd.cuts = Counter()          #  over in one is dear in the next)
     walls: List[Tuple[int, float, float, float]] = []
-    for attempt in range(env_knobs.SHOVE_TRIES or max_tries):
+    for attempt in range(bd.tries or max_tries):
+        if bd.work[1] and bd.work[0] >= bd.work[1]:
+            break
         moved: List[int] = []
         widths = {}
         queue = [(net, None)]
@@ -1421,7 +1479,8 @@ def _close(bd: Board, net, pads, name, log, max_tries, lead):
                 range(len(queue)), key=lambda i: lead.index(queue[i][0])
                 if queue[i][0] in lead else len(lead)) if lead else 0)
             joins += 1
-            if joins > (env_knobs.SHOVE_NEGOTIATE or MAX_JOINS):
+            bd.work[0] += 1
+            if joins > (bd.joins or MAX_JOINS):
                 fail = (m, 'too many nets to move')
                 break
             laid = _join(bd, m, walls, before, pads if before is None else None)

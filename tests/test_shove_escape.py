@@ -69,6 +69,7 @@ import tempfile
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS_DIR)
+os.environ['KICAD_SHOVE_AGAIN_JOINS'] = '0'      # the first lap's own rows
 sys.path.insert(0, TESTS_DIR)
 sys.path.insert(0, os.path.join(ROOT, 'py_router'))
 
@@ -578,16 +579,16 @@ def row13_wide_track(tmp):
     whose axis is far away."""
     print('13. past a wide track')
     import shove_escape as sh
-    real = sh.Board.near
+    real = sh.Board.gap
     for tag, r in (('fine', dict(FINE, own=0.4)), ('coarse', dict(COARSE, own=0.8))):
         text = _board(r, bar=3.03)
-        sh.Board.near = lambda *a: sh.NEAR             # an axis within 1 mm only
+        sh.Board.gap = lambda *a: 0.0                 # copper that touches only
         try:
             n, log, _same, _p = _stage(tmp, r=r, text=text)
         finally:
-            sh.Board.near = real
+            sh.Board.gap = real
         check(n == 0 and 'segment-segment' in log,
-              f'{tag}: refused when the exact check looks 1 mm ({n}, '
+              f'{tag}: refused when the exact check sees touching copper only ({n}, '
               f'{log.strip()[-160:]})')
         n, log, same, path = _stage(tmp, r=r, text=text)
         check(n == 1 and not same and not _left(tmp),

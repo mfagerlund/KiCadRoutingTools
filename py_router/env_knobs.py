@@ -524,19 +524,10 @@ def refresh() -> None:
     # ended before it routes anything.
     g['PLAN_MAX_PADS'] = _i('KICAD_PLAN_MAX_PADS', 0)
     g['PLAN_ROUNDS'] = _i('KICAD_PLAN_ROUNDS', 0)
-    # (...under --escalation board, WHAT HOLDS A FINE-PITCH PIN'S ESCAPE for its own net while the plan is made, in units
-    # of a route's price, a route's own being 5: plan_together.plan_run; 0 holds none)
-    g['PLAN_ESCAPES'] = _i('KICAD_PLAN_ESCAPES', 0)
-    g['PLAN_ESCAPE_REACH'] = _f('KICAD_PLAN_ESCAPE_REACH', 0.0)   # (mm; 0 = plan_together.ESCAPE_REACH)
-    g['PLAN_ESCAPE_KEEP'] = _opt_in('KICAD_PLAN_ESCAPE_KEEP')     # (held to the plan's end)
-    g['PLAN_ESCAPE_LAY'] = _opt_in('KICAD_PLAN_ESCAPE_LAY')       # (laid as copper for a pin the plan leaves to the search)
-    g['PLAN_STALL'] = _i('KICAD_PLAN_STALL', 0)                   # (rounds without gain before it stops; 0 = its own)
-    # The shove escape lap (--escalation board): the joins one attempt may make when the nets it moves may cut
-    # what it laid itself, each cut of a net dearer than the last (0 = that copper stands and MAX_JOINS holds);
-    # and the orders tried from the board as it was after the first (-1 = routing_defaults').
-    g['SHOVE_NEGOTIATE'] = _i('KICAD_SHOVE_NEGOTIATE', 0)
-    g['SHOVE_TRIES'] = _i('KICAD_SHOVE_TRIES', 0)                 # (tries of a join in one lead; 0 = its own)
-    g['SHOVE_ORDERS'] = _i('KICAD_SHOVE_ORDERS', -1)
+    # The shove escape's second lap (--escalation board), for the pads its first left open: the joins one attempt may
+    # make and the tries of a join (-1 = routing_defaults' SHOVE_AGAIN_*; 0 joins: no second lap).
+    g['SHOVE_AGAIN_JOINS'] = _i('KICAD_SHOVE_AGAIN_JOINS', -1)
+    g['SHOVE_AGAIN_TRIES'] = _i('KICAD_SHOVE_AGAIN_TRIES', -1)
     g['PLAN_ONLY'] = _s('KICAD_PLAN_ONLY')
     # ...and, with it, THE NETS WITH NO WAY ALONE (plan_together.plan_routes' `verdict`): each net's first leg
     # searched once, no route priced against another and none kept -- a net has no way where that leg has none,
