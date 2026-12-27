@@ -758,6 +758,8 @@ def mirror_pads_prepass(pcb_data, config, net_ids, all_vias=None, all_segments=N
     of copper to write out. Returns the stats."""
     from kicad_parser import Segment, Via
     bones, stats = plan(pcb_data, config, net_ids)
+    if not bones:
+        return stats
     front, back, _ = _layers(config)
     used = sorted({sg[3] for bone in bones if bone['kind'] == 'trunk' for sg in bone['segs']})
     trunk = '+'.join(used)
