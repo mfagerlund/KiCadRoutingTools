@@ -167,6 +167,66 @@ impl CountGrid {
         }
     }
 
+    /// `inc` for each cell of (gx, lo..=hi), a tile's stretch at a time.
+    /// `fresh(gy, bits)` is told the cells that went absent -> present: bit k
+    /// is the cell gy + k.
+    #[inline]
+    pub fn inc_span(&mut self, gx: i32, lo: i32, hi: i32, mut fresh: impl FnMut(i32, u64)) {
+        let (mut y, end) = (lo as i64, hi as i64);
+        while y <= end {
+            let gy = y as i32;
+            let (tkey, off) = split(gx, gy);
+            let n = ((SIDE - (gy & MASK)) as i64).min(end - y + 1) as usize;
+            let i = self.find_or_alloc(tkey);
+            let run = &mut self.tiles[i][off..off + n];
+            let (mut zeros, mut top) = (0u32, 0u16);
+            for c in run.iter_mut() {
+                zeros += (*c == 0) as u32;
+                *c = c.saturating_add(1);
+                top = top.max(*c);
+            }
+            if top == SATURATED {
+                self.saturated = true;
+            }
+            if zeros > 0 {
+                self.nonzero[i] += zeros;
+                self.len += zeros as usize;
+                // (a cell now at 1 was absent: counts only grow here)
+                let mut bits = 0u64;
+                for (k, c) in run.iter().enumerate() {
+                    bits |= ((*c == 1) as u64) << k;
+                }
+                fresh(gy, bits);
+            }
+            y += n as i64;
+        }
+    }
+
+    /// `dec` for each cell of (gx, lo..=hi), a tile's stretch at a time.
+    /// `gone(gy, bits)` is told the cells that went present -> absent.
+    #[inline]
+    pub fn dec_span(&mut self, gx: i32, lo: i32, hi: i32, mut gone: impl FnMut(i32, u64)) {
+        let (mut y, end) = (lo as i64, hi as i64);
+        while y <= end {
+            let gy = y as i32;
+            let (tkey, off) = split(gx, gy);
+            let n = ((SIDE - (gy & MASK)) as i64).min(end - y + 1) as usize;
+            if let Some(i) = self.find_mut(tkey) {
+                let mut bits = 0u64;
+                for (k, c) in self.tiles[i][off..off + n].iter_mut().enumerate() {
+                    bits |= ((*c == 1) as u64) << k;
+                    *c -= (*c != 0 && *c != SATURATED) as u16;
+                }
+                if bits != 0 {
+                    self.nonzero[i] -= bits.count_ones();
+                    self.len -= bits.count_ones() as usize;
+                    gone(gy, bits);
+                }
+            }
+            y += n as i64;
+        }
+    }
+
     /// Subtract `n` from a present count, saturating at removal (the map's
     /// `if *cnt > n { *cnt -= n } else { remove }`). Returns true on the
     /// present -> absent transition; an absent or saturated cell is left
@@ -293,6 +353,43 @@ mod tests {
         assert_eq!(a, b);
         let c = g.clone();
         assert_eq!(c.len(), g.len());
+    }
+
+    /// The span forms against the cell forms: counts, transitions, len and
+    /// the saturation flag, over tile borders and negative coordinates.
+    #[test]
+    fn spans_match_cells() {
+        let (mut a, mut b) = (CountGrid::default(), CountGrid::default());
+        let mut s = 5u64;
+        for step in 0..60_000 {
+            let gx = (lcg(&mut s) % 90) as i32 - 45;
+            let lo = (lcg(&mut s) % 300) as i32 - 150;
+            let hi = lo + (lcg(&mut s) % 150) as i32 - 2;       // (some are empty)
+            let (mut fa, mut fb) = (Vec::new(), Vec::new());
+            let mut take = |gy: i32, bits: u64| {
+                for k in 0..64 {
+                    if bits >> k & 1 == 1 { fb.push(gy + k); }
+                }
+            };
+            if step % 1000 == 0 {
+                a.add(gx, lo, SATURATED - 1);
+                b.add(gx, lo, SATURATED - 1);
+            }
+            if lcg(&mut s) % 2 == 0 {
+                for gy in lo..=hi { if a.inc(gx, gy) { fa.push(gy); } }
+                b.inc_span(gx, lo, hi, &mut take);
+            } else {
+                for gy in lo..=hi { if a.dec(gx, gy) { fa.push(gy); } }
+                b.dec_span(gx, lo, hi, &mut take);
+            }
+            assert_eq!(fa, fb);
+            assert_eq!((a.len(), a.has_saturated()), (b.len(), b.has_saturated()));
+        }
+        let (mut x, mut y): (Vec<_>, Vec<_>) = (a.iter().collect(), b.iter().collect());
+        x.sort_unstable();
+        y.sort_unstable();
+        assert_eq!(x, y);
+        assert!(a.has_saturated());
     }
 
     /// `sub` saturates at removal like the map's subtract, and keeps len
