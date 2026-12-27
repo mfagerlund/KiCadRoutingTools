@@ -37,6 +37,9 @@ _KEPT = {}
 _KEPT_BYTES = [0]
 _KEPT_MAX = 1 << 30
 
+#: An answer taken is being worked out again (KRT_PAR_CHECK): a cache of the call's own must not answer it.
+CHECKING = [False]
+
 #: What the run did, for `report`.
 _SAID = dict(calls=0, kept=0, ahead=0, forks=0, waits=0, waited=0.0, fork_s=0.0, work=0.0, wrong=0)
 
@@ -80,6 +83,12 @@ def cores() -> int:
     except (OSError, ValueError):
         pass
     return min(n, 16)
+
+
+def threads() -> int:
+    """How many threads one long search of the router crate may use: this run's cores, eight at the most (more gained
+    nothing), or a child's one."""
+    return 1 if _ME is not None or not wanted() else min(cores(), 8)
 
 
 def leaf_reset() -> None:
@@ -155,7 +164,12 @@ def leaf(key, fn, what=''):
 
 
 def _check(blob, fn, what):
-    was, now = repr(pickle.loads(blob)), repr(pickle.loads(pickle.dumps(fn(), 5)))
+    CHECKING[0] = True
+    try:
+        now = fn()
+    finally:
+        CHECKING[0] = False
+    was, now = repr(pickle.loads(blob)), repr(pickle.loads(pickle.dumps(now, 5)))
     if was != now:
         _SAID['wrong'] += 1
         at = next((i for i, (a, b) in enumerate(zip(was, now)) if a != b), min(len(was), len(now)))
@@ -332,7 +346,7 @@ class _Hub:
     # -- in a child ------------------------------------------------------------------------------------------------
     def born(self, n, store):
         global _HUB, _ME
-        gc.disable()                                    # (a collection would write to every page of the parent's)
+        gc.freeze()                                     # (a collection leaves the parent's objects, and so its pages, alone)
         try:
             ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # (PR_SET_PDEATHSIG: a parent killed takes its children along)
         except (OSError, AttributeError):
@@ -341,6 +355,11 @@ class _Hub:
         os.dup2(null, 1)
         os.dup2(null, 2)
         _HUB, _ME = None, _Child(n, self.w, store)
+        try:
+            import grid_router
+            grid_router.plan_search_threads(1)
+        except (ImportError, AttributeError):
+            pass
 
     def next_item(self):
         """The next item for this child, which holds a core's turn from here to `item_done`; None: no more."""

@@ -521,6 +521,10 @@ src/
   can lie on: the same way, some 8 times sooner on the costly searches of a dense board. Costs are counted in whole units there, so no
   rounding error builds up along a way. Without AVX2 it runs as before.
   `tests/test_plan_search_same_way.py` holds it to the Python's.
+- **`plan_search`: more searches swept, a long one on several cores** (`plan_search_threads`). An end outside the estimate's points is
+  now an end with a price, so its search is swept as well, and a search whose ends are shut in says so at once. A search of more
+  than 32 tiles takes its tiles in lots on up to eight threads: the costs settle to the same values in any order, so the way is
+  the same for any number of threads. The same test runs every grid at one and at several threads.
 
 ### 0.25.0 (2026-12-25)
 

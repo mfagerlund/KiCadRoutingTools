@@ -35,6 +35,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize};
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -890,6 +892,126 @@ thread_local! {
     static SWEPT: RefCell<Swept> = RefCell::new(Swept::default());
 }
 
+/// A TILE TO SWEEP, and what one thread needs for it: where it stands, its layers with their rims, which of them to begin with
+struct Job {
+    t: usize,
+    s: usize,
+    fresh: bool,
+    sound: bool,
+    dirty: Vec<bool>,
+    pads: Vec<[[u32; P]; P]>,
+    dear: Vec<bool>,
+    far: Vec<u8>,
+    cells: *mut Cells,
+    places: *mut Places,
+    slot: *const u32,
+}
+
+impl Job {
+    fn new(nl: usize) -> Job {
+        Job {
+            t: 0,
+            s: 0,
+            fresh: false,
+            sound: true,
+            dirty: vec![false; nl],
+            pads: vec![[[INF; P]; P]; nl],
+            dear: Vec::new(),
+            far: Vec::new(),
+            cells: std::ptr::null_mut(),
+            places: std::ptr::null_mut(),
+            slot: std::ptr::null(),
+        }
+    }
+}
+
+/// how many threads a long search may use (`plan_search_threads`), and how many tiles it takes at once for each
+static THREADS: AtomicUsize = AtomicUsize::new(1);
+static AT_ONCE: AtomicUsize = AtomicUsize::new(4);
+static LONG: AtomicUsize = AtomicUsize::new(32);
+
+/// THE THREADS OF ONE LONG SEARCH. `next`: which lot of jobs it is, how many it has, and the next to be taken, in one word, so that a
+/// thread that slept through a lot takes nothing of it. The jobs are few and short, so a thread waits for them awake.
+#[derive(Default)]
+struct Crew {
+    jobs: AtomicPtr<Job>,
+    next: AtomicU64,
+    done: AtomicUsize,
+    over: AtomicBool,
+}
+
+impl Crew {
+    /// one job of the lot at hand taken and done; false: none is left
+    fn one(&self, work: &(impl Fn(&mut Job) + Sync)) -> bool {
+        let mut x = self.next.load(Acquire);
+        loop {
+            let (k, len) = (x & 0xffff, x >> 16 & 0xffff);
+            if k >= len {
+                return false;
+            }
+            match self.next.compare_exchange_weak(x, x + 1, AcqRel, Acquire) {
+                Ok(_) => {
+                    // (this job is this thread's alone: the word gave its number once, and the lot is not over until it is done)
+                    work(unsafe { &mut *self.jobs.load(Relaxed).add(k as usize) });
+                    self.done.fetch_add(1, Release);
+                    return true;
+                }
+                Err(now) => x = now,
+            }
+        }
+    }
+
+    fn wait(tries: &mut u32) {
+        *tries += 1;
+        if *tries < 2_000 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+
+    fn serve(&self, work: &(impl Fn(&mut Job) + Sync)) {
+        let mut tries = 0;
+        while !self.over.load(Acquire) {
+            if self.one(work) {
+                tries = 0;
+            } else {
+                Crew::wait(&mut tries);
+            }
+        }
+    }
+
+    /// the first `k` jobs done, this thread helping
+    fn all(&self, k: usize, work: &(impl Fn(&mut Job) + Sync)) {
+        self.done.store(0, Relaxed);
+        let lot = (self.next.load(Relaxed) >> 32).wrapping_add(1) & 0xffff_ffff;
+        self.next.store(lot << 32 | (k as u64) << 16, Release);
+        while self.one(work) {}
+        let mut tries = 0;
+        while self.done.load(Acquire) < k {
+            Crew::wait(&mut tries);
+        }
+    }
+}
+
+/// the crew goes when the search leaves, however it does
+struct Over<'a>(&'a Crew);
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.over.store(true, Release);
+    }
+}
+
+/// How many threads a long plan_search may use, itself among them: the same way comes back for any number. `long`: how many tiles
+/// make a search long, `each`: how many tiles are taken at once for each thread (tests and measurements set them)
+#[pyfunction]
+#[pyo3(signature = (n, long=32, each=4))]
+pub fn plan_search_threads(n: usize, long: usize, each: usize) {
+    THREADS.store(n.clamp(1, 64), Relaxed);
+    LONG.store(long, Relaxed);
+    AT_ONCE.store(each.clamp(1, 64), Relaxed);
+}
+
 type Only = FxHashMap<(usize, usize, usize), [u32; 32]>;
 
 /// THE CELLS A BEST WAY MAY LIE ON (plan_sweep.rs), by layer and tile, a bit a cell. None: there is no way. Err: not a search for it
@@ -918,13 +1040,19 @@ fn swept_by(ask: &Ask, fine: i32) -> Result<Option<Option<Only>>, ()> {
     let bx = Frame { i0, j0, bw, bh, m: bw * bh, n, w };
     let within = |j: i64, i: i64| i + i0 >= wi0 && i + i0 <= wi1 && j + j0 >= wj0 && j + j0 <= wj1;
     let pts: FxHashSet<(i64, i64)> = txy.iter().copied().collect();
-    let mut tgt: FxHashSet<(i64, i64, i64)> = FxHashSet::default();
+    let sq2 = std::f64::consts::SQRT_2;
+    let octile = |a: i64, b: i64| (a.max(b) as f64) + (sq2 - 1.0) * (a.min(b) as f64);
+    let units = 2f64.powi(fine) / (h * cmin);
+    let per = units as f32;
+    let whole = |x: f32| -> u32 { (x * per).min(CAP as f32) as u32 };
+    // THE TARGETS, each with its end price: what is still to go from it by the estimate. That is nothing at a point of `txy`; a target
+    // beside them all is taken in the order of its cost AND that (`plain`), and the first one taken ends the search
+    let mut tgt: FxHashMap<(i64, i64, i64), u32> = FxHashMap::default();
     for &t in targets {
         let Some(at) = (t >= 0 && t < total).then(|| bx.at(t)).flatten() else { return Err(()) };
-        if !pts.contains(&(at.2 + i0, at.1 + j0)) {
-            return Err(());
-        }
-        tgt.insert(at);
+        let (i, j) = (at.2 + i0, at.1 + j0);
+        let left = pts.iter().map(|&(ti, tj)| octile((ti - i).abs(), (tj - j).abs())).fold(f64::INFINITY, f64::min);
+        tgt.insert(at, whole((left.min(1.0e9) * h * cmin) as f32));
     }
     let open: Vec<bool> = lc.iter().map(|&c| c > 0.0).collect();
     let mut src: Vec<(i64, i64, i64)> = Vec::new();
@@ -936,15 +1064,10 @@ fn swept_by(ask: &Ask, fine: i32) -> Result<Option<Option<Only>>, ()> {
             src.push(at);
         }
     }
-    let sq2 = std::f64::consts::SQRT_2;
-    let octile = |a: i64, b: i64| (a.max(b) as f64) + (sq2 - 1.0) * (a.min(b) as f64);
     let inner = |&(a, b): &(i64, i64)| (-1..=1).all(|x| (-1..=1).all(|y| pts.contains(&(a + x, b + y))));
     let edge: Vec<(i64, i64)> = pts.iter().copied().filter(|p| !inner(p)).collect();
     let inside: Vec<(i64, i64)> = pts.iter().copied().filter(|p| inner(p)).collect();
     let (tw, th) = ((bw as usize >> TILE) + 1, (bh as usize >> TILE) + 1);
-    let units = 2f64.powi(fine) / (h * cmin);
-    let per = units as f32;
-    let whole = |x: f32| -> u32 { (x * per).min(CAP as f32) as u32 };
     let slack = |best: u32| -> u32 {
         // (how many steps a way of that cost has, a via each at most; under three units lost a step, and what single precision loses)
         let steps = best as u64 / ((1u64 << fine) - 1) + 1;
@@ -955,26 +1078,25 @@ fn swept_by(ask: &Ask, fine: i32) -> Result<Option<Option<Only>>, ()> {
         slot.clear();
         slot.resize(tw * th, NIL);
         let mut n_read = 0usize;
-        let (mut dear, mut far) = (Vec::new(), Vec::new());
-        // a tile read, all its layers: false where a price is below that of open ground, which the estimate does not hold for
-        let mut read = |ty: usize, tx: usize, cells: &mut Vec<Cells>, places: &mut Vec<Places>, slot: &mut Vec<u32>| -> bool {
-            let s = n_read;
-            n_read += 1;
-            slot[ty * tw + tx] = s as u32;
+        // the room a tile not yet read is to have
+        let room_for = |ty: usize, tx: usize, n_read: &mut usize, cells: &mut Vec<Cells>, places: &mut Vec<Places>| -> usize {
+            let s = *n_read;
+            *n_read += 1;
             if places.len() <= s {
                 places.push(Places { est: [[0; T]; T], via: [[0; T]; T] });
-                for _ in 0..nl {
-                    cells.push(Cells::shut());
-                }
             }
             while cells.len() < (s + 1) * nl {
                 cells.push(Cells::shut());
             }
+            s
+        };
+        // a tile read, all its layers: false where a price is below that of open ground, which the estimate does not hold for
+        let fill = |ty: usize, tx: usize, cells: &mut [Cells], p: &mut Places, dear: &mut Vec<bool>, far: &mut Vec<u8>| -> bool {
             let (a0, b0) = ((tx << TILE) as i64, (ty << TILE) as i64);
             let (a1, b1) = ((a0 + T as i64).min(bw), (b0 + T as i64).min(bh));
             let mut sound = true;
             for l in 0..nl {
-                let c = &mut cells[s * nl + l];
+                let c = &mut cells[l];
                 c.g = [[INF; T]; T];
                 c.cost = [[INF; T]; T];
                 c.wall = [[INF; P]; P];
@@ -992,7 +1114,7 @@ fn swept_by(ask: &Ask, fine: i32) -> Result<Option<Option<Only>>, ()> {
                 let neck = ask.room.as_ref().map_or(0.0, |r| r.neck) as f32;
                 let some = ask.room.is_some();
                 if some {
-                    ask.dear(l, (j0 + b0, j0 + b1), (i0 + a0, i0 + a1), &mut dear, &mut far);
+                    ask.dear(l, (j0 + b0, j0 + b1), (i0 + a0, i0 + a1), dear, far);
                 }
                 let wide = (a1 - a0) as usize;
                 let base = (h * lc[l]) as f32;
@@ -1026,7 +1148,6 @@ fn swept_by(ask: &Ask, fine: i32) -> Result<Option<Option<Only>>, ()> {
                 }
                 turn(c);
             }
-            let p = &mut places[s];
             p.est = [[INF; T]; T];
             p.via = [[INF; T]; T];
             let (ci, cj) = (i0 + (a0 + a1) / 2, j0 + (b0 + b1) / 2);
@@ -1060,22 +1181,28 @@ fn swept_by(ask: &Ask, fine: i32) -> Result<Option<Option<Only>>, ()> {
             for &(i, j) in &inside {
                 let (y, x) = (j - j0 - b0, i - i0 - a0);
                 if y >= 0 && x >= 0 && y < T as i64 && x < T as i64 {
-                    places[s].est[y as usize][x as usize] = 0;
+                    p.est[y as usize][x as usize] = 0;
                 }
             }
             sound
+        };
+        let (mut dear, mut far) = (Vec::new(), Vec::new());
+        let mut read = |ty: usize, tx: usize, n_read: &mut usize, cells: &mut Vec<Cells>, places: &mut Vec<Places>, slot: &mut Vec<u32>| -> bool {
+            let s = room_for(ty, tx, n_read, cells, places);
+            slot[ty * tw + tx] = s as u32;
+            fill(ty, tx, &mut cells[s * nl..(s + 1) * nl], &mut places[s], &mut dear, &mut far)
         };
         const SQ: f32 = std::f32::consts::SQRT_2;
         let tile_of = |j: i64, i: i64| (j as usize >> TILE, i as usize >> TILE);
         let low = T - 1;
         // (targets: stepped on whatever stands there)
-        let mut goals: FxHashMap<usize, Vec<(usize, usize, usize)>> = FxHashMap::default();
-        for &(l, j, i) in &tgt {
+        let mut goals: FxHashMap<usize, Vec<(usize, usize, usize, u32)>> = FxHashMap::default();
+        for (&(l, j, i), &end) in &tgt {
             let (ty, tx) = tile_of(j, i);
-            if slot[ty * tw + tx] == NIL && !read(ty, tx, cells, places, slot) {
+            if slot[ty * tw + tx] == NIL && !read(ty, tx, &mut n_read, cells, places, slot) {
                 return Err(());
             }
-            goals.entry(ty * tw + tx).or_default().push((l as usize, j as usize & low, i as usize & low));
+            goals.entry(ty * tw + tx).or_default().push((l as usize, j as usize & low, i as usize & low, end));
             let idx = bx.place(j, i) as usize;
             let v = l as usize * n as usize + idx;
             let c = &mut cells[slot[ty * tw + tx] as usize * nl + l as usize];
@@ -1098,7 +1225,7 @@ fn swept_by(ask: &Ask, fine: i32) -> Result<Option<Option<Only>>, ()> {
         for &(l, j, i) in &src {
             let (ty, tx) = tile_of(j, i);
             let t = ty * tw + tx;
-            if slot[t] == NIL && !read(ty, tx, cells, places, slot) {
+            if slot[t] == NIL && !read(ty, tx, &mut n_read, cells, places, slot) {
                 return Err(());
             }
             let s = slot[t] as usize;
@@ -1123,38 +1250,34 @@ fn swept_by(ask: &Ask, fine: i32) -> Result<Option<Option<Only>>, ()> {
             }
         }
         let mut best = INF;
-        let mut pads = vec![[[INF; P]; P]; nl];
-        while let Some(Reverse((f, q))) = heap.pop() {
-            let t = q as usize;
-            if best < INF && f > best + slack(best) {
-                break;
+        // ONE TILE SWEPT, on whatever thread: read first if it has not been. It writes to nothing but the job and, of a tile not read
+        // before, that tile's own room, which no other job looks at (to them it is not there yet, and holds no way).
+        let work = |job: &mut Job| {
+            let (ty, tx, s) = (job.t / tw, job.t % tw, job.s);
+            if job.fresh {
+                let (mine, p) = unsafe { (std::slice::from_raw_parts_mut(job.cells.add(s * nl), nl), &mut *job.places.add(s)) };
+                job.sound = fill(ty, tx, mine, p, &mut job.dear, &mut job.far);
+                if !job.sound {
+                    return;
+                }
             }
-            if f > prio[t] {
-                continue;
-            }
-            prio[t] = u32::MAX;
-            let (ty, tx) = (t / tw, t % tw);
-            if slot[t] == NIL && !read(ty, tx, cells, places, slot) {
-                return Err(());
-            }
-            let s = slot[t] as usize;
+            let (mine, p) = unsafe { (std::slice::from_raw_parts(job.cells.add(s * nl), nl), &*job.places.add(s)) };
             // the tile with the rim its neighbours lend it
             for l in 0..nl {
                 if !open[l] {
                     continue;
                 }
-                let pad = &mut pads[l];
-                let own_g = &cells[s * nl + l].g;
+                let pad = &mut job.pads[l];
                 for y in 0..T {
-                    pad[y + 1][1..=T].copy_from_slice(&own_g[y]);
+                    pad[y + 1][1..=T].copy_from_slice(&mine[l].g[y]);
                 }
                 let side = |dy: i64, dx: i64| -> Option<&[[u32; T]; T]> {
                     let (a, b) = (ty as i64 + dy, tx as i64 + dx);
                     if a < 0 || b < 0 || a >= th as i64 || b >= tw as i64 {
                         return None;
                     }
-                    let k = slot[a as usize * tw + b as usize];
-                    (k != NIL).then(|| &cells[k as usize * nl + l].g)
+                    let k = unsafe { *job.slot.add(a as usize * tw + b as usize) };
+                    (k != NIL).then(|| unsafe { &(*job.cells.add(k as usize * nl + l)).g })
                 };
                 match side(-1, 0) { Some(g) => pad[0][1..=T].copy_from_slice(&g[low]), None => pad[0][1..=T].fill(INF) }
                 match side(1, 0) { Some(g) => pad[P - 1][1..=T].copy_from_slice(&g[0]), None => pad[P - 1][1..=T].fill(INF) }
@@ -1168,72 +1291,145 @@ fn swept_by(ask: &Ask, fine: i32) -> Result<Option<Option<Only>>, ()> {
                 pad[P - 1][0] = side(1, -1).map_or(INF, |g| g[0][low]);
                 pad[P - 1][P - 1] = side(1, 1).map_or(INF, |g| g[0][0]);
             }
-            crate::plan_sweep::tile(&mut pads, &cells[s * nl..(s + 1) * nl], &open, &places[s], &mut dirty[t]);
-            let mut gain = [[u32::MAX; 3]; 3];
-            for l in 0..nl {
-                if !open[l] {
-                    continue;
+            crate::plan_sweep::tile(&mut job.pads, mine, &open, p, &mut job.dirty);
+        };
+        let mut jobs = vec![Job::new(nl)];
+        let crew = Crew::default();
+        // THE TILES, the least estimate first; in a long search as many at once as there are threads for. In what order they are swept
+        // is all one: the costs only ever fall, to the same least ones, and the search ends when no tile is left that could hold a
+        // cheaper way than the best
+        let sound = std::thread::scope(|threads| {
+            let _over = Over(&crew);
+            let (mut swept_tiles, long) = (0, LONG.load(Relaxed));
+            loop {
+                if swept_tiles == long {
+                    // (a long search: is there a way at all?)
+                    if best == INF && shut_in(ask) {
+                        return Some(false);
+                    }
+                    let hands = THREADS.load(Relaxed);
+                    if hands > 1 {
+                        jobs.resize_with(AT_ONCE.load(Relaxed) * hands, || Job::new(nl));
+                        crew.jobs.store(jobs.as_mut_ptr(), Relaxed);
+                        for _ in 1..hands {
+                            threads.spawn(|| crew.serve(&work));
+                        }
+                    }
                 }
-                let pad = &pads[l];
-                // which neighbour gains: a rim cell that got cheaper and is cheaper than what lies beyond it
-                let old = &mut cells[s * nl + l].g;
-                let est = &places[s].est;
-                let mut side = [[u32::MAX; 3]; 3];
-                for z in 0..T {
-                    for (y, x, dy, dx) in [(0, z, 0usize, 1usize), (low, z, 2, 1), (z, 0, 1, 0), (z, low, 1, 2)] {
-                        let v = pad[y + 1][x + 1];
-                        if v < old[y][x] {
-                            let f = v + est[y][x];
-                            let more = match (dy, dx) {
-                                (0, _) => pad[0][x].max(pad[0][x + 1]).max(pad[0][x + 2]),
-                                (2, _) => pad[P - 1][x].max(pad[P - 1][x + 1]).max(pad[P - 1][x + 2]),
-                                (_, 0) => pad[y][0].max(pad[y + 1][0]).max(pad[y + 2][0]),
-                                _ => pad[y][P - 1].max(pad[y + 1][P - 1]).max(pad[y + 2][P - 1]),
-                            };
-                            if v < more && f < side[dy][dx] {
-                                side[dy][dx] = f;
+                let mut k = 0;
+                while k < jobs.len() {
+                    let Some(&Reverse((f, q))) = heap.peek() else { break };
+                    if best < INF && f > best + slack(best) {
+                        break;
+                    }
+                    heap.pop();
+                    let t = q as usize;
+                    // (an older entry of a tile that has been taken since: a lot must not hold a tile twice)
+                    if prio[t] == u32::MAX || f > prio[t] {
+                        continue;
+                    }
+                    prio[t] = u32::MAX;
+                    let job = &mut jobs[k];
+                    job.t = t;
+                    job.fresh = slot[t] == NIL;
+                    job.s = if job.fresh { room_for(t / tw, t % tw, &mut n_read, cells, places) } else { slot[t] as usize };
+                    std::mem::swap(&mut job.dirty, &mut dirty[t]);
+                    dirty[t].fill(false);
+                    k += 1;
+                }
+                if k == 0 {
+                    return Some(true);
+                }
+                swept_tiles += k;
+                for job in &mut jobs[..k] {
+                    (job.cells, job.places, job.slot) = (cells.as_mut_ptr(), places.as_mut_ptr(), slot.as_ptr());
+                }
+                if k == 1 {
+                    work(&mut jobs[0]);
+                } else {
+                    crew.all(k, &work);
+                }
+                for job in &jobs[..k] {
+                    if !job.sound {
+                        return None;
+                    }
+                    slot[job.t] = job.s as u32;
+                }
+                for job in &jobs[..k] {
+                    let (t, s) = (job.t, job.s);
+                    let (ty, tx) = (t / tw, t % tw);
+                    let mut gain = [[u32::MAX; 3]; 3];
+                    for l in 0..nl {
+                        if !open[l] {
+                            continue;
+                        }
+                        let pad = &job.pads[l];
+                        // which neighbour gains: a rim cell that got cheaper and is cheaper than what lies beyond it
+                        let old = &mut cells[s * nl + l].g;
+                        let est = &places[s].est;
+                        let mut side = [[u32::MAX; 3]; 3];
+                        for z in 0..T {
+                            for (y, x, dy, dx) in [(0, z, 0usize, 1usize), (low, z, 2, 1), (z, 0, 1, 0), (z, low, 1, 2)] {
+                                let v = pad[y + 1][x + 1];
+                                if v < old[y][x] {
+                                    let f = v + est[y][x];
+                                    let more = match (dy, dx) {
+                                        (0, _) => pad[0][x].max(pad[0][x + 1]).max(pad[0][x + 2]),
+                                        (2, _) => pad[P - 1][x].max(pad[P - 1][x + 1]).max(pad[P - 1][x + 2]),
+                                        (_, 0) => pad[y][0].max(pad[y + 1][0]).max(pad[y + 2][0]),
+                                        _ => pad[y][P - 1].max(pad[y + 1][P - 1]).max(pad[y + 2][P - 1]),
+                                    };
+                                    if v < more && f < side[dy][dx] {
+                                        side[dy][dx] = f;
+                                    }
+                                }
+                            }
+                        }
+                        for (y, x, dy, dx) in [(0, 0, 0usize, 0usize), (0, low, 0, 2), (low, 0, 2, 0), (low, low, 2, 2)] {
+                            let v = pad[y + 1][x + 1];
+                            if v < old[y][x] {
+                                side[dy][dx] = v + est[y][x];
+                            }
+                        }
+                        for y in 0..T {
+                            old[y].copy_from_slice(&pad[y + 1][1..=T]);
+                        }
+                        for dy in 0..3 {
+                            for dx in 0..3 {
+                                if side[dy][dx] < u32::MAX {
+                                    let (a, b) = (ty as i64 + dy as i64 - 1, tx as i64 + dx as i64 - 1);
+                                    if a >= 0 && b >= 0 && a < th as i64 && b < tw as i64 {
+                                        dirty[a as usize * tw + b as usize][l] = true;
+                                        gain[dy][dx] = gain[dy][dx].min(side[dy][dx]);
+                                    }
+                                }
                             }
                         }
                     }
-                }
-                for (y, x, dy, dx) in [(0, 0, 0usize, 0usize), (0, low, 0, 2), (low, 0, 2, 0), (low, low, 2, 2)] {
-                    let v = pad[y + 1][x + 1];
-                    if v < old[y][x] {
-                        side[dy][dx] = v + est[y][x];
-                    }
-                }
-                for y in 0..T {
-                    old[y].copy_from_slice(&pad[y + 1][1..=T]);
-                }
-                for dy in 0..3 {
-                    for dx in 0..3 {
-                        if side[dy][dx] < u32::MAX {
-                            let (a, b) = (ty as i64 + dy as i64 - 1, tx as i64 + dx as i64 - 1);
-                            if a >= 0 && b >= 0 && a < th as i64 && b < tw as i64 {
-                                dirty[a as usize * tw + b as usize][l] = true;
-                                gain[dy][dx] = gain[dy][dx].min(side[dy][dx]);
+                    for dy in 0..3 {
+                        for dx in 0..3 {
+                            let f = gain[dy][dx];
+                            if f < u32::MAX {
+                                let q = (ty + dy - 1) * tw + tx + dx - 1;
+                                if f < prio[q] {
+                                    prio[q] = f;
+                                    heap.push(Reverse((f, q as u32)));
+                                }
                             }
                         }
                     }
-                }
-            }
-            for dy in 0..3 {
-                for dx in 0..3 {
-                    let f = gain[dy][dx];
-                    if f < u32::MAX {
-                        let q = (ty + dy - 1) * tw + tx + dx - 1;
-                        if f < prio[q] {
-                            prio[q] = f;
-                            heap.push(Reverse((f, q as u32)));
+                    if let Some(its) = goals.get(&t) {
+                        for &(l, y, x, end) in its {
+                            best = best.min(cells[s * nl + l].g[y][x].saturating_add(end)).min(INF);
                         }
                     }
                 }
             }
-            if let Some(its) = goals.get(&t) {
-                for &(l, y, x) in its {
-                    best = best.min(cells[s * nl + l].g[y][x]);
-                }
-            }
+        });
+        match sound {
+            None => return Err(()),
+            Some(false) => return Ok(Some(None)),
+            Some(true) => {}
         }
         if best >= CAP {
             // no way, if none was given up for its cost: no step from a cell that was reached can have come to more than is counted
@@ -1264,7 +1460,7 @@ fn swept_by(ask: &Ask, fine: i32) -> Result<Option<Option<Only>>, ()> {
         // so counted it is dearer by no more. (Its price does not tell its steps: over ground a hundred times as dear as open ground, a
         // hundred times too many of them, and then all the board is within what they lose)
         let mut steps = 0;
-        let mut at = tgt.iter().copied().find(|&(l, j, i)| g_at(l as usize, j, i) == best);
+        let mut at = tgt.iter().find(|&(&(l, j, i), &end)| g_at(l as usize, j, i).saturating_add(end) == best).map(|(&at, _)| at);
         while let Some((l, j, i)) = at {
             let s = slot[(j as usize >> TILE) * tw + (i as usize >> TILE)] as usize;
             let (y, x, l) = (j as usize & low, i as usize & low, l as usize);
@@ -1296,9 +1492,10 @@ fn swept_by(ask: &Ask, fine: i32) -> Result<Option<Option<Only>>, ()> {
         let eps = slack(steps);
         let mut only: Only = FxHashMap::default();
         let mut todo: BinaryHeap<Reverse<(u32, usize, i64, i64)>> = BinaryHeap::new();
-        for &(l, j, i) in &tgt {
-            if g_at(l as usize, j, i) <= best + eps {
-                todo.push(Reverse((g_at(l as usize, j, i) - best, l as usize, j, i)));
+        for (&(l, j, i), &end) in &tgt {
+            let g = g_at(l as usize, j, i).saturating_add(end);
+            if g <= best + eps {
+                todo.push(Reverse((g - best, l as usize, j, i)));
             }
         }
         while let Some(Reverse((lost, l, j, i))) = todo.pop() {
@@ -1338,6 +1535,75 @@ fn swept_by(ask: &Ask, fine: i32) -> Result<Option<Option<Only>>, ()> {
         Ok(Some(Some(only)))
     })
 }
+
+/// how many cells `shut_in` looks at before it gives up
+const POCKET: usize = 1_000;
+
+/// NO WAY, SEEN FROM THE PADS: the cells a way could come to a target from, taken backwards over every step `plain` may take
+/// (and some it may not). Prices do not say whether there is a way, so where that ground ends without a source on it there is
+/// none, at any price, and the sweep need not go over all the sources' side to find it. Given up after `POCKET` cells: the
+/// targets do not stand in a small pocket, and nothing is known.
+fn shut_in(ask: &Ask) -> bool {
+    let Ask { own, vown, inz, lc, w, nid, sources, targets, win, .. } = *ask;
+    let n = inz.len() as i64;
+    let (nl, total) = (lc.len() as i64, n * lc.len() as i64);
+    let (wi0, wj0, wi1, wj1) = win;
+    let free = |o: i32| o == 0 || o == nid;
+    let within = |x: i64| x % w >= wi0 && x % w <= wi1 && x / w >= wj0 && x / w <= wj1;
+    let from: FxHashSet<i64> = sources.iter().copied().filter(|&u| u >= 0 && u < total).collect();
+    // (a source may stand outside the window: a via there reaches the other layers at the same place, and a step comes in from them)
+    let over: FxHashSet<i64> = from.iter().map(|&u| u % n).collect();
+    let goal: FxHashSet<i64> = targets.iter().copied().filter(|&t| t >= 0 && t < total).collect();
+    if goal.iter().any(|t| from.contains(t) || !within(t % n)) {
+        return false;
+    }
+    let mut seen = goal.clone();
+    let mut todo: Vec<i64> = goal.iter().copied().collect();
+    while let Some(v) = todo.pop() {
+        if seen.len() > goal.len() + POCKET {
+            return false;
+        }
+        let (l, x) = (v / n, v % n);
+        let mut came = |u: i64| -> bool {
+            if from.contains(&u) {
+                return true;
+            }
+            // (but for the sources, a way goes over free cells of the window and of the sources' places, and ends at the first target)
+            if (within(u % n) || over.contains(&(u % n))) && free(own[u as usize]) && seen.insert(u) {
+                todo.push(u);
+            }
+            false
+        };
+        // a step into v from beside it: v within the window, on the board, free or a target
+        if inz[x as usize] != 0 {
+            for (dj, di) in [(0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                let y = x + dj * w + di;
+                if y < 0 || y >= n {
+                    continue;
+                }
+                if dj != 0 && di != 0 {
+                    let (a, b) = (x + dj * w, x + di);
+                    if a < 0 || a >= n || b < 0 || b >= n || !free(own[(l * n + a) as usize]) || !free(own[(l * n + b) as usize]) {
+                        continue;
+                    }
+                }
+                if came(l * n + y) {
+                    return false;
+                }
+            }
+        }
+        // a via into v, from any layer
+        if lc[l as usize] > 0.0 && free(own[v as usize]) && free(vown[x as usize]) {
+            for k in (0..nl).filter(|&k| k != l) {
+                if came(k * n + x) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// own[layer * N + cell]: 0 free, a net's id (its copper: free to that net alone), -1 blocked. vown[cell]: the same
 /// for a via's barrel. used / vused: the other ways standing on a cell / within a via's spacing of a cell. hist /
 /// vhist: the cells' and the via sites' history. inz[cell]: 1 inside the board. lc[layer]: the layer's cost (<= 0: not

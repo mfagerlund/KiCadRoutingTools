@@ -192,6 +192,7 @@ import types
 import numpy as np
 
 import env_knobs
+import par as cores
 from progress_stages import loops, tick, ticking, upto
 
 SQ2 = math.sqrt(2.0)
@@ -989,6 +990,8 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
         try:
             import grid_router
             fast = getattr(grid_router, 'plan_search', None)
+            if hasattr(grid_router, 'plan_search_threads'):     # (a long search on several cores: the same way)
+                grid_router.plan_search_threads(cores.threads())
         except ImportError:
             fast = None
     if fast is not None:

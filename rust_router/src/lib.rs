@@ -177,6 +177,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(placement_kernels::overlap_sum, m)?)?;
     m.add_function(wrap_pyfunction!(pair_search::pair_search, m)?)?;
     m.add_function(wrap_pyfunction!(plan_search::plan_search, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_search::plan_search_threads, m)?)?;
     m.add_function(wrap_pyfunction!(shove_search::shove_search, m)?)?;
     m.add_function(wrap_pyfunction!(shove_geom::shove_pt_seg, m)?)?;
     m.add_function(wrap_pyfunction!(shove_geom::shove_seg_seg, m)?)?;

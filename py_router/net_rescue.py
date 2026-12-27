@@ -66,6 +66,7 @@ from dataclasses import fields, is_dataclass, replace
 from typing import Dict, List, Optional, Tuple
 
 import mask_openings
+import par
 import routing_defaults as defaults
 from geometry_utils import UnionFind
 from routing_config import in_rescue
@@ -1859,7 +1860,7 @@ def _attempt_edge_here(pcb_data, net_id, gap, config, net_clearances,
         _xkey = _exhausted_key(net_id, cfg, src_over, tgt_over, bounds)
         # (digested before the search: the search stamps its own terminals)
         _xdig = _exact_digest(obstacles, window, net_id) if _xkey is not None else None
-        if _xdig is not None and _xkey in _EXHAUSTED:
+        if _xdig is not None and _xkey in _EXHAUSTED and not par.CHECKING[0]:
             if _xdig in _EXHAUSTED[_xkey]:
                 # (the next rung's `_repeats_search` reads it as searched)
                 searched = (cfg, src_over, tgt_over, blocked_rows,

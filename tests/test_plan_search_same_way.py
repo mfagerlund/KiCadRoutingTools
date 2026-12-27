@@ -31,7 +31,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [os.path.join(ROOT, 'py_router'), os.path.join(ROOT, 'rust_router')]
 try:
-    from grid_router import plan_search
+    from grid_router import plan_search, plan_search_threads
 except ImportError:
     print('SKIP: the crate has no plan_search')
     sys.exit(77)
@@ -158,6 +158,8 @@ def case(rnd, wide=False, below=False, odd=None, dear=False):
     spots = [(i + x, j + y) for i, j in pads for x in range(-a, a + 1) for y in range(-a, a + 1) if 1 <= i + x < w - 1 and 1 <= j + y < hh - 1]
     tgt = sorted({k * n + j * w + i for i, j in spots for k in rnd.sample(open_, rnd.randint(1, len(open_)))})
     txy, win = rnd.choice((spots, pads)), None
+    if odd == 'beside':                         # (most ends far from every point the estimate goes by)
+        txy = [at()] if rnd.random() < 0.5 else pads[:1]
     own[src] = 5
     if rnd.random() < 0.6 or odd == 'outside':
         i0, i1 = sorted(rnd.sample(range(1, w - 1), 2))
@@ -183,18 +185,24 @@ def case(rnd, wide=False, below=False, odd=None, dear=False):
 rnd = random.Random(11)
 for what, many, kw in (('1. random grids', 700, {}), ('2. boxes of several tiles', 60, dict(wide=True)), ('3. prices below one', 250, dict(below=True)),
                        ('4. a pad outside the window', 60, dict(odd='outside')), ('4. a board open to its rim', 60, dict(odd='rim')),
-                       ('4. via offsets', 60, dict(odd='offsets')), ('5. dear ground and two sizes of via', 400, dict(dear=True)),
+                       ('4. via offsets', 60, dict(odd='offsets')), ('4. ends beside the points of the estimate', 400, dict(odd='beside')),
+                       ('4. the same in boxes of several tiles', 40, dict(odd='beside', wide=True)), ('5. dear ground and two sizes of via', 400, dict(dear=True)),
                        ('5. the same in boxes of several tiles', 40, dict(dear=True, wide=True)),
                        ('5. the same on a board open to its rim', 40, dict(dear=True, odd='rim'))):
     ways, wrong = 0, []
     for k in range(many):
         c = case(rnd, **kw)
-        want, got = plain(*c), plan_search(*c)
+        # (on one thread and on several, from the first tiles on and later: the way is the same)
+        want = plain(*c)
         ways += want is not None
-        if got != want:
-            wrong.append((k, want and len(want), got and len(got)))
+        for set_ in ((1,), (1, 0, 1), (3, 0, 1), (5, 2, 3)):
+            plan_search_threads(*set_)
+            got = plan_search(*c)
+            if got != want:
+                wrong.append((k, set_, want and len(want), got and len(got)))
     check(f'{what}: the same way in all {many} ({ways} have one)', not wrong and ways > many / 6, wrong[:5] or ways)
 
+plan_search_threads(1)
 r, (w, hh, nl) = np.random.default_rng(3), (900, 500, 4)
 n = w * hh
 own = np.where(r.random((nl, hh, w)) < 0.03, -1, 0).astype(np.int32)
@@ -219,6 +227,18 @@ for low in (0.0, -1e-12):
     ways.append(way)
 check('6. a dear stretch: the same way swept and not', ways[0] is not None and ways[0] == ways[1])
 check(f'6. a dear stretch: swept is no slower ({took[0]:.2f} s, not swept {took[1]:.2f} s)', took[0] < 1.3 * took[1], took)
+
+# A LONG SEARCH on 1, 2 and 6 threads, its end free, and walled in some way off: found and none found
+wall = own.reshape(nl, hh, w).copy()
+wall[:, 160:360, 740] = wall[:, 160:360, 890] = wall[:, 160, 740:891] = wall[:, 359, 740:891] = -1
+hist = r.choice([0.0, 0.0, 0.5, 1.25], n * nl)
+for what, o in (('free', own), ('walled in', wall)):
+    ways = []
+    for threads in (1, 2, 6):
+        plan_search_threads(threads)
+        ways.append(plan_search(o.reshape(-1), *c[1:4], hist, *c[5:]))
+    check(f'7. a long search, its end {what}: the same on 1, 2 and 6 threads', (ways[0] is None) == (o is wall) and ways == ways[:1] * 3,
+          [w_ and len(w_) for w_ in ways])
 
 print(f'\n{N[0] - len(BAD)}/{N[0]} checks passed')
 sys.exit(1 if BAD else 0)
