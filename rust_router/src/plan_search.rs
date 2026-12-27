@@ -30,7 +30,7 @@
 
 use numpy::PyReadonlyArray1;
 use pyo3::prelude::*;
-use crate::plan_sweep::{able, turn, Cells, Places, INF, P, T};
+use crate::plan_sweep::{able, slanted, turn, Cells, Places, CAP, INF, P, T};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
@@ -894,6 +894,17 @@ type Only = FxHashMap<(usize, usize, usize), [u32; 32]>;
 
 /// THE CELLS A BEST WAY MAY LIE ON (plan_sweep.rs), by layer and tile, a bit a cell. None: there is no way. Err: not a search for it
 fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
+    // (a finer unit tells more ways apart, a coarser one counts dearer ones)
+    for fine in [15, 10, 5] {
+        if let Some(found) = swept_by(ask, fine)? {
+            return Ok(found);
+        }
+    }
+    Err(())
+}
+
+/// `swept`, its costs counted in units of the cheapest step / 2^fine. Ok(None): a way may cost more than can be counted
+fn swept_by(ask: &Ask, fine: i32) -> Result<Option<Option<Only>>, ()> {
     let Ask { own, vown, used, vused, hist, vhist, inz, lc, w, nid, h, cmin, via_cost, pf, sources, targets, txy, win, .. } = *ask;
     let (n, nl) = (inz.len() as i64, lc.len());
     let (total, hgt) = (n * nl as i64, n / w);
@@ -931,6 +942,14 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
     let edge: Vec<(i64, i64)> = pts.iter().copied().filter(|p| !inner(p)).collect();
     let inside: Vec<(i64, i64)> = pts.iter().copied().filter(|p| inner(p)).collect();
     let (tw, th) = ((bw as usize >> TILE) + 1, (bh as usize >> TILE) + 1);
+    let units = 2f64.powi(fine) / (h * cmin);
+    let per = units as f32;
+    let whole = |x: f32| -> u32 { (x * per).min(CAP as f32) as u32 };
+    let slack = |best: u32| -> u32 {
+        // (how many steps a way of that cost has, a via each at most; under three units lost a step, and what single precision loses)
+        let steps = best as u64 / ((1u64 << fine) - 1) + 1;
+        (6 * steps + (best as u64 >> 19) + 64).min(INF as u64) as u32
+    };
     SWEPT.with(|room| {
         let Swept { cells, places, slot } = &mut *room.borrow_mut();
         slot.clear();
@@ -943,7 +962,7 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
             n_read += 1;
             slot[ty * tw + tx] = s as u32;
             if places.len() <= s {
-                places.push(Places { est: [[0.0; T]; T], via: [[0.0; T]; T] });
+                places.push(Places { est: [[0; T]; T], via: [[0; T]; T] });
                 for _ in 0..nl {
                     cells.push(Cells::shut());
                 }
@@ -967,7 +986,7 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
                     let v = l * n as usize + bx.place(j, x0) as usize;
                     let out = &mut c.wall[(j - b0 + 1) as usize][(x0 - a0 + 1) as usize..];
                     for (o, &x) in out.iter_mut().zip(&own[v..v + (x1 - x0) as usize]) {
-                        *o = if x == 0 || x == nid { 0.0 } else { INF };
+                        *o = if x == 0 || x == nid { 0 } else { INF };
                     }
                 }
                 let neck = ask.room.as_ref().map_or(0.0, |r| r.neck) as f32;
@@ -985,16 +1004,16 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
                     let x = bx.place(j, a0) as usize;
                     let v = l * n as usize + x;
                     let (us, hi, iz) = (&used[v..v + wide], &hist[v..v + wide], &inz[x..x + wide]);
-                    let wall: [f32; P] = c.wall[(j - b0 + 1) as usize];
+                    let wall: [u32; P] = c.wall[(j - b0 + 1) as usize];
                     let out = &mut c.cost[(j - b0) as usize];
                     for q in 0..wide {
                         let k = base * (1.0 + hi[q] as f32) * (1.0 + pf * us[q] as f32);
-                        out[q] = if iz[q] != 0 && wall[q + 1] == 0.0 { k } else { INF };
+                        out[q] = if iz[q] != 0 && wall[q + 1] == 0 { whole(k) } else { INF };
                     }
                     if some {
                         for (q, &d) in dear[(j - b0) as usize * wide..][..wide].iter().enumerate() {
                             if d && out[q] < INF {
-                                out[q] = base * (1.0 + (hi[q] as f32 + neck)) * (1.0 + pf * us[q] as f32);
+                                out[q] = whole(base * (1.0 + (hi[q] as f32 + neck)) * (1.0 + pf * us[q] as f32));
                             }
                         }
                     }
@@ -1016,7 +1035,7 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
             let near_by: Vec<(i64, i64)> = edge.iter().zip(&d).filter(|(_, &d)| d <= least).map(|(&p, _)| p).collect();
             let k = (h * cmin) as f32;
             for j in b0..b1 {
-                let es = &mut p.est[(j - b0) as usize];
+                let mut es = [f32::INFINITY; T];
                 for &(ti, tj) in &near_by {
                     let (ti, dj) = ((ti - i0 - a0) as i32, (tj - j - j0).abs() as f32);
                     for (q, e) in es.iter_mut().enumerate() {
@@ -1026,11 +1045,13 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
                     }
                 }
                 // (a hair less, so that single precision never makes it more than the way)
-                es.iter_mut().for_each(|e| *e *= k * 0.99999);
+                for (o, &e) in p.est[(j - b0) as usize].iter_mut().zip(&es) {
+                    *o = whole(e * (k * 0.99999));
+                }
                 let x = bx.place(j, a0) as usize;
                 for (q, v) in p.via[(j - b0) as usize][..(a1 - a0) as usize].iter_mut().enumerate() {
                     if vown[x + q] == 0 || vown[x + q] == nid {
-                        *v = if ask.via_dear(x + q) { ask.via_price(x + q, vused[x + q] as i64) } else { via_cost } as f32;
+                        *v = whole(if ask.via_dear(x + q) { ask.via_price(x + q, vused[x + q] as i64) } else { via_cost } as f32);
                         sound &= vhist[x + q] >= 0.0;
                     }
                 }
@@ -1039,7 +1060,7 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
             for &(i, j) in &inside {
                 let (y, x) = (j - j0 - b0, i - i0 - a0);
                 if y >= 0 && x >= 0 && y < T as i64 && x < T as i64 {
-                    places[s].est[y as usize][x as usize] = 0.0;
+                    places[s].est[y as usize][x as usize] = 0;
                 }
             }
             sound
@@ -1067,12 +1088,12 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
                     ask.dear(l as usize, (j + j0, j + j0 + 1), (i + i0, i + i0 + 1), &mut one, &mut Vec::new());
                     neck = if one[0] { r.neck } else { 0.0 };
                 }
-                c.cost[y][x] = (h * lc[l as usize] * (1.0 + (hist[v] + neck)) * (1.0 + pf * used[v] as f64)) as f32;
+                c.cost[y][x] = whole((h * lc[l as usize] * (1.0 + (hist[v] + neck)) * (1.0 + pf * used[v] as f64)) as f32);
                 c.turned[x][y] = c.cost[y][x];
             }
         }
         let mut dirty = vec![vec![false; nl]; tw * th];
-        let mut prio = vec![INF; tw * th];
+        let mut prio = vec![u32::MAX; tw * th];
         let mut heap: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new();
         for &(l, j, i) in &src {
             let (ty, tx) = tile_of(j, i);
@@ -1082,7 +1103,7 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
             }
             let s = slot[t] as usize;
             let (y, x) = (j as usize & low, i as usize & low);
-            cells[s * nl + l as usize].g[y][x] = 0.0;
+            cells[s * nl + l as usize].g[y][x] = 0;
             // (the tile itself and those beside it: a source on a tile's rim is a gain for them at once)
             for (dy, dx) in (-1i64..=1).flat_map(|a| (-1i64..=1).map(move |b| (a, b))) {
                 let (a, b) = (ty as i64 + dy, tx as i64 + dx);
@@ -1096,7 +1117,7 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
                     let f = places[s].est[y][x];
                     if f < prio[q] {
                         prio[q] = f;
-                        heap.push(Reverse((f.to_bits(), q as u32)));
+                        heap.push(Reverse((f, q as u32)));
                     }
                 }
             }
@@ -1104,14 +1125,14 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
         let mut best = INF;
         let mut pads = vec![[[INF; P]; P]; nl];
         while let Some(Reverse((f, q))) = heap.pop() {
-            let (f, t) = (f32::from_bits(f), q as usize);
-            if f > best * 1.0001 {
+            let t = q as usize;
+            if best < INF && f > best + slack(best) {
                 break;
             }
             if f > prio[t] {
                 continue;
             }
-            prio[t] = INF;
+            prio[t] = u32::MAX;
             let (ty, tx) = (t / tw, t % tw);
             if slot[t] == NIL && !read(ty, tx, cells, places, slot) {
                 return Err(());
@@ -1127,7 +1148,7 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
                 for y in 0..T {
                     pad[y + 1][1..=T].copy_from_slice(&own_g[y]);
                 }
-                let side = |dy: i64, dx: i64| -> Option<&[[f32; T]; T]> {
+                let side = |dy: i64, dx: i64| -> Option<&[[u32; T]; T]> {
                     let (a, b) = (ty as i64 + dy, tx as i64 + dx);
                     if a < 0 || b < 0 || a >= th as i64 || b >= tw as i64 {
                         return None;
@@ -1148,7 +1169,7 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
                 pad[P - 1][P - 1] = side(1, 1).map_or(INF, |g| g[0][0]);
             }
             crate::plan_sweep::tile(&mut pads, &cells[s * nl..(s + 1) * nl], &open, &places[s], &mut dirty[t]);
-            let mut gain = [[INF; 3]; 3];
+            let mut gain = [[u32::MAX; 3]; 3];
             for l in 0..nl {
                 if !open[l] {
                     continue;
@@ -1157,7 +1178,7 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
                 // which neighbour gains: a rim cell that got cheaper and is cheaper than what lies beyond it
                 let old = &mut cells[s * nl + l].g;
                 let est = &places[s].est;
-                let mut side = [[INF; 3]; 3];
+                let mut side = [[u32::MAX; 3]; 3];
                 for z in 0..T {
                     for (y, x, dy, dx) in [(0, z, 0usize, 1usize), (low, z, 2, 1), (z, 0, 1, 0), (z, low, 1, 2)] {
                         let v = pad[y + 1][x + 1];
@@ -1186,7 +1207,7 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
                 }
                 for dy in 0..3 {
                     for dx in 0..3 {
-                        if side[dy][dx] < INF {
+                        if side[dy][dx] < u32::MAX {
                             let (a, b) = (ty as i64 + dy as i64 - 1, tx as i64 + dx as i64 - 1);
                             if a >= 0 && b >= 0 && a < th as i64 && b < tw as i64 {
                                 dirty[a as usize * tw + b as usize][l] = true;
@@ -1199,11 +1220,11 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
             for dy in 0..3 {
                 for dx in 0..3 {
                     let f = gain[dy][dx];
-                    if f < INF {
+                    if f < u32::MAX {
                         let q = (ty + dy - 1) * tw + tx + dx - 1;
                         if f < prio[q] {
                             prio[q] = f;
-                            heap.push(Reverse((f.to_bits(), q as u32)));
+                            heap.push(Reverse((f, q as u32)));
                         }
                     }
                 }
@@ -1214,22 +1235,25 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
                 }
             }
         }
-        if best == INF {
-            return Ok(None);
-        }
-        // THE CELLS OF A BEST WAY: back from the pads over every step that is as cheap as the cheapest, within what single precision loses
-        let steps = best as f64 / (h * cmin) + 64.0;
-        let eps = (4.0 * steps * best as f64 / (1u64 << 24) as f64) as f32 + 1e-6;
-        let mut only: Only = FxHashMap::default();
-        let mut todo: Vec<(usize, i64, i64)> = Vec::new();
-        let mut mark = |l: usize, j: i64, i: i64, todo: &mut Vec<(usize, i64, i64)>| {
-            let b = &mut only.entry((l, j as usize >> TILE, i as usize >> TILE)).or_insert([0; 32])[j as usize & low];
-            if *b >> (i as usize & low) & 1 == 0 {
-                *b |= 1 << (i as usize & low);
-                todo.push((l, j, i));
+        if best >= CAP {
+            // no way, if none was given up for its cost: no step from a cell that was reached can have come to more than is counted
+            let (mut far, mut step) = (0, 0);
+            let most = |a: &[[u32; T]; T], m: u32| a.iter().flatten().fold(m, |m, &x| if x < INF { m.max(x) } else { m });
+            for (s, p) in places.iter().enumerate().take(n_read) {
+                step = most(&p.via, step);
+                for c in &cells[s * nl..(s + 1) * nl] {
+                    far = most(&c.g, far);
+                    step = most(&c.cost, step);
+                }
             }
-        };
-        let g_at = |l: usize, j: i64, i: i64| -> f32 {
+            return Ok((far + slanted(step) < CAP).then_some(None));
+        }
+        // THE CELLS OF A BEST WAY: back from the pads over every step that is as cheap as the cheapest, within what the rounding loses. That
+        // is lost once along a whole way, not at every step of it: what a step is dearer than the cheapest is taken from what is left
+        let eps = slack(best);
+        let mut only: Only = FxHashMap::default();
+        let mut todo: BinaryHeap<Reverse<(u32, usize, i64, i64)>> = BinaryHeap::new();
+        let g_at = |l: usize, j: i64, i: i64| -> u32 {
             if j < 0 || i < 0 || j >= bh || i >= bw {
                 return INF;
             }
@@ -1240,37 +1264,44 @@ fn swept(ask: &Ask) -> Result<Option<Only>, ()> {
         };
         for &(l, j, i) in &tgt {
             if g_at(l as usize, j, i) <= best + eps {
-                mark(l as usize, j, i, &mut todo);
+                todo.push(Reverse((g_at(l as usize, j, i) - best, l as usize, j, i)));
             }
         }
-        while let Some((l, j, i)) = todo.pop() {
+        while let Some(Reverse((lost, l, j, i))) = todo.pop() {
+            let row = &mut only.entry((l, j as usize >> TILE, i as usize >> TILE)).or_insert([0; 32])[j as usize & low];
+            if *row >> (i as usize & low) & 1 != 0 {
+                continue;
+            }
+            *row |= 1 << (i as usize & low);
             let s = slot[(j as usize >> TILE) * tw + (i as usize >> TILE)] as usize;
             let (y, x) = (j as usize & low, i as usize & low);
             let c = &cells[s * nl + l];
-            let most = c.g[y][x] + eps;
+            let (here, most) = (c.g[y][x], c.g[y][x] + eps - lost);
             let k = c.cost[y][x];
             if k < INF {
                 for (dj, di) in [(0i64, 1i64), (0, -1), (1, 0), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
                     let k = if dj != 0 && di != 0 {
-                        k * SQ + c.wall[(y as i64 + 1 + dj) as usize][x + 1] + c.wall[y + 1][(x as i64 + 1 + di) as usize]
+                        slanted(k).max(c.wall[(y as i64 + 1 + dj) as usize][x + 1]).max(c.wall[y + 1][(x as i64 + 1 + di) as usize])
                     } else {
                         k
                     };
-                    if g_at(l, j + dj, i + di) + k <= most {
-                        mark(l, j + dj, i + di, &mut todo);
+                    let g = g_at(l, j + dj, i + di) + k;
+                    if g <= most {
+                        todo.push(Reverse((lost + g.saturating_sub(here), l, j + dj, i + di)));
                     }
                 }
             }
             let via = places[s].via[y][x];
-            if via < INF && c.wall[y + 1][x + 1] == 0.0 {
+            if via < INF && c.wall[y + 1][x + 1] == 0 {
                 for o in (0..nl).filter(|&o| o != l && open[o]) {
-                    if cells[s * nl + o].g[y][x] + via <= most {
-                        mark(o, j, i, &mut todo);
+                    let g = cells[s * nl + o].g[y][x] + via;
+                    if g <= most {
+                        todo.push(Reverse((lost + g.saturating_sub(here), o, j, i)));
                     }
                 }
             }
         }
-        Ok(Some(only))
+        Ok(Some(Some(only)))
     })
 }
 /// own[layer * N + cell]: 0 free, a net's id (its copper: free to that net alone), -1 blocked. vown[cell]: the same
