@@ -23,6 +23,7 @@ mod lane_search;
 mod placement_kernels;
 mod pair_search;
 mod plan_search;
+mod plan_sweep;
 mod cage;
 mod lattice_route;
 mod ends_kernels;
