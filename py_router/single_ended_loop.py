@@ -646,7 +646,11 @@ def route_single_ended_nets(
             _why = None
             if _copper_conflicts(pcb_data, config, {net_id}, _plan_res['new_segments'], _plan_res['new_vias'],
                                  tol=KICAD_DRC_EPSILON_MM):
-                _why = 'its copper no longer clears the board'
+                from rip_restore import conflict_owner_ids
+                _foes = sorted(conflict_owner_ids(pcb_data, config, {net_id}, _plan_res['new_segments'],
+                                                  _plan_res['new_vias']))
+                _why = ('its copper no longer clears the board ('
+                        + ', '.join(pcb_data.nets[_f].name if _f in pcb_data.nets else str(_f) for _f in _foes) + ')')
             else:
                 from check_connected import check_net_connectivity as _cnc
                 _joined = _cnc(net_id,

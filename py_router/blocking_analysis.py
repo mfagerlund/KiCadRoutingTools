@@ -23,7 +23,7 @@ Usage:
 from __future__ import annotations
 
 from typing import List, Tuple, Dict, Set, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -294,6 +294,13 @@ def analyze_frontier_blocking(
         return []
 
     exclude_net_ids = exclude_net_ids or set()
+    if getattr(config, 'per_net_floor', False):
+        # The net searched is among those excluded: a wide one met every
+        # blocker at its own class (pair_floor), so attribute at that.
+        own = max([config.net_clearance_floor]
+                  + [config.net_clearances.get(n, 0.0) for n in exclude_net_ids])
+        if own > config.net_clearance_floor:
+            config = replace(config, net_clearance_floor=own)
     blocked_arr = np.asarray(list(blocked_cells), dtype=np.int64)
     blocked_keys = np.unique(_pack_cells(blocked_arr[:, :2], blocked_arr[:, 2]))
 
@@ -344,6 +351,8 @@ def analyze_frontier_blocking(
         # extra_clearance since it affects expansion radius. Cached as frozensets
         # for O(1) membership (the values are private to this intersection).
         cache_key = (net_id, extra_clearance)
+        if getattr(config, 'per_net_floor', False):
+            cache_key += (config.net_clearance_floor,)
         cached = local_cache.get(cache_key)
         if cached is None:
             if segs_by_net is None:

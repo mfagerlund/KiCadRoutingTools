@@ -10,6 +10,7 @@ from collections import OrderedDict
 from typing import List, Set, Dict, Optional, Tuple, TYPE_CHECKING
 import contextlib
 import math
+import pair_floor
 import numpy as np
 from routing_config import GridCoord, GridRouteConfig
 from obstacle_map import (
@@ -623,6 +624,7 @@ def build_single_ended_obstacles(
     # Add through-hole pads as free via positions (zero-cost layer change)
     _add_free_via_positions(obstacles, pcb_data, [net_id], config)
 
+    pair_floor.add(obstacles, pcb_data, config, net_id)   # this net's map: no undo
     return obstacles, all_stubs
 
 
@@ -725,6 +727,7 @@ def build_incremental_obstacles(
     # Add through-hole pads as free via positions (zero-cost layer change)
     _add_free_via_positions(obstacles, pcb_data, [net_id], config)
 
+    pair_floor.add(obstacles, pcb_data, config, net_id)   # this net's map: no undo
     return obstacles, all_stubs
 
 
@@ -977,6 +980,10 @@ def prepare_obstacles_inplace(
     if len(_fv_cells):
         _lift_record(_FREE_VIA_SPAN, working_obstacles, net_id, _fv_cells)
 
+    _own = pair_floor.add(working_obstacles, pcb_data, config, net_id)
+    if _own is not None:
+        _lift_record(_OWN_CLASS_OVERLAY, working_obstacles, net_id, _own)
+
     return all_stubs, same_net_via_arr
 
 
@@ -1007,6 +1014,9 @@ _SAME_NET_RUNG_MIRROR: Dict[tuple, tuple] = {}
 #: net (its non-span layers), removed by the matching restore. Same lifetime,
 #: keying and pin as _TIE_LIFTED.
 _FREE_VIA_SPAN: Dict[tuple, tuple] = {}
+#: A wide-class net's own requirement merged in by prepare (pair_floor.add),
+#: taken out by the matching restore. Same lifetime, keying and pin.
+_OWN_CLASS_OVERLAY: Dict[tuple, tuple] = {}
 
 
 def _lift_record(registry, obstacles, net_id, rows):
@@ -1045,6 +1055,10 @@ def restore_obstacles_inplace(
     working_obstacles.clear_cross_layer_tracks()
     working_obstacles.clear_free_vias()
     working_obstacles.clear_allowed_cells()
+
+    _own = _lift_take(_OWN_CLASS_OVERLAY, working_obstacles, net_id)
+    if _own is not None:
+        pair_floor.remove(working_obstacles, _own)
 
     # Remove same-net via clearance cells
     if len(same_net_via_cells) > 0:

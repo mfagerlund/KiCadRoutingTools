@@ -68,12 +68,23 @@ def _conflict_sweep(pcb_data: PCBData, config: GridRouteConfig,
     clr_of = (config.obstacle_clearance
               if hasattr(config, 'obstacle_clearance') else lambda n: config.clearance)
 
+    # Under `--escalation board` a verdict on two nets takes what those two need:
+    # clr_of is floored at the widest class routed in the call, and one wide pair
+    # refused every planned route laid at the board's own spacing.
+    from fab_tiers import get_escalation_policy
+    import os
+    pair_exact = (get_escalation_policy()[0] == 'board'
+                  and hasattr(config, 'pair_clearance') and os.environ.get('KRT_PAIR_VERDICT') == '1')
+
     def _pair_clr(a_net, b_net, layer=None):
         # KiCad pairwise max of the two nets' resolutions; #498: a .kicad_dru
         # rule for the layer the coppers meet on replaces that (stack max for
         # via-via, where they meet on every layer).
         # #1491: each net's stamp orders its class/type-scoped rule against
         # the layer rule by file position, as the router stamped it.
+        if pair_exact:
+            return config.pair_clearance(a_net, b_net, layer,
+                                         kind='stack' if layer is None else 'layer')
         v = max(clr_of(a_net), clr_of(b_net))
         if layer is not None and hasattr(config, 'layer_clearance'):
             return max(config.layer_clearance(layer, v, a_net),
@@ -91,6 +102,8 @@ def _conflict_sweep(pcb_data: PCBData, config: GridRouteConfig,
         # OVER-approximation, because that is the map the copper being
         # restored was routed against. Substituting the exact resolver here
         # would price a restore BELOW what the router stamped for it.
+        if pair_exact:
+            return config.pair_clearance(a_net, b_net, layer, kind='track')
         v = _pair_clr(a_net, b_net, layer)
         if hasattr(config, 'track_obstacle_clearance'):
             v = max(config.track_obstacle_clearance(a_net, v),

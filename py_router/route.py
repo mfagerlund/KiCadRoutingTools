@@ -6559,6 +6559,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     install_track_clearances(config, track_clearances, input_file, pcb_data,
                              routed_net_ids=base_map_exclusions,
                              scoped_rules=scoped_clearance_rules)
+    import pair_floor
+    if os.environ.get('KRT_PAIR_MAPS') == '1':
+        pair_floor.install(config, pcb_data, base_map_exclusions, net_clearances)
     # #1260: a pour island of a zone net outside this run that no routed net
     # has a terminal inside can only be CUT by this run (nothing here repairs
     # it), so it is an obstacle on every map built from this config. Scope is
@@ -6666,6 +6669,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     base_obstacles = build_base_obstacle_map(
         _obs_pcb, config, base_map_exclusions,
         net_clearances=net_clearances,
+        _clearance_floor=(config.net_clearance_floor if config.per_net_floor else None),
         # #422: base holds only permanent copper/geometry (target + rippable
         # nets live in the per-net caches on a CLONE); stamp it straight into
         # the static keep-out bitmap so the working clone carries it as bits.
