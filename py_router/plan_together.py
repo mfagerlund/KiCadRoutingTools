@@ -2066,103 +2066,7 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
     progress = loops(progress)
     tell = progress or (lambda i, n, _what: tick(i, n))
 
-    def batches(todo, most):
-        """THE ROUTES OF A ROUND, IN BATCHES FOUND AT ONCE (KICAD_PLAN_BATCH): in their order, each in the first batch that
-        has room and holds neither a route of its net nor one it shares ground with, -> [[route]]. Two that want the same
-        ground part because one of them moves first; two that do not find the same ways in either order, or meet and
-        part a round later"""
-        def meet(cells, at, s, o):
-            a, b, m = s['box'], o['box'], kw + kv
-            return not (b[0] > a[2] + m or a[0] > b[2] + m or b[1] > a[3] + m or a[1] > b[3] + m) and (
-                among(cells, o['stamp']).any() or any(among(at, o[k]).any() for k in ('vstamp', 'tn', 'vstamp_s', 'tn_s')))
-        out = []
-        for s in todo:
-            on = shared(s) if s['path'] else ()
-            cells = np.asarray([u for u in on if not isinstance(u, tuple)], dtype=np.int64)
-            at = np.asarray([u[1] for u in on if isinstance(u, tuple)], dtype=np.int64)
-            for b in out:
-                if len(b) < most and not any(o['nid'] == s['nid'] or on and o['path'] and meet(cells, at, s, o) for o in b):
-                    b.append(s)
-                    break
-            else:
-                out.append([s])
-        return out
-
-    def found_at_once(batch, pf, it, team):
-        """the routes of `batch` found, each on the ground as it stands before any of them moves, and then laid in their
-        order: the same ways whoever finds them (par.Team), and however many do"""
-        def leave(s):
-            stamp(s, -1)
-            if s['nid'] in lane_of:
-                lane(lane_of[s['nid']], -1)
-
-        def work(i):
-            s = batch[i]
-            nid = s['nid']
-            # (all a search may change of the route and its net's, to be put back)
-            was, shut, boxed = dict(s), {k for k in no_way if k[0] == nid}, nid in boxed_in
-            opens = pad_vias.get(nid)
-            its_v = [(u, VOWN_LIST[u], VOWN_RUN[u]) for u in opens or ()]
-            hold = clear_legs(s) if it and s['path'] and len(s['tparts']) > 1 else ()
-            leave(s)
-            s['path'] = search(s, pf, hold=hold)
-            far = not s['path'] and farther(s)
-            if far:
-                s['path'] = search(s, pf)
-            out = ({k: s[k] for k in ('path', 'full', 'tiny', 'small', 'kin_vias') if k in s}, far,
-                   {k for k in no_way if k[0] == nid}, nid in boxed_in, bool(opens) and nid not in pad_vias)
-            s.clear()
-            s.update(was)
-            no_way.difference_update(out[2])
-            no_way.update(shut)
-            (boxed_in.add if boxed else boxed_in.discard)(nid)
-            if out[4]:
-                pad_vias[nid] = opens
-                for u, a, b in its_v:
-                    VOWN_LIST[u], VOWN_RUN[u] = a, b
-            if s['path']:
-                disturbed(s, s['ground'])
-                if s.get('room') is not None:
-                    hold_room(s['room'], +1)
-                for key, arr in (('stamp', REACH), ('vstamp', VNEAR), ('tn', TNEAR), ('vstamp_s', VNEAR_S), ('tn_s', TNEAR_S)):
-                    arr[s[key]] += 1
-                lift(s, +1)
-            if nid in lane_of:
-                lane(lane_of[nid], +1)
-            return out
-        for s, (new, far, shut, boxed, opened) in zip(batch, team.share(len(batch), work)):
-            nid = s['nid']
-            leave(s)
-            if far:
-                farther(s)
-            s.pop('small', None)
-            s.update(new)
-            no_way.difference_update([k for k in no_way if k[0] == nid])
-            no_way.update(shut)
-            (boxed_in.add if boxed else boxed_in.discard)(nid)
-            if opened:
-                for u in pad_vias.pop(nid):
-                    VOWN_LIST[u] = VOWN_RUN[u] = nid
-            if nid in lane_of:
-                lane(lane_of[nid], +1)
-            if s['path']:
-                stamp(s, +1)
-
     def negotiate(first, floor=None):
-        """`negotiate_`, its routes found a batch at a time by every core where KICAD_PLAN_BATCH asks for that"""
-        nonlocal watch
-        most = env_knobs.PLAN_BATCH if fast is not None and cores.wanted() else 0
-        if most < 1:
-            return negotiate_(first, floor)
-        team = cores.team(most)
-        try:
-            if team.rank:
-                watch = None
-            negotiate_(first, floor, team, most)
-        finally:
-            team.close()
-
-    def negotiate_(first, floor=None, team=None, most=0):
         """the rounds: the routes `first` found, then each route on shared ground found again, a round at a time.
         `floor`: the routes the pass before left on shared ground -- a later pass is held to STALL_LATE rounds with no
         fewer than that. Measured on a board whose routes could not all be settled: each of three later passes ran
@@ -2189,12 +2093,7 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
                 # in the pass after -- the routes still sharing then are left to the router, as at the last round)
                 break
             rep['rounds'] += 1
-            n_b = 0
-            for b_ in batches(todo, most) if team is not None else ():
-                tell(n_b + 1, len(todo), f"Planning the nets together, round {rep['rounds']}")
-                found_at_once(b_, pf, it, team)
-                n_b += len(b_)
-            for k, s in enumerate(todo if team is None else ()):
+            for k, s in enumerate(todo):
                 tell(k + 1, len(todo), f"Planning the nets together, round {rep['rounds']}")
                 hold = clear_legs(s) if it and s['path'] and len(s['tparts']) > 1 else ()
                 stamp(s, -1)
@@ -3407,7 +3306,7 @@ def plan_run(pcb_data, config, net_ids, net_clearances=None, tap_ids=(), progres
     small, small_ = plan_small(pcb_data, config, ids + sorted(taps), ncl) if not env_knobs.PLAN_ONLY else (None, None)
     found = {} if env_knobs.PLAN_ONLY else None
     routes, rep = plan_routes(pcb_data, config, ids, base, rounds=env_knobs.PLAN_ROUNDS or ROUNDS, dbg=found,
-                              log=print if config.verbose or env_knobs.STAGE_CLOCK else None, taps=taps,
+                              log=print if config.verbose else None, taps=taps,
                               cut=cut_judge(pcb_data, config, taps) if taps else None,
                               tap_pads=_named_pads() if taps else (),
                               joins=short_joins(pcb_data, config, {nid for _n, nid in net_ids} - set(ids) - poured),
