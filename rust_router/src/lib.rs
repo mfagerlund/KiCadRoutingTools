@@ -23,6 +23,7 @@ mod lane_search;
 mod placement_kernels;
 mod pair_search;
 mod plan_search;
+mod shove_search;
 mod cage;
 mod lattice_route;
 mod ends_kernels;
@@ -174,6 +175,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(placement_kernels::overlap_sum, m)?)?;
     m.add_function(wrap_pyfunction!(pair_search::pair_search, m)?)?;
     m.add_function(wrap_pyfunction!(plan_search::plan_search, m)?)?;
+    m.add_function(wrap_pyfunction!(shove_search::shove_search, m)?)?;
     m.add_function(wrap_pyfunction!(cage::cage_test, m)?)?;
     m.add_function(wrap_pyfunction!(cage::far_cage_test, m)?)?;
     m.add_function(wrap_pyfunction!(lattice_route::lattice_route, m)?)?;

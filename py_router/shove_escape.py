@@ -888,8 +888,8 @@ def _find_path(bd, net, src, dst, box, walls, pour=False, at=None):
     `pour`, to a new via on the net's pour) as [('t', layer, [(x, y), ...]),
     ('v', x, y), ...], or None. The raster runs through the centre of the pad
     `at` (default: the first of `src`)."""
-    from scipy.sparse import csr_matrix
-    from scipy.sparse.csgraph import dijkstra
+    import rust_alloc  # noqa: F401  (before grid_router loads, #419)
+    from grid_router import shove_search
     nl = len(bd.layers)
     side = max(box[2] - box[0], box[3] - box[1])
     step = STEP_FINE if side <= FINE_WINDOW else STEP
@@ -915,59 +915,18 @@ def _find_path(bd, net, src, dst, box, walls, pour=False, at=None):
     if not A.any() or not (Bm.any() or land.any()):
         return None
     n = win.ny * win.nx
-    idx = np.arange(n, dtype=np.int32).reshape(win.ny, win.nx)
-    rows, cols, vals = [], [], []
-
-    def link(u, v, w):
-        ok = np.isfinite(w)
-        rows.append(u[ok].astype(np.int32))
-        cols.append(v[ok].astype(np.int32))
-        vals.append(w[ok].astype(np.float32))
-    r2 = math.sqrt(2.0)
-    for l in range(nl):
-        t = T[l]
-        o = l * n
-        link(idx[:, :-1] + o, idx[:, 1:] + o,
-             (t[:, :-1] + t[:, 1:]) * (step / 2))
-        link(idx[:-1] + o, idx[1:] + o, (t[:-1] + t[1:]) * (step / 2))
-        link(idx[:-1, :-1] + o, idx[1:, 1:] + o,
-             (t[:-1, :-1] + t[1:, 1:]) * (step * r2 / 2) + 1e-5)
-        link(idx[:-1, 1:] + o, idx[1:, :-1] + o,
-             (t[:-1, 1:] + t[1:, :-1]) * (step * r2 / 2) + 1e-5)
-        w = np.where(np.isfinite(t), V / 2, np.inf)
-        link(idx + o, idx + nl * n, w)
-    S, D = (nl + 1) * n, (nl + 1) * n + 1
-    for m, node in ((A, S), (Bm, D)):
-        f = np.nonzero(m.ravel())[0]
-        rows.append(np.full(len(f), node, np.int32))
-        cols.append(f.astype(np.int32))
-        vals.append(np.full(len(f), 1e-4, np.float32))
-    f = np.nonzero(land.ravel())[0]
-    rows.append(np.full(len(f), D, np.int32))
-    cols.append((f + nl * n).astype(np.int32))
-    vals.append(V.ravel()[f] / 2 + 1e-4)
-    rows, cols, vals = map(np.concatenate, (rows, cols, vals))
     asked = {}                    # steps the exact check was asked about
+    refused = set()
     for turn in range(MAX_REFUSED + 1):
-        G = csr_matrix((vals, (rows, cols)), shape=(D + 1, D + 1))
-        dist, pred = dijkstra(G, directed=False, indices=S,
-                              return_predecessors=True)
-        if not np.isfinite(dist[D]):
+        nodes = shove_search(T, V, A, Bm, land, step, list(refused))
+        if nodes is None:
             return None
-        nodes, k = [], int(pred[D])
-        while k != S and k >= 0:
-            nodes.append(k)
-            k = int(pred[k])
-        nodes.reverse()
         bad = _refused(bd, net, win, nodes, asked)
         if not bad:
             break
         if turn == MAX_REFUSED:
             return None
-        lo, hi = np.minimum(rows, cols), np.maximum(rows, cols)
-        keep = ~np.isin(lo.astype(np.int64) * (D + 1) + hi,
-                        [u * (D + 1) + v for u, v in bad])
-        rows, cols, vals = rows[keep], cols[keep], vals[keep]
+        refused |= bad
     out, run, layer = [], [], None
     for k in nodes:
         l, rest = divmod(k, n)
