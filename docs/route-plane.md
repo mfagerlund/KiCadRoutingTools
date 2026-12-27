@@ -633,7 +633,8 @@ The plane generation code is organized into several modules:
 | `route_planes.py` | Main CLI and orchestration - loads PCB, pours each net's zone, places thermal arrays and stitching, splits shared layers, and writes output |
 | `plane_io.py` | I/O utilities - zone extraction, PCB file reading/writing, net ID resolution |
 | `plane_obstacle_builder.py` | Obstacle map construction - builds grid-based maps for via placement and routing; pad classification |
-| `plane_fill_model.py` | Zone fill model with KiCad's filler semantics (clearance; the hole clearance from every foreign drill -- the board's `min_hole_clearance`, else pcbnew's factory 0.25 -- with an NPTH's hole kept the hole clearance alone; the minimum-width opening, its deflated fill sampled exactly at half-cell points, so a channel under `min_thickness` never joins; a piece of that deflated fill under one `min_thickness` across along both axes poured nothing, as in KiCad (#2272), but beside a pour the zone gives way to; island removal; clipped to the board outline and kept the edge clearance alone from every Edge.Cuts item -- the board's `min_copper_edge_clearance`, replaced by a `.kicad_dru` `edge_clearance` rule that binds the zone on that layer, never the zone's or its class's clearance, as KiCad 10's filler does (#1643)); gates stitching sites and fanout pour-direct, and is the zone credit of the connectivity grader, the oracle and the plane repairs. In the grade a pad is on the pour wherever its copper meets the fill, a via or a track's end wherever its round does |
+| `plane_fill_model.py` | Zone fill model with KiCad's filler semantics (clearance; the hole clearance from every foreign drill -- the board's `min_hole_clearance`, else pcbnew's factory 0.25 -- with an NPTH's hole kept the hole clearance alone; the minimum-width opening, its deflated fill sampled exactly at half-cell points, so a channel under `min_thickness` never joins; a piece of that deflated fill under one `min_thickness` across along both axes poured nothing, as in KiCad (#2272), but beside a pour the zone gives way to; island removal; clipped to the board outline and kept the edge clearance alone from every Edge.Cuts item -- the board's `min_copper_edge_clearance`, replaced by a `.kicad_dru` `edge_clearance` rule that binds the zone on that layer, never the zone's or its class's clearance, as KiCad 10's filler does (#1643)); gates stitching sites and fanout pour-direct, and is the zone credit of the connectivity grader, the oracle and the plane repairs. In the grade a pad is on the pour wherever its copper meets the fill, a via or a track's end wherever its round does. A pour of any size has a model: one of more than 30 million cells (274 x 274 mm at a 0.1 mm minimum width) is made and kept by tiles, the same cells (#2290) |
+| `tiled_raster.py` | A raster kept by tiles, for the fill model of a large pour: a tile of one value is that value, any other a bit or a few a cell; its connected pieces numbered as those of the whole raster |
 | `plane_lattice.py` | The plane's web through a BGA via lattice: the pour clearance that still threads it |
 | `plane_write_reconcile.py` | Keeps the write list and `pcb_data` in step when a pass removes copper (#508) |
 | `add_gnd_vias.py` | GND return via placement (`--add-gnd-vias`) |
@@ -791,7 +792,10 @@ at the loosest clearance that routes — there is no hard-coded "fine clearance"
 (issue #226). The clearance it actually used is recorded into the output
 `.kicad_pro` DRC floor and `JSON_SUMMARY` (`min_clearance_used`) so `check_drc`
 grades the board at it. Obstacle maps for each retry are built on a small window
-around the pad, so fine grids stay cheap on large boards. Per-pad outcomes are printed, and pads that still fail are listed in
+around the pad, so fine grids stay cheap on large boards. A queued pad that an
+earlier tap of the same pass already joined to the plane (through copper the
+two pads share, such as a locked track) is skipped rather than tapped again.
+Per-pad outcomes are printed, and pads that still fail are listed in
 the summary. Use `--no-repair-pads` to only reconnect zone islands.
 
 The standalone script then grades the plane nets on the board it wrote (after

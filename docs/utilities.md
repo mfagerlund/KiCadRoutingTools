@@ -1181,6 +1181,12 @@ always says whether the cross-check ran, agreed, changed something, or could
 not run (no `kicad-cli`, a DRC timeout), so a silent clean pass is never
 ambiguous. `KICAD_NO_GRADE_RECONCILE=1` disables it.
 
+**A pour the check cannot model joins nothing.** What a pour joins is read off a
+model of its fill, whatever the size of the board (#2290). Should the model of one
+fail (the memory, an outline it cannot take), the pads that hang on that pour alone
+are listed as `NOT JUDGED`, with the reason, and the net is an issue; where the
+cross-check runs, KiCad's answer replaces it.
+
 Exit 0 when every checked net is connected, 1 when any issue is found, 2 when
 `--nets` / `--component` matched no net at all (nothing was graded).
 
@@ -2716,7 +2722,8 @@ Options:
                       secondary edge but far from the primary edge are reassigned to the
                       secondary direction for more even distribution
   --check-for-previous  Skip pads that already have fanouts (also avoids occupied channels)
-  --no-inner-top-layer  Prevent inner pads from using F.Cu (automatic when the gap
+  --no-inner-top-layer  Prevent inner pads from using F.Cu, and with them the
+                      differential pairs they belong to (automatic when the gap
                       between balls cannot hold the track at clearance, #1518)
   --same-net-pad-clearance MM  > 0 forbids via-in-pad entirely (under-pad escapes
                       and plane drops run dog-bone; a ball with no legal off-pad
@@ -2787,7 +2794,11 @@ holds for the copper the fab-floor rescue lays below `--clearance` too: a
 class between the two is graded there, and a ball that cannot meet its class
 is reported unescaped rather than shipped below it (#1567). A plane drop's
 fab-floor retry likewise stops at its net's class (or `.kicad_dru` rule), and
-a drop that cannot meet it is left for the plane tap. The
+a drop that cannot meet it is left for the plane tap. A `.kicad_dru`
+`track_width` rule holds the widths the same way: a net held above
+`--track-width` is left to the route step (#2084), a plane drop is drawn at the
+width the rule asks on the part's layer, and no retry at the fab floor goes
+below a rule (#2288). The
 output project keeps the classes, or caps each at `min(class, ceiling)` under
 `--clearance-ceiling` -- in a chain pass the ceiling, as on the route steps.
 
@@ -3505,7 +3516,10 @@ joins lacking at the same of both (a net in three pieces lacks two), so a
 pass that closes nets at the cost of new violations is kept and its grade says
 so. The first pass that is not kept ends the passes at its sizes, and a tie keeps
 the earlier board. After one of the last steps (7 to 13) a net that reads open and
-did not before is asked of KiCad's own fill as well, where there is a KiCad.
+did not before is asked of KiCad's own fill as well, where there is a KiCad. So is,
+at any pass, a net on a pour that `check_connected` could make no model of; with no
+KiCad to ask it counts as open, and the summary (`unjudged`, `{net: the pour, and
+why}`) and a line at the end say that nobody judged it.
 
 Two variables of the environment change the passes after a rung's first;
 each is off unless set, and with neither set the chain is as described above:

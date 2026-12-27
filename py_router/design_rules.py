@@ -56,10 +56,13 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field, replace
 from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+
+import rules_said
 
 __all__ = [
     'Constraint', 'RuleItem', 'Rule', 'DesignRules', 'Unsupported',
@@ -2065,10 +2068,9 @@ _WARNED_NETCLASS_PATTERNS: Set[str] = set()
 
 
 def warn_netclass_pattern(pattern: str) -> None:
-    """Print ``netclass_pattern_problem`` once per pattern per process."""
+    """Print ``netclass_pattern_problem`` once per pattern (`rules_said.once`)."""
     note = netclass_pattern_problem(pattern)
-    if note and pattern not in _WARNED_NETCLASS_PATTERNS:
-        _WARNED_NETCLASS_PATTERNS.add(pattern)
+    if note and rules_said.once(_WARNED_NETCLASS_PATTERNS, pattern):
         print(f"WARNING: {note}")
 
 
@@ -3031,6 +3033,46 @@ class DesignRules:
             row['smallest'] = round(row['smallest'], 4)
         return [rows[k] for k in sorted(rows)]
 
+    def track_width_grade(self, segments, pcb_data, board_path: Optional[str] = None
+                          ) -> List[dict]:
+        """The tracks of ``segments`` below the track_width minimum of the
+        custom rule that binds each, one row per (rule, net, layer): ``{rule,
+        net, layer, min, narrowest, tracks, length_mm}``, ``min`` KiCad's
+        value. Read where each track lies, so a rule area's or a courtyard's
+        later rule replaces a net's there as KiCad has it; a track below such
+        a rule itself is named by `area_clearance.width_shortfall_census`. A
+        Board Setup minimum is not graded: the writeback lowers it to the
+        run's tracks. [] when no rule has a track below it."""
+        sized = [r for r in self.rules if 'track_width' in r.constraints]
+        placed = {r.name for r in sized if r.courtyard_condition is not None
+                  or r.area_scoped_condition is not None}
+        if len(placed) == len({r.name for r in sized}):
+            return []
+        courtyards = (self.courtyard_index(pcb_data, board_path, kinds=('track_width',))
+                      if placed else None)
+        if any(r.area_scoped_condition is not None for r in sized):
+            self.area_index(pcb_data)
+        rows: Dict[Tuple[str, str, str], dict] = {}
+        for s in segments or ():
+            w = float(getattr(s, 'width', 0.0) or 0.0)
+            if not w or not getattr(s, 'net_id', 0) or getattr(s, 'graphic', False):
+                continue
+            c = self.resolve('track_width', self.track_item(s, courtyards), None, s.layer)
+            need = c.kicad_min if c.fab_bound else c.min
+            if c.min_rule is None or c.min_rule in placed or not need or w >= need - 1e-6:
+                continue
+            net = self.net_names.get(s.net_id, f'Net {s.net_id}')
+            row = rows.setdefault((c.min_rule, net, s.layer), {
+                'rule': c.min_rule, 'net': net, 'layer': s.layer, 'min': need,
+                'narrowest': w, 'tracks': 0, 'length_mm': 0.0})
+            row['tracks'] += 1
+            row['narrowest'] = min(row['narrowest'], w)
+            row['length_mm'] += math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
+        for row in rows.values():
+            row['narrowest'] = round(row['narrowest'], 4)
+            row['length_mm'] = round(row['length_mm'], 3)
+        return [rows[k] for k in sorted(rows)]
+
     def annular_grade(self, vias, board_floors=None,
                       courtyards: Optional['CourtyardIndex'] = None) -> List[dict]:
         """#1649: the vias of one step graded against each `annular_width`
@@ -3528,6 +3570,20 @@ def via_size_grade_lines(rows) -> List[str]:
     return out
 
 
+def track_width_grade_lines(rows) -> List[str]:
+    """The console lines of `DesignRules.track_width_grade`, one per rule."""
+    by_rule: Dict[Tuple[str, float], List[dict]] = {}
+    for r in rows or ():
+        by_rule.setdefault((r['rule'], r['min']), []).append(r)
+    return [f"track_width rule '{rule}' (min {need:g} mm): "
+            f"{sum(r['tracks'] for r in rs)} track(s) of this step, "
+            f"{sum(r['length_mm'] for r in rs):g} mm, down to "
+            f"{min(r['narrowest'] for r in rs):g} mm: "
+            + ', '.join(f"{r['net']} on {r['layer']}" for r in rs[:6])
+            + (' ...' if len(rs) > 6 else '')
+            for (rule, need), rs in sorted(by_rule.items())]
+
+
 def edge_rule_grade(pcb_data, segments, vias, board_path: Optional[str] = None) -> List[dict]:
     """#1678: the tracks and vias of one step graded against each `.kicad_dru`
     `edge_clearance` rule that sets their floor: one row per rule, ``{rule,
@@ -3588,6 +3644,52 @@ def edge_rule_grade_lines(rows) -> List[str]:
 _HOLD_SAID = set()
 
 
+def fanout_track_minimum(pcb_data, footprint, width, clearance: float, low: float) -> float:
+    """The width a fan-out's own ladder does not go below: the largest
+    track_width minimum, at most ``width``, a custom rule (the board's
+    .kicad_dru) sets for a net of ``footprint``'s pads on a copper layer (a net
+    held above ``width`` is not laid by the fan-out at all, `hold_fanout_nets`),
+    and the largest above ``low``, the narrowest a rung would draw, of a rule
+    region the pads stand in (area_clearance.part_rule_width_minimum). 0.0
+    without one; a board with no rules file is not read."""
+    if footprint is None:
+        return 0.0
+    from check_drc import board_design_rules
+    dr = board_design_rules(pcb_data)
+    if dr is None or not dr.rules:
+        return 0.0
+    out = 0.0
+    try:
+        for nid in {p.net_id for p in footprint.pads if p.net_id}:
+            for layer in getattr(pcb_data.board_info, 'copper_layers', None) or ():
+                c = dr.resolve('track_width', dr.item_for_net(nid, 'track', layer), None, layer)
+                v = c.kicad_min if c.fab_bound else c.min
+                if c.min_rule is not None and v and v <= width + 1e-9:
+                    out = max(out, float(v))
+    except Exception:                                           # noqa: BLE001
+        return 0.0
+    from area_clearance import part_rule_width_minimum
+    return max(out, part_rule_width_minimum(pcb_data, footprint, None, clearance, low) or 0.0)
+
+
+def ruled_drop_widths(pcb_data, footprint, width: float) -> Dict[int, float]:
+    """{net id: the width a fan-out draws the net's plane drops at} for each net
+    of ``footprint``'s pads a custom rule (the board's .kicad_dru) holds off
+    ``width``, the call's, on the part's own layer, where a drop lays its
+    tracks (GridRouteConfig.drawn_width). A ball at which that does not fit is
+    a failed drop, left to the plane step's tap. {} without such a rule."""
+    from check_drc import board_design_rules
+    from routing_config import GridRouteConfig
+    held = GridRouteConfig(layers=[footprint.layer])
+    held.rules = board_design_rules(pcb_data)
+    out = {}
+    for nid in {p.net_id for p in footprint.pads if p.net_id}:
+        w = held.drawn_width(nid, footprint.layer, width)
+        if abs(w - width) > 1e-9:
+            out[nid] = w
+    return out
+
+
 def hold_fanout_nets(pcb_data, footprint, net_filter, width, tool='fanout'):
     """A fanout draws every escape at one ``width``: the fan-out's net filter
     ``net_filter`` with each net of ``footprint``'s pads left out whose custom
@@ -3628,9 +3730,8 @@ def hold_fanout_nets(pcb_data, footprint, net_filter, width, tool='fanout'):
         by_rule.setdefault((r, v), []).append(n)
     for (r, v), nets in sorted(by_rule.items()):
         said = (tool, r, round(v, 4), round(width, 4), tuple(sorted(nets)))
-        if said in _HOLD_SAID:
+        if not rules_said.once(_HOLD_SAID, said):
             continue                  # (a rescue re-fans the part per net: said once)
-        _HOLD_SAID.add(said)
         print(f"  {tool}: .kicad_dru rule '{r}' (track_width min {v:g} mm) is above the "
               f"{width:g} mm this fanout draws: {len(nets)} net(s) left to the route step, "
               f"which joins them at their own width: {', '.join(sorted(nets)[:8])}"
@@ -3638,13 +3739,15 @@ def hold_fanout_nets(pcb_data, footprint, net_filter, width, tool='fanout'):
     return list(net_filter or ['*']) + ['!' + esc(n) for n in sorted(held)], held
 
 
-def held_open_rows(config, pcb_data, net_ids, echo: bool = True) -> List[dict]:
+def held_open_rows(config, pcb_data, net_ids, echo: bool = True,
+                   what: str = 'open net(s)') -> List[dict]:
     """The custom rules (the board's .kicad_dru) a step held its descents at,
     for the nets it left open (``net_ids``): one row per rule, ``{rule,
     kind, min, nets}`` -- a track_width minimum above the fab tier's
     narrowest track, a via_diameter / hole_size minimum above its smallest
-    via -- printed one line per set of open nets. A Board Setup minimum or a
-    net class is not a custom rule and is not named. [] without one."""
+    via -- printed one line per set of open nets (``what`` they are called).
+    A Board Setup minimum or a net class is not a custom rule and is not named.
+    [] without one."""
     rules = getattr(config, 'rules', None)
     if rules is None or not getattr(rules, 'rules', None) or not net_ids:
         return []
@@ -3680,7 +3783,7 @@ def held_open_rows(config, pcb_data, net_ids, echo: bool = True) -> List[dict]:
     for nets, said in (by_nets.items() if echo else ()):
         one = len(said) == 1
         print(f"  .kicad_dru rule{'' if one else 's'} {', '.join(said)} held: "
-              f"{len(nets)} open net(s) not taken below {'it' if one else 'them'}: "
+              f"{len(nets)} {what} not taken below {'it' if one else 'them'}: "
               + ', '.join(nets[:8]) + (' ...' if len(nets) > 8 else ''))
     return out
 
@@ -3689,7 +3792,8 @@ def disclose_step_rules(rules, pcb_data, results, board_path: Optional[str] = No
                         echo: bool = True) -> dict:
     """The rule grades of one routing step's own copper, printed per rule and
     returned as `JSON_SUMMARY.design_rules` keys: `annular_rules` (#1649),
-    `via_rules` (#1676), `edge_rules` (#1678), `hole_rules` (#1853) and
+    `via_rules` (#1676), `edge_rules` (#1678), `hole_rules` (#1853),
+    `width_rules` (the tracks below a track_width minimum) and
     `board_setup_vias` (#1775,
     the vias below a Board Setup minimum the writeback will not lower). A rule broken by a descent is
     named here whatever the policy that allowed the descent. A disclosure only:
@@ -3713,8 +3817,12 @@ def disclose_step_rules(rules, pcb_data, results, board_path: Optional[str] = No
     hg = hole_rule_step_grade(pcb_data, rules, segs, vias)     # #1853
     if hg:
         out['hole_rules'] = hg
+    wg = rules.track_width_grade(segs, pcb_data, board_path or rules.source or None)
+    if wg:
+        out['width_rules'] = wg
     for line in (annular_grade_lines(ag) + via_size_grade_lines(vg)
                  + edge_rule_grade_lines(eg) + hole_rule_grade_lines(hg)
+                 + track_width_grade_lines(wg)
                  if echo else ()):
         print(f"  {line}")
     bs = disclose_board_setup_vias(pcb_data, vias, board_path or rules.source or None, rules,
@@ -4537,16 +4645,13 @@ def hold_board_hole_rule(rules, pcb_data, board_path=None) -> None:
 
 
 def install_design_rules(config, input_file, pcb_data=None, *, fab_floor=None,
-                         cli=None, board=None, net_keepouts=False, honour_areas=False):
+                         cli=None, board=None, net_keepouts=False):
     """Build the board's DesignRules and attach it as ``config.rules``. The
     .kicad_dru / .kicad_pro are discovered beside ``input_file`` (else
     ``pcb_data.source_path``), the same way install_layer_clearances does.
-    Prints the unsupported-rule report once per (board, rules). Never raises
-    into the engine: a failure leaves ``config.rules`` at None with a note.
-    ``honour_areas``: the caller holds the rule regions without stamping the
-    net-filtered keep-outs (the QFN lattice, which floors its one clearance
-    and width at them), so the report names the area rules as the route
-    steps do (`area_clearance.mark_honoured`). It changes the report only."""
+    Reports what the step holds of them and what it does not, where the report
+    is this read's to make (`say_rules`, `rules_said`). Never raises into the
+    engine: a failure leaves ``config.rules`` at None with a note."""
     try:
         path = input_file or getattr(pcb_data, 'source_path', '') or ''
         if board is not None:
@@ -4598,7 +4703,7 @@ def install_design_rules(config, input_file, pcb_data=None, *, fab_floor=None,
                 config.edge_floors, pcb_data)
         except Exception as e:                                 # noqa: BLE001
             rules.notes.append(f"per-net edge bands not derived ({e})")
-    if (net_keepouts or honour_areas) and pcb_data is not None:
+    if net_keepouts and pcb_data is not None:
         # #1843: and the clearance rules scoped by a rule area
         from area_clearance import mark_honoured
         mark_honoured(rules, pcb_data, config)
@@ -4626,29 +4731,52 @@ def install_design_rules(config, input_file, pcb_data=None, *, fab_floor=None,
     except Exception as e:                                     # noqa: BLE001
         print(f"  ERROR: hole_clearance rules not installed ({e}); this run routes "
               f"WITHOUT them")
-    key = (os.path.abspath(rules.source) if rules.source else '',
-           tuple((r.name, r.unsupported, r.honoured, r.router_unhonoured)
-                 for r in rules.rules))
-    if key not in _ANNOUNCED:
-        _ANNOUNCED.add(key)
-        for line in rules.report_lines():
-            print(f"  {line}")
-        guard_unmodelled_rules(rules)
+    say_rules(rules)
     return rules
 
 
-def guard_unmodelled_rules(rules: 'DesignRules') -> List[str]:
+def say_rules(rules: 'DesignRules', met: Iterable[str] = ()) -> None:
+    """A step's report on the board's rules and the rule guard with it, where
+    they are this read's to make (`rules_said`). The report is said once; the
+    guard refuses each time it is asked: a second step on the same board, in
+    the same process, is refused as the first was. ``met``: the kinds of rule
+    the step is there to meet, of which nothing is said."""
+    if not rules_said.speaks():
+        return
+    rules_said.spoken()
+    met = set(met)
+    for r in rules.rules if met else ():
+        r.unconsumed_kinds = [k for k in r.unconsumed_kinds if k not in met]
+    key = (os.path.abspath(rules.source) if rules.source else '',
+           tuple((r.name, r.unsupported, r.honoured, r.router_unhonoured)
+                 for r in rules.rules))
+    first = rules_said.once(_ANNOUNCED, key)
+    if first:
+        for line in rules.report_lines():
+            print(f"  {line}")
+    guard_unmodelled_rules(rules, say=first)
+
+
+def guard_unmodelled_rules(rules: 'DesignRules', say: bool = True) -> List[str]:
     """Print the rules this router does not model (`unmodelled_rules`) as a
-    warning; with KICAD_RULES_STRICT=1 refuse to route (SystemExit, which no
-    `except Exception` around a route step swallows)."""
+    warning (not again without ``say``); with KICAD_RULES_STRICT=1 refuse to
+    route (`refuse_strictly`)."""
     lines = rules.unmodelled_rules()
     risky = [l for l in lines if not l.endswith('no DRC risk]')]
-    if lines:
+    if lines and say:
         print(f"  RULE GUARD: {len(lines)} rule(s) KiCad grades that the router "
               f"does not model ({len(risky)} can add DRC errors):")
         for line in lines:
             print(f"    {line}")
+    refuse_strictly(risky)
+    return lines
+
+
+def refuse_strictly(risky: Sequence[str]) -> None:
+    """With KICAD_RULES_STRICT=1, end a step that does not hold the rules
+    ``risky`` names, one line each: SystemExit, which no `except Exception`
+    around a step swallows. The step that speaks for a run asks this
+    (`rules_said`), never an engine it calls."""
     if risky and os.environ.get('KICAD_RULES_STRICT', '') not in ('', '0'):
         raise SystemExit(f"RULE GUARD (KICAD_RULES_STRICT): {len(risky)} unmodelled "
                          f"rule(s); first: {risky[0]}")
-    return lines

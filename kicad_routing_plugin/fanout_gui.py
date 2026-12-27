@@ -1074,9 +1074,10 @@ class BGAOptionsPanel(wx.ScrolledWindow):
         options_sizer.Add(self.check_previous, 0, wx.ALL, 5)
 
         self.no_inner_top = wx.CheckBox(self, label="No inner pads on top layer")
-        self.no_inner_top.SetToolTip("Prevent inner pads from using F.Cu. Automatic "
-                                     "when the gap between balls cannot hold the "
-                                     "track at clearance (#1518)")
+        self.no_inner_top.SetToolTip("Prevent inner pads from using F.Cu, and with "
+                                     "them the differential pairs they belong to. "
+                                     "Automatic when the gap between balls cannot "
+                                     "hold the track at clearance (#1518)")
         options_sizer.Add(self.no_inner_top, 0, wx.LEFT | wx.BOTTOM, 5)
 
         esc_method_row = wx.BoxSizer(wx.HORIZONTAL)
@@ -1911,7 +1912,7 @@ class FanoutTab(wx.Panel):
                     'lattice_rungs': lattice_rungs}
         except RoutingCancelled:
             pass
-        except Exception as exc:                                # noqa: BLE001
+        except (Exception, SystemExit) as exc:                                # noqa: BLE001
             import traceback
             traceback.print_exc()
             self._operation_error = exc

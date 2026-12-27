@@ -2952,6 +2952,9 @@ def tap_nets(pcb, tap_ids, model_of=None, pieces=False):
             if f is None or not self.main:
                 return 0.0
             to = tuple(sorted({self.main, *more}))
+            if not isinstance(f.labels, np.ndarray):        # (a large pour's, kept by tiles)
+                from plane_fill_model import piece_distance
+                return piece_distance(f, c, to)
             if to not in self._far:
                 from scipy import ndimage
                 self._far[to] = ndimage.distance_transform_edt(~np.isin(f.labels, to)) * f.cell
@@ -2960,6 +2963,8 @@ def tap_nets(pcb, tap_ids, model_of=None, pieces=False):
 
         def contains_xy(self, xs, ys):
             xs, ys = np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
+            if self.fill is None:       # (no model of its fill: where it lies nobody knows, so no via is taken for joined)
+                return np.zeros(len(xs), dtype=bool)
             ok = shapely.contains_xy(self.geom, xs, ys)
             if self.fill is not None and self.main:
                 f = self.fill

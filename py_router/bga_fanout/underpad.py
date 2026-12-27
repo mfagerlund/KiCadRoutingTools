@@ -45,6 +45,7 @@ from __future__ import annotations
 import heapq
 import math
 import os
+from array import array
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from typing import Dict, List, Optional, Set, Tuple
@@ -60,6 +61,7 @@ from check_drc import point_to_pad_distance as _pt_pad_d
 from check_drc import segment_pad_gap as _seg_pad_d
 from geometry_utils import segment_to_segment_distance
 from list_nets import fab_floors, fab_floor_ladder, fab_floor_min, warn_fab_escalation
+from net_queries import KICAD_DRC_EPSILON_MM
 
 #: Every via this engine drills is a THROUGH via: the writer gives it no type
 #: word, so KiCad loads it as one whatever its `(layers ...)` pair says. The
@@ -196,13 +198,15 @@ class _Occ:
         # length per span); ny is the longest span any column can need.
         self._ones = b'\x01' * self.ny
         self._disk_memo = {}       # #864: see disk_cells
-        # Copper only SOME nets may enter (#1682): a filled graphic, and a
-        # fanned net's own graphic. `grid` cannot hold it, being net-blind and
-        # lifted by a ball's home, so it stands apart: one bytearray per layer
-        # (None until something is stamped), each cell an index into
-        # `owned_nets`, the nets that cell does not block. Index 1 blocks all.
+        # Copper only SOME nets may enter (#1682): a filled graphic, and what
+        # the nets being escaped have on the board already. `grid` cannot hold
+        # it, being net-blind and lifted by a ball's home, so it stands apart:
+        # one array per layer (None until something is stamped), each cell an
+        # index into `owned_nets`, the nets that cell does not block. Index 1
+        # blocks all. Two bytes a cell: a large array has hundreds of nets.
         self.owned = None
         self.owned_nets = [None, frozenset()]
+        self._owned_at = {frozenset(): 1}       # {nets: their index}
         # The cells the board's edges block (#1677), apart from `grid`: a
         # ball's home exemption lifts `grid`, and must not lift these past
         # the copper KiCad lets reach the edge (see edge_cell).
@@ -637,18 +641,19 @@ class _Occ:
         return self.grid[li][ix * self.ny + iy]
 
     def _owned_tag(self, owners):
-        if owners in self.owned_nets[1:]:
-            return self.owned_nets.index(owners, 1)
-        if len(self.owned_nets) >= 255:
-            return 1
-        self.owned_nets.append(owners)
-        return len(self.owned_nets) - 1
+        tag = self._owned_at.get(owners)
+        if tag is None:
+            if len(self.owned_nets) > 0xffff:
+                return 1
+            tag = self._owned_at[owners] = len(self.owned_nets)
+            self.owned_nets.append(owners)
+        return tag
 
     def stamp_owned(self, li, spans, owners):
         """Block `spans` on layer li for every net but `owners`. A cell two
         stamps share is open only to the nets both leave it open to."""
         if self.owned is None:
-            self.owned = [bytearray(self.nx * self.ny) for _ in range(self.nl)]
+            self.owned = [array('H', bytes(2 * self.nx * self.ny)) for _ in range(self.nl)]
         g = self.owned[li]
         tag = self._owned_tag(owners)
         ny = self.ny
@@ -1496,7 +1501,7 @@ def generate_underpad_escape(footprint: Footprint,
             carve_disks.append((v.x, v.y, vkeep_v, None, v.net_id))
     layer_set = set(layers)
     route_net_ids = {p.net_id for p in signal_pads}
-    _graphic_of_fanned = []
+    _of_the_call = []       # the copper already there of the nets this call escapes
     for s in pcb_data.segments:
         routed = s.layer in layer_set
         if not routed and not (s.layer or '').endswith('.Cu'):
@@ -1506,15 +1511,14 @@ def generate_underpad_escape(footprint: Footprint,
                 + clearance + _cx(s.net_id) + margin):
             continue
         if s.net_id in route_net_ids and only_pad_keys is None:
-            # our own future nets - don't preblock (fanned nets are NOT in this
-            # set, so their existing copper IS kept as obstacle). In an escape-
-            # priority extras pass (#129, only_pad_keys set) the set nets'
-            # existing copper is their PASS-1 primary escape -- real committed
-            # copper every extra (own net included) must route clear of.
-            # Its GRAPHICS stay (#1682): art is no future copper. They block
-            # the other nets, below, net-aware.
-            if getattr(s, 'graphic', False):
-                _graphic_of_fanned.append(s)
+            # A net this call escapes (a fanned net is NOT in this set: its
+            # copper is an obstacle to all): its own escape may meet what it
+            # has here, every other net's may not -- net-aware, below. In an
+            # escape-priority extras pass (#129, only_pad_keys set) the set
+            # nets' existing copper is their PASS-1 primary escape -- real
+            # committed copper every extra (own net included) must route clear
+            # of.
+            _of_the_call.append(s)
             continue
         if not routed:
             # A track on a copper layer this fanout does not route (an inner
@@ -1553,7 +1557,12 @@ def generate_underpad_escape(footprint: Footprint,
             for _i in range(len(_ring)):
                 occ.block_all_spans(occ._capsule_spans(
                     _ring[_i], _ring[(_i + 1) % len(_ring)], _ek), edge=True)
-    for _s in _graphic_of_fanned:
+    # What the nets of this call have here already, a track or art (#1682):
+    # held off every net but its own, by the grid on the layers routed and by
+    # the via-site checks on every layer. Left out as "our own future nets", a
+    # track of one ball's net was crossed by the other balls' escapes, and
+    # their vias stood in it.
+    for _s in _of_the_call:
         _li = layer_idx.get(_s.layer)
         exact_segs.append((_s.start_x, _s.start_y, _s.end_x, _s.end_y,
                            (_s.width or 0.0) / 2.0, _s.net_id, _li))
@@ -2692,6 +2701,26 @@ def generate_underpad_escape(footprint: Footprint,
         return all(_pt_seg_d(vx, vy, a[0], a[1], b[0], b[1]) >= need
                    for a, b in this_segs)
 
+    def _off_balls(L, segs, net_id):
+        """Does a pair's leg keep off every ball of another net, its partner's
+        included? It runs between the lattice's points, and seg_clear reads the
+        ones nearest to it, up to two thirds of a step aside: a leg turning in
+        behind its partner passed that ball 3 to 20 um inside the clearance
+        (#2287). Measured on the ball's copper, short where KiCad says so."""
+        half = track_width / 2.0 - KICAD_DRC_EPSILON_MM
+        for q in footprint.pads:
+            if q.net_id == net_id or q.pad_type == 'np_thru_hole' \
+                    or not (L == top_idx or (q.drill or 0) > 0):
+                continue
+            need = half + clearance + _pad_extra(q)
+            r = _pad_reach(q) + need
+            for a, b in segs:
+                if (min(a[0], b[0]) - r < q.global_x < max(a[0], b[0]) + r
+                        and min(a[1], b[1]) - r < q.global_y < max(a[1], b[1]) + r
+                        and _seg_pad_d(*a, *b, q) < need):
+                    return False
+        return True
+
     def try_coupled(pp, nn, candidates):
         """Escape one differential pair coupled, each leg converging at 45 degrees
         to +-half_sp about the pair centerline and running parallel in the escape
@@ -2760,8 +2789,9 @@ def generate_underpad_escape(footprint: Footprint,
                           my + Lc * ey + side * half_sp * ay)
                     pe = (mx + far * ex + side * half_sp * ax,
                           my + far * ey + side * half_sp * ay)
-                    if not (occ.seg_clear(L, p0, pc, exempt=eff(L))
-                            and occ.seg_clear(L, pc, pe, exempt=eff(L))):
+                    if not (occ.seg_clear(L, p0, pc, exempt=eff(L), net_id=pad.net_id)
+                            and occ.seg_clear(L, pc, pe, exempt=eff(L), net_id=pad.net_id)
+                            and _off_balls(L, ((p0, pc), (pc, pe)), pad.net_id)):
                         ok = False
                         break
                     if strict and (
@@ -2859,7 +2889,8 @@ def generate_underpad_escape(footprint: Footprint,
                 p_lead, p_trail = _via_spot(lead, use_via), _via_spot(trail, use_via)
 
                 def clears(segs, exempt, other, net_id):
-                    return (all(occ.seg_clear(L, a, b, exempt=exempt) for a, b in segs)
+                    return (all(occ.seg_clear(L, a, b, exempt=exempt, net_id=net_id) for a, b in segs)
+                            and _off_balls(L, segs, net_id)
                             and not (dogbone and use_via and not _partner_via_clear(segs, other))
                             and not (strict and any(occ.seg_soft_hits(L, a, b, net_id, exempt=exempt)
                                                     for a, b in segs)))
@@ -3212,7 +3243,7 @@ def generate_underpad_escape(footprint: Footprint,
                         < max(grid.pitch_x, grid.pitch_y) * 0.55:
                     lane_ex |= occ.disk_cells(p2.global_x, p2.global_y, pad_keep)
             if not occ.seg_clear(top_idx, (ax, ay), (bx, by),
-                                 exempt=pad_ex | via_ex | lane_ex):
+                                 exempt=pad_ex | via_ex | lane_ex, net_id=p.net_id):
                 return None
         return (vx, vy), pts
 
@@ -3740,7 +3771,7 @@ def generate_underpad_escape(footprint: Footprint,
                     if _pt_seg_d(p2.global_x, p2.global_y, a[0], a[1], b[0], b[1]) \
                             < max(grid.pitch_x, grid.pitch_y) * 0.55:
                         lane_ex |= occ.disk_cells(p2.global_x, p2.global_y, pad_keep)
-                if not occ.seg_clear(li, a, b, exempt=pad_ex | lane_ex):
+                if not occ.seg_clear(li, a, b, exempt=pad_ex | lane_ex, net_id=p.net_id):
                     if os.environ.get('EXACT_LANE_DEBUG'):
                         # the first blocked stretch along the leg
                         nn = max(2, int(math.hypot(b[0] - a[0], b[1] - a[1]) / (res * 2)) + 1)
@@ -4188,7 +4219,8 @@ def generate_underpad_escape(footprint: Footprint,
                                    for (px_, py_, half, _pd, pnid, has_cu, pad_, extra) in exact_pads)
                 if _sok:
                     _sok = occ.seg_clear(_sli, (_ax, _ay), (_bx, _by),
-                                         exempt=set(occ.disk_cells(_ax, _ay, home_r)) | set(occ.disk_cells(_bx, _by, home_r)))
+                                         exempt=set(occ.disk_cells(_ax, _ay, home_r)) | set(occ.disk_cells(_bx, _by, home_r)),
+                                         net_id=_sp.net_id)
                 if not _sok:
                     _back.append(_sp)
                     continue
