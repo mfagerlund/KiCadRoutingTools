@@ -667,7 +667,7 @@ def row16_weld(_tmp):
     def weld(segs, floor=0.0, block=lambda s: False):
         bd = types.SimpleNamespace(
             rules=sh.Rules(*[0.2] * 7, floor_of={1: floor}),
-            segs=list(segs), vias=[], layers=['F', 'B'],
+            segs=sh._Items(segs), vias=sh._Items(), layers=['F', 'B'],
             conflicts=lambda s: ['x'] if block(s) else [])
         sh._weld(bd, 1)
         return [(round(s.x1, 3), round(s.y1, 3), round(s.x2, 3),
@@ -696,10 +696,10 @@ def row16_weld(_tmp):
     check(got == [], f'no room, the board sets a minimum: none {got}')
     # every later weld of the net finds its own piece again: one is enough
     bd = types.SimpleNamespace(
-        rules=sh.Rules(*[0.2] * 7), vias=[], layers=['F', 'B'],
-        conflicts=lambda s: [], segs=[
+        rules=sh.Rules(*[0.2] * 7), vias=sh._Items(), layers=['F', 'B'],
+        conflicts=lambda s: [], segs=sh._Items([
             S(1, 0, 0, 0, 5, 0.2, 0, orig=old),
-            S(1, 0.08, 2, 3, 2, 0.2, 0, new=True)])
+            S(1, 0.08, 2, 3, 2, 0.2, 0, new=True)]))
     n = []
     for _ in range(6):
         sh._weld(bd, 1)
@@ -717,7 +717,7 @@ def row17_loose(_tmp):
 
     def left(pour=False, pads=(), locked=False):
         s = S(1, 0, 0, 1, 0, 0.2, 0, locked=locked)
-        bd = types.SimpleNamespace(segs=[s], vias=[])
+        bd = types.SimpleNamespace(segs=sh._Items([s]), vias=sh._Items())
         bd.groups = lambda _n: [dict(pour=pour, pads=list(pads),
                                      segs=list(bd.segs), vias=[])]
         return sh.drop_loose(bd, [1]), len(bd.segs)
@@ -848,7 +848,6 @@ def row22_groups(_tmp):
     """Board.groups gives the groups, in the order, a plain search finds."""
     print('22. connected groups')
     import random
-    import types
     import shove_escape as sh
     rnd = random.Random(1)
     sizes = set()
@@ -871,9 +870,11 @@ def row22_groups(_tmp):
                 edge += [j for j in left if j not in edge
                          and sh._touch(items[i], items[j])]
             want.append([id(items[i][1]) for i in sorted(group)])
-        bd = types.SimpleNamespace(segs=segs, vias=vias, pads=[], pours={})
+        bd = object.__new__(sh.Board)
+        bd.segs, bd.vias, bd.pads = segs, vias, []
+        bd.pours, bd.grouped = {}, {}
         got = [[id(o) for o in g['segs'] + g['vias']]
-               for g in sh.Board.groups(bd, 1)]
+               for g in bd.groups(1)]
         sizes.add(len(want))
         if got != want:
             check(False, f'{len(got)} groups, a plain search {len(want)}')

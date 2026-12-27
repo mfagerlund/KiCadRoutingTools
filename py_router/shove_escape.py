@@ -128,6 +128,104 @@ class Via:
         self.locked, self.orig, self.new = locked, orig, new
 
 
+class _Items(list):
+    """The tracks or the vias of a board, with where each lies and its net as
+    arrays, for the questions that go over all of them. The arrays follow what
+    is added and taken out; anything else has them worked out anew. (Where an
+    item lies and its net never change; its width does, so that is not in.)"""
+    _a = None                 # rows of x low, y low, x high, y high, net
+    _most = None              # the greatest width any of them has had
+
+    @staticmethod
+    def _widest(items):
+        return max((max(o.size, o.drill) if isinstance(o, Via) else o.w
+                    for o in items), default=0.0)
+
+    def most(self):
+        if self._most is None:
+            self._most = self._widest(self)
+        return self._most
+
+    def grown(self, item):
+        """`item` was made wider."""
+        if self._most is not None:
+            self._most = max(self._most, self._widest((item,)))
+
+    @staticmethod
+    def _rows(items):
+        return np.array([(o.x, o.y, o.x, o.y, o.net) if isinstance(o, Via) else
+                         (o.x1 if o.x1 < o.x2 else o.x2,
+                          o.y1 if o.y1 < o.y2 else o.y2,
+                          o.x2 if o.x1 < o.x2 else o.x1,
+                          o.y2 if o.y1 < o.y2 else o.y1, o.net)
+                         for o in items], float).reshape(-1, 5)
+
+    def at(self):
+        n = len(self)
+        if self._a is None:
+            self._a = self._rows(self)
+        return self._a[:n]
+
+    def copy(self):
+        out = _Items(self)
+        if self._a is not None:
+            out._a = self._a[:len(self)].copy()
+        out._most = self._most
+        return out
+
+    def extend(self, items):
+        items = list(items)
+        n = len(self)
+        super().extend(items)
+        if self._most is not None:
+            self._most = max(self._most, self._widest(items))
+        if self._a is not None:
+            if len(self) > len(self._a):
+                more = np.empty((len(self) + 256, 5))
+                more[:n] = self._a[:n]
+                self._a = more
+            self._a[n:len(self)] = self._rows(items)
+
+    def append(self, item):
+        self.extend((item,))
+
+    def __iadd__(self, items):
+        self.extend(items)
+        return self
+
+    def remove(self, item):
+        i = self.index(item)
+        super().__delitem__(i)
+        if self._a is not None:
+            n = len(self)
+            self._a[i:n] = self._a[i + 1:n + 1].copy()
+
+    def _anew(name):                                      # noqa: N805
+        def f(self, *a, **k):
+            self._a = self._most = None
+            return getattr(list, name)(self, *a, **k)
+        return f
+    for _n in ('__setitem__', '__delitem__', 'insert', 'pop', 'clear',
+               'reverse', 'sort', '__imul__'):
+        locals()[_n] = _anew(_n)
+    del _anew, _n
+
+    def within(self, x0, y0, x1, y1):
+        """Those that reach into the box by their axis, in their order."""
+        if not self:
+            return []
+        a = self.at()
+        return [self[i] for i in np.nonzero(
+            (a[:, 2] >= x0) & (a[:, 0] <= x1)
+            & (a[:, 3] >= y0) & (a[:, 1] <= y1))[0].tolist()]
+
+    def of(self, net):
+        """Those of `net`, in their order."""
+        if not self:
+            return []
+        return [self[i] for i in np.nonzero(self.at()[:, 4] == net)[0].tolist()]
+
+
 class PadCu:
     """A pad's copper as polygons grown by a radius, and its hole."""
     __slots__ = ('net', 'polys', 'r', 'layers', 'hole', 'plated', 'clear',
@@ -295,6 +393,32 @@ class Board:
                         + list(rules.track_min_of.values())
                         + [max(v) for v in rules.via_min_of.values()]) / 2
         self.paths = {}           # what _search found, by all it read
+        self.nets = {o.net for os in (self.segs, self.vias, self.pads)
+                     for o in os}
+        self.asked = {}           # net -> what most_asked said
+        self.grouped = {}         # net -> what groups last said, and of what
+        self.rings = {}           # id(pour polygon) -> (it, its box)
+
+    @property
+    def wide(self):
+        """No item reaches further than this from its axis."""
+        return max(self._segs.most(), self._vias.most()) / 2 + 1e-6
+
+    @property
+    def segs(self):
+        return self._segs
+
+    @segs.setter
+    def segs(self, items):
+        self._segs = items if isinstance(items, _Items) else _Items(items)
+
+    @property
+    def vias(self):
+        return self._vias
+
+    @vias.setter
+    def vias(self, items):
+        self._vias = items if isinstance(items, _Items) else _Items(items)
 
     def _boxes(self):
         """The boxes of the items no search moves, as arrays."""
@@ -306,10 +430,11 @@ class Board:
 
     # -- transactions -----------------------------------------------------
     def snapshot(self):
-        return list(self.segs), list(self.vias)
+        return self.segs.copy(), self.vias.copy()
 
     def restore(self, snap):
-        self.segs, self.vias = list(snap[0]), list(snap[1])
+        self.segs, self.vias = (s.copy() if isinstance(s, _Items) else list(s)
+                                for s in snap)
 
     def binds(self, k, net):
         """Whether keep-out `k` binds copper of `net`: a finger's column every
@@ -327,6 +452,15 @@ class Board:
                       for k in {(o.net, l) for o in self.segs + self.vias
                                 for l in range(len(self.layers))}])
 
+    def most_asked(self, net):
+        """No item of the board, now or later, is kept further from `net`."""
+        if net not in self.asked:
+            R = self.rules
+            self.asked[net] = R.hole_clearance + R.hole_to_hole + max(
+                R.clear(net, n, l) for n in self.nets | {net}
+                for l in range(len(self.layers)))
+        return self.asked[net]
+
     def near(self, net):
         """How far from copper of `net` the axis of a track or the centre of a
         via that conflicts with it can lie. A wide track reaches further."""
@@ -342,10 +476,9 @@ class Board:
         def near(a, b, c, d):
             return c >= x0 - m and a <= x1 + m and d >= y0 - m and b <= y1 + m
         b = copy.copy(self)
-        b.segs = [s for s in self.segs
-                  if near(min(s.x1, s.x2), min(s.y1, s.y2),
-                          max(s.x1, s.x2), max(s.y1, s.y2))]
-        b.vias = [v for v in self.vias if near(v.x, v.y, v.x, v.y)]
+        b.grouped = {}
+        b.segs = self.segs.within(x0 - m, y0 - m, x1 + m, y1 + m)
+        b.vias = self.vias.within(x0 - m, y0 - m, x1 + m, y1 + m)
         b.pads = [p for p in self.pads if near(*p.near)]
         b.edges = [e for e in self.edges
                    if near(min(e[0], e[2]), min(e[1], e[3]),
@@ -368,16 +501,9 @@ class Board:
         x0, x1 = min(s[0], s[2]) - hw, max(s[0], s[2]) + hw
         y0, y1 = min(s[1], s[3]) - hw, max(s[1], s[3]) + hw
         pad = self.near(item.net)
-        # (every item of the board passes here, so no call and no min/max)
         net, layer = item.net, None if is_via else item.layer
         xa, xb, ya, yb = x0 - pad, x1 + pad, y0 - pad, y1 + pad
-        for o in self.segs:
-            a, b = o.x1, o.x2
-            if (a < xa and b < xa) or (a > xb and b > xb):
-                continue
-            a, b = o.y1, o.y2
-            if (a < ya and b < ya) or (a > yb and b > yb):
-                continue
+        for o in self.segs.within(xa, ya, xb, yb):
             if o.net == net or not (is_via or o.layer == layer):
                 continue
             d = _seg_seg(s, (o.x1, o.y1, o.x2, o.y2)) - o.w / 2
@@ -386,8 +512,8 @@ class Board:
                 bad = True
             if bad:
                 out.append(o)
-        for v in self.vias:
-            if v.x < xa or v.x > xb or v.y < ya or v.y > yb or v is item:
+        for v in self.vias.within(xa, ya, xb, yb):
+            if v is item:
                 continue
             d = _pt_seg(v.x, v.y, *s)
             bad = False
@@ -443,8 +569,20 @@ class Board:
     def groups(self, net):
         """The net's items in connected groups: [{'segs', 'vias', 'pads',
         'pour'}]. 'pour' is True for a group on the net's pour."""
-        items = ([(0, s) for s in self.segs if s.net == net]
-                 + [(1, v) for v in self.vias if v.net == net]
+        segs, vias, isl = self.segs.of(net), self.vias.of(net), \
+            self.pours.get(net) or []
+        # (asked again and again for a net whose copper stood still)
+        key = [(id(s), s.w) for s in segs], [(id(v), v.size) for v in vias]
+        was = self.grouped.get(net)
+        if was is None or was[0] != key or was[1] is not self.pads or \
+                was[2] is not isl and (was[2] or isl):
+            was = self.grouped[net] = (key, self.pads, isl, self._grouped(
+                net, segs, vias, isl))       # (it keeps the items: ids hold)
+        return [{k: v if k == 'pour' else list(v) for k, v in g.items()}
+                for g in was[3]]
+
+    def _grouped(self, net, segs, vias, isl):
+        items = ([(0, s) for s in segs] + [(1, v) for v in vias]
                  + [(2, p) for p in self.pads if p.net == net and p.layers])
         root = np.arange(len(items))    # the group each item is in so far
         boxes = []
@@ -472,7 +610,6 @@ class Board:
             g = out.setdefault(r, {'segs': [], 'vias': [], 'pads': [],
                                    'pour': False})
             g[('segs', 'vias', 'pads')[k]].append(o)
-        isl = self.pours.get(net) or []
         if isl:
             for g in out.values():
                 g['pour'] = self._on_pour(isl, g)
@@ -480,8 +617,9 @@ class Board:
 
     def _on_pour(self, isl, g):
         for layer, poly in isl:
-            xs, ys = poly[:, 0], poly[:, 1]
-            bx = (xs.min(), ys.min(), xs.max(), ys.max())
+            if id(poly) not in self.rings:
+                self.rings[id(poly)] = poly, (*poly.min(0), *poly.max(0))
+            bx = self.rings[id(poly)][1]
             pts = [(v.x, v.y) for v in g['vias']]
             pts += [(p.x, p.y) for p in g['pads'] if layer in p.layers]
             pts += [q for s in g['segs'] if s.layer == layer
@@ -631,7 +769,9 @@ def _maps(bd: Board, net, win: _Win, walls):
                    for n, wx, wy, wr in walls)
     # (every item of the board is asked for its reach here: remembered)
     clear, clear_all = {}, {}
-    for o in bd.segs:
+    far = bd.wide + bd.most_asked(net) + max(vr, dr, *hws)
+    far = X0 - far, Y0 - far, X1 + far, Y1 + far
+    for o in bd.segs.within(*far):
         if o.net == net:
             continue
         ohw = o.w / 2
@@ -660,7 +800,7 @@ def _maps(bd: Board, net, win: _Win, walls):
             near = d < nv
             v[near] += VIA_HIT_COST
             v[d < ohw + vr] += VIA_HIT_COST
-    for o in bd.vias:
+    for o in bd.vias.within(*far):
         same = o.net == net
         c = clear_all.get(o.net)
         if c is None:
@@ -840,7 +980,8 @@ def _search_key(bd, net, src, dst, box, walls, pour, at):
     for n, wx, wy, wr in walls:
         held[n].append((wx, wy, wr))
     segs, vias = [], []
-    for o in bd.segs:
+    far = x0 - bd.wide, y0 - bd.wide, x1 + bd.wide, y1 + bd.wide
+    for o in bd.segs.within(*far):
         h = o.w / 2
         if (o.x1 + h < x0 and o.x2 + h < x0) or \
                 (o.x1 - h > x1 and o.x2 - h > x1) or \
@@ -852,7 +993,7 @@ def _search_key(bd, net, src, dst, box, walls, pour, at):
                          _pt_seg(wx, wy, o.x1, o.y1, o.x2, o.y2) < wr
                          for wx, wy, wr in held[o.net]),
                      side.get(id(o), 0)))
-    for o in bd.vias:
+    for o in bd.vias.within(*far):
         h = max(o.size, o.drill) / 2
         if x0 <= o.x + h and o.x - h <= x1 and y0 <= o.y + h \
                 and o.y - h <= y1:
@@ -1482,8 +1623,8 @@ def _prune(bd, net):
     """Take away the loose ends the cuts left on pieces of the net: a track
     end that touches nothing goes back to the last thing it touches."""
     for _ in range(40):
-        mine = [s for s in bd.segs if s.net == net]
-        vias = [v for v in bd.vias if v.net == net]
+        mine = bd.segs.of(net)
+        vias = bd.vias.of(net)
         pads = [p for p in bd.pads if p.net == net]
         isl = bd.pours.get(net) or []
         done = True
@@ -1567,7 +1708,7 @@ def _weld(bd, net):
     """Run each loose end of the net's new track on to the track end it only
     overlaps: round caps that touch carry current but are no joint to the
     connectivity checks."""
-    mine = [s for s in bd.segs if s.net == net]
+    mine = bd.segs.of(net)
     ends = {}       # track end -> what it hangs together with, end on end
 
     def at(x, y, layer):
@@ -1577,10 +1718,9 @@ def _weld(bd, net):
         return k
     for s in mine:
         ends[at(s.x1, s.y1, s.layer)] = at(s.x2, s.y2, s.layer)
-    for v in bd.vias:
-        if v.net == net:
-            for l in range(1, len(bd.layers)):
-                ends[at(v.x, v.y, l)] = at(v.x, v.y, 0)
+    for v in bd.vias.of(net):
+        for l in range(1, len(bd.layers)):
+            ends[at(v.x, v.y, l)] = at(v.x, v.y, 0)
     # (which tracks come near enough to an end at all, asked of all at once)
     M = np.array([(s.x1, s.y1, s.x2 - s.x1, s.y2 - s.y1, s.w, s.layer)
                   for s in mine], float).reshape(-1, 6).T
@@ -1632,8 +1772,8 @@ def _weld(bd, net):
                     if not bd.conflicts(t):
                         # (an earlier weld's piece still reads as a loose end
                         # where it meets o part way: laid once, never again)
-                        if not any(_same_run(t, m) for m in bd.segs
-                                   if m.net == net):
+                        if not any(_same_run(t, m)
+                                   for m in bd.segs.of(net)):
                             bd.segs.append(t)
                         if to == end:
                             ends[at(x, y, s.layer)] = at(*to, s.layer)
@@ -1650,6 +1790,7 @@ def _widen(bd, widths):
             if w <= s.w + 1e-9:
                 break
             was, s.w = s.w, round(w, 4)
+            bd.segs.grown(s)
             if not bd.conflicts(s):
                 break
             s.w = was
@@ -1658,6 +1799,7 @@ def _widen(bd, widths):
         if big and big[0] > v.size:
             was = v.size, v.drill
             v.size, v.drill = big
+            bd.vias.grown(v)
             if bd.conflicts(v):
                 v.size, v.drill = was
     for o in bd.segs + bd.vias:
