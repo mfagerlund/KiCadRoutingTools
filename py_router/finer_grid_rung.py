@@ -65,6 +65,14 @@ def authority_words(granted, plan_kept) -> str:
                f"which no lap rips)" if kept else ""))
 
 
+def grant_changes_nothing(granted, plan_kept) -> bool:
+    """True when a lap's only grant is rip authority it cannot use: under
+    `--escalation board`, blockers the run's plan routed and nothing else. That
+    lap would repeat the one before it. Any other policy keeps the lap."""
+    from pair_exchange import opt_in
+    return bool(granted) and opt_in() and set(granted) <= set(plan_kept or ())
+
+
 def plan(open_targets: dict, outer_boxed: set, grid_step: float,
          board_bounds, n_layers: int):
     """Decide the rung. Returns (names, fine_grid, cells, reason): names is

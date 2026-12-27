@@ -30,6 +30,9 @@ Each change, under fab and off (does not fire) and under board (fires):
      between two asks searches again, one of another net does not.
  11. the opt-in ends with its run: after a board run that returned or raised,
      a sub-run called on its own is opted out; one inside the run is in.
+ 12. a lap granted rip authority over nothing but nets the run's plan routed
+     (none of which a lap rips): laps as before; under board no such lap, while
+     a grant with one other net, or none, is unaffected.
 
     python3 tests/test_2244_board_opt_in.py
 """
@@ -357,6 +360,20 @@ def row11_scope():
     check(not px.opt_in() and hasattr(route.batch_route, '__wrapped__'), 'batch_route: opted out after it')
 
 
+def row12_empty_grant():
+    print('12. the lap whose grant names only plan-routed nets')
+    from finer_grid_rung import grant_changes_nothing as gcn
+    for pol in POLICIES:
+        px.opt_in_reset(pol)
+        got = [gcn(['A', 'B'], {'A', 'B', 'C'}), gcn(['A', 'X'], {'A', 'B'}),
+               gcn(['X'], set()), gcn([], {'A'})]
+        check(got == [pol == 'board', False, False, False], f'{pol}: {got}')
+    with open(os.path.join(ROOT, 'py_router', 'route.py'), encoding='utf-8') as fh:
+        body = fh.read().split('def _harvest_lap_authority572')[1]
+    i, j = body.find('_gcn572(_fresh, _plan_kept103())'), body.find("_rk['rip_existing_nets'] =")
+    check(0 < i < j, 'the lap harvest asks it before it grants')
+
+
 def main():
     pol0 = fab_tiers.get_escalation_policy()
     try:
@@ -373,6 +390,7 @@ def main():
         row9_no_net_worse()
         row10_cache_bans()
         row11_scope()
+        row12_empty_grant()
     finally:
         px.opt_in_reset('fab')
         fab_tiers.set_escalation_policy(pol0[0], {})

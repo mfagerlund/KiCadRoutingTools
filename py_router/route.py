@@ -7317,7 +7317,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     _lm_mark1801('the rescue')
     # ...and the nets the rescue leaves open are asked of the plan, those asked above once more: the gaps it joined at its
     # finer grid need no planned route moved, and what is left open is walled in by a planned route alone.
-    if not (_ckpt_stop or quick or os.environ.get('KICAD_TRY_NO_LATE_WAY') == '1'):
+    if not (_ckpt_stop or quick):
         plan_gives_way(state, single_ended_nets, net_clearances=net_clearances, cancel_check=cancel_check,
                        after_rescue=True)
         _lm_mark1801('the plan giving way after the rescue')
@@ -11143,6 +11143,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     list(dict.fromkeys(_fresh)))[:_RIP_ESCALATION_CAP]
                 if not _fresh:
                     return False
+                from finer_grid_rung import grant_changes_nothing as _gcn572
+                if _gcn572(_fresh, _plan_kept103()):
+                    print(f"  Reconciliation lap authority (#572): the "
+                          f"{len(_fresh)} forced-link blocker(s) are all "
+                          f"routed by the run's plan, which no lap rips -- "
+                          f"no lap for them")
+                    return False
                 _rk['rip_existing_nets'] = list(dict.fromkeys(
                     list(_have) + _fresh))
                 from finer_grid_rung import authority_words as _aw572
@@ -11279,8 +11286,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             def _next_lap1763(_lrok, _lrfail, _lap):
                 """The lap loop's continue decision. Returns the names the
                 next lap routes, or None to stop."""
-                if _lap + 1 >= int(os.environ.get('KICAD_TRY_LAPS') or 9):
-                    return None
                 _granted = bool(_lrfail) and _harvest_lap_authority572()
                 if _rung1763['active']:
                     # The rung's own follow-on: one more half-grid lap when
