@@ -1260,8 +1260,13 @@ def _unique_rows(parts, width):
     packed = rel[:, 0]
     for c in range(1, width):
         packed = packed * int(span[c]) + rel[:, c]
-    packed = np.sort(packed)            # (numpy's own unique hashes them first: seven times as long where few are twice)
-    packed = packed[np.concatenate(([True], packed[1:] != packed[:-1]))]
+    if total <= 32 * len(packed):       # (densely filled: ticked off on their box, no sort)
+        held = np.zeros(total, dtype=bool)
+        held[packed] = True
+        packed = np.flatnonzero(held)
+    else:
+        packed = np.sort(packed)        # (numpy's own unique hashes them first: seven times as long where few are twice)
+        packed = packed[np.concatenate(([True], packed[1:] != packed[:-1]))]
     out = np.empty((len(packed), width), dtype=np.int64)
     for c in range(width - 1, 0, -1):
         packed, out[:, c] = np.divmod(packed, int(span[c]))
@@ -1316,7 +1321,9 @@ def _cells_for(pcb_data, idx: Tuple[int, ...], config) -> Tuple[np.ndarray, np.n
             cells.append(c)
         if len(v):
             vias.append(v)
-    got = unions[key] = (_unique_rows(cells, 3), _unique_rows(vias, 2))
+    # (one region's cells are the union: each row there once and in order already)
+    got = unions[key] = tuple(part[0] if len(part) == 1 else _unique_rows(part, width)
+                              for part, width in ((cells, 3), (vias, 2)))
     while len(unions) > UNIONS_KEPT:
         unions.popitem(last=False)
     return got
