@@ -146,6 +146,12 @@ def refresh() -> None:
     # set CLAMP=200000 as the deliberate speed-over-completion dial.
     g['DYNAMIC_ITERATIONS'] = _s('KICAD_DYNAMIC_ITERATIONS', '1') != '0'
     g['DYNAMIC_ITERATIONS_CLAMP'] = _i('KICAD_DYNAMIC_ITERATIONS_CLAMP', 10_000_000)
+    # How many processes a pass under --escalation board keeps busy (par.py):
+    # 0 = the cores this process may use, 16 at the most; 1 = no fork. The
+    # copper is the same at any number. PAR_CHECK works each kept answer out
+    # again and says where it differs.
+    g['CORES'] = _i('KRT_CORES', 0)
+    g['PAR_CHECK'] = _s('KRT_PAR_CHECK', '') == '1'
 
     # --- opt-in experiments (env turns ON) ----------------------------------
     g['COLLINEAR_VIAS'] = _opt_in('KICAD_COLLINEAR_VIAS')  # #487: on-axis vias

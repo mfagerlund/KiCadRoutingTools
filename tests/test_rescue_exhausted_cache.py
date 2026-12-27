@@ -82,7 +82,7 @@ def _ask(pcb, cfg):
     stats = {}
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        res = net_rescue._attempt_edge(pcb, a, (10.0, 10.0, 10.0, 20.0, 10.0),
+        res = net_rescue._attempt_edge_here(pcb, a, (10.0, 10.0, 10.0, 20.0, 10.0),
                                        cfg, None, stats=stats)
     return res, stats.get('searches', 0), buf.getvalue()
 

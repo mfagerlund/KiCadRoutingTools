@@ -1,0 +1,399 @@
+"""EVERY CORE FOR A PASS THAT MUST RUN IN ORDER, with the copper of one core.
+
+A rescue pass takes its nets one after the other, and what one lays the next must go round: the loop cannot be cut into
+parts. Its time, though, goes into a few PURE CALLS -- one gap's searches in their window, a part's fanout --, each a
+function of the copper near it. So:
+
+* the pass itself runs as it always did, in this process, one item after the other: every decision, every change of the
+  board and every line of the log is its own;
+* its pure calls go through `leaf(key, fn)`, which keeps each answer under a key of ALL the call reads. An answer is only
+  ever taken for the very call it is the answer of, so the copper is the same whether the answer was kept or worked out;
+* `spread(items)` forks children that run the items ahead of this process, on the board as it stood at the fork. All they
+  hand back is the answers of their pure calls. A child that ran on a board that has changed since asked other calls:
+  their keys are never asked for here, and what it did is lost, nothing more.
+
+At one core, or where a process cannot fork (Windows), `spread` is a plain loop, and `leaf` still answers a call made
+before on the same copper. Only a run under `--escalation board` uses either (pair_exchange.opt_in).
+
+KRT_CORES: how many processes at once (1: no fork). Unset: the cores this process may use, 16 at the most.
+KRT_PAR_CHECK=1: each answer taken from the store is worked out again and compared: a difference is a key that leaves out
+something its call reads, and is said in the log (`PAR CHECK`).
+"""
+import ctypes
+import gc
+import hashlib
+import os
+import pickle
+import select
+import signal
+import struct
+import sys
+import time
+
+import env_knobs
+
+#: The answers kept: key -> the pickled answer (`leaf_reset` with each board).
+_KEPT = {}
+_KEPT_BYTES = [0]
+_KEPT_MAX = 1 << 30
+
+#: What the run did, for `report`.
+_SAID = dict(calls=0, kept=0, ahead=0, forks=0, waits=0, waited=0.0, fork_s=0.0, work=0.0, wrong=0)
+
+_HUB = None         # the parent's end of the children there are (_Hub)
+_ME = None          # in a child: its own end (_Child)
+
+_MSG = struct.Struct('<iBi16sQQ')
+_BEGIN, _END, _START, _DONE, _FAIL = range(5)
+_NO_KEY = b'\0' * 16
+
+
+def _opt_in():
+    import pair_exchange
+    return pair_exchange.opt_in()
+
+
+def wanted() -> bool:
+    """Does this run keep the answers of its pure calls?"""
+    return _opt_in()
+
+
+def copper_of(pcb_data):
+    """`spread`'s board number of a pass that adds copper and takes some off: how much there is. (Two boards of one
+    number cost a call run ahead in vain, no more.)"""
+    return lambda: len(pcb_data.segments) << 32 | len(pcb_data.vias)
+
+
+def cores() -> int:
+    """How many processes this run may keep busy at once."""
+    if not hasattr(os, 'fork') or not hasattr(os, 'memfd_create'):
+        return 1
+    asked = env_knobs.CORES
+    if asked:
+        return max(1, asked)
+    n = len(os.sched_getaffinity(0))
+    try:                    # (a container's share of its host)
+        with open('/sys/fs/cgroup/cpu.max', encoding='ascii') as f:
+            quota, period = f.read().split()[:2]
+        if quota != 'max':
+            n = min(n, max(1, int(int(quota) / int(period))))
+    except (OSError, ValueError):
+        pass
+    return min(n, 16)
+
+
+def leaf_reset() -> None:
+    """A new board: forget the last one's answers."""
+    report()
+    _KEPT.clear()
+    _KEPT_BYTES[0] = 0
+    for k in _SAID:
+        _SAID[k] = 0
+
+
+def report() -> None:
+    """One line on what was kept and what ran ahead, where anything was."""
+    if _ME is None and _SAID['calls']:
+        s = _SAID
+        print(f"Cores: {cores()}; {s['calls']} kept call(s): {s['kept']} answered from the store, {s['ahead']} of them run "
+              f"ahead; {s['work']:.1f}s worked out here, {s['waits']} wait(s) {s['waited']:.1f}s, {s['forks']} fork(s) "
+              f"{s['fork_s']:.1f}s, {_KEPT_BYTES[0] / 1e6:.0f} MB" + (f"; {s['wrong']} WRONG" if s['wrong'] else ''))
+
+
+def key_of(*parts) -> bytes:
+    """A key of `parts`, each bytes or something whose repr says all of it."""
+    h = hashlib.blake2b(digest_size=16)
+    for p in parts:
+        if not isinstance(p, bytes):
+            p = repr(p).encode('utf-8', 'surrogatepass')
+        h.update(len(p).to_bytes(8, 'little'))
+        h.update(p)
+    return h.digest()
+
+
+def _keep(key, blob):
+    if key not in _KEPT and _KEPT_BYTES[0] + len(blob) <= _KEPT_MAX:
+        _KEPT[key] = blob
+        _KEPT_BYTES[0] += len(blob)
+
+
+def leaf(key, fn, what=''):
+    """`fn()`, or the answer it gave before under `key` (None: no key, always worked out). The answer of a kept call is a
+    fresh copy each time, the caller's to change; so it must pickle, and hold nothing whose identity matters."""
+    if key is None or not _opt_in():
+        return fn()
+    _SAID['calls'] += 1
+    blob = _KEPT.get(key)
+    if blob is None and _HUB is not None:
+        blob = _HUB.wait(key)
+        _SAID['ahead'] += blob is not None
+    if blob is not None:
+        _SAID['kept'] += 1
+        if env_knobs.PAR_CHECK and _ME is None:
+            _check(blob, fn, what)
+        return pickle.loads(blob)
+    if _ME is not None:
+        _ME.say(_START, key)
+    t0 = time.perf_counter()
+    try:
+        value = fn()
+    except BaseException:
+        if _ME is not None:
+            _ME.say(_FAIL, key)
+        raise
+    _SAID['work'] += time.perf_counter() - t0
+    try:
+        blob = pickle.dumps(value, 5)
+    except Exception:                                          # noqa: BLE001 (an answer that cannot travel: not kept)
+        if _ME is not None:
+            _ME.say(_FAIL, key)
+        return value
+    _keep(key, blob)
+    if _ME is not None:
+        _ME.send(key, blob)
+    return value
+
+
+def _check(blob, fn, what):
+    was, now = repr(pickle.loads(blob)), repr(pickle.loads(pickle.dumps(fn(), 5)))
+    if was != now:
+        _SAID['wrong'] += 1
+        at = next((i for i, (a, b) in enumerate(zip(was, now)) if a != b), min(len(was), len(now)))
+        print(f"PAR CHECK: a kept answer of {what or 'a call'} is not what the call gives now: "
+              f"...{was[max(0, at - 60):at + 60]!r} / ...{now[max(0, at - 60):at + 60]!r}")
+
+
+class _Child:
+    """A child's end: its messages go down one pipe, whole (each is shorter than PIPE_BUF), its answers into a file of its
+    own in memory that the parent made before the fork: it never waits for the parent to read them."""
+
+    def __init__(self, n, pipe, store):
+        self.n, self.pipe, self.store, self.at, self.item = n, pipe, store, 0, -1
+
+    def say(self, what, key=_NO_KEY, at=0, size=0):
+        os.write(self.pipe, _MSG.pack(self.n, what, self.item, key, at, size))
+
+    def send(self, key, blob):
+        at, view = self.at, memoryview(blob)
+        while view:
+            view = view[os.write(self.store, view):]
+        self.at += len(blob)
+        self.say(_DONE, key, at, len(blob))
+
+
+class _Seen:
+    """What the parent knows of a child."""
+
+    def __init__(self, pid, store):
+        self.pid, self.store, self.item, self.started, self.alive = pid, store, -1, set(), True
+
+
+class _Hub:
+    """The parent's end: the children of one `spread`."""
+
+    def __init__(self, items, n):
+        self.items, self.n = items, n
+        self.r, self.w = os.pipe()
+        os.set_blocking(self.r, False)
+        try:
+            import fcntl
+            fcntl.fcntl(self.w, 1031, 1 << 20)          # (F_SETPIPE_SZ)
+        except OSError:
+            pass
+        self.turns_r, self.turns_w = os.pipe()          # (a byte for each core free: a child holds one while it works)
+        os.write(self.turns_w, b'.' * n)
+        self.kids, self.k, self.asked = [], 0, set()
+        self.running = {}                               # key -> the child at work on it
+        self.done = {}                                  # item -> the board it was last run through on
+        self.board, self.tickets = None, None
+        self.holds = False                              # (in a child: it holds a core's turn)
+
+    # -- in the parent ---------------------------------------------------------------------------------------------
+    def turn(self, k, board):
+        """The parent comes to item `k`, the board at `board`. -> True in a child just forked."""
+        self.k, self.asked = k, set()
+        self.drain()
+        self.bury()
+        if board != self.board:
+            # (the children there are finish the item they are at, and go)
+            self.stop_tickets()
+            self.board = board
+        elif self.tickets is not None:
+            return False
+        todo = [j for j in range(k + 1, len(self.items)) if self.done.get(j) != board][:4096]
+        if not todo:
+            return False
+        t0 = time.perf_counter()
+        self.tickets = os.pipe()
+        os.set_blocking(self.tickets[0], False)
+        os.write(self.tickets[1], b''.join(j.to_bytes(4, 'little') for j in todo))
+        sys.stdout.flush()
+        sys.stderr.flush()
+        for _ in range(min(self.n, len(todo))):
+            store = os.memfd_create('krt-par')
+            n = len(self.kids)
+            pid = os.fork()
+            if pid == 0:
+                self.born(n, store)
+                return True
+            self.kids.append(_Seen(pid, store))
+            _SAID['forks'] += 1
+        _SAID['fork_s'] += time.perf_counter() - t0
+        return False
+
+    def stop_tickets(self):
+        if self.tickets is not None:
+            try:
+                while os.read(self.tickets[0], 65536):
+                    pass
+            except BlockingIOError:
+                pass
+            for fd in self.tickets:
+                os.close(fd)
+            self.tickets = None
+
+    def drain(self):
+        try:
+            data = os.read(self.r, _MSG.size * 25000)     # (whole messages)
+        except BlockingIOError:
+            return
+        for n, what, item, key, at, size in _MSG.iter_unpack(data):
+            kid = self.kids[n]
+            if what == _BEGIN:
+                kid.item, kid.started = item, set()
+            elif what == _END:
+                kid.item = -1
+                self.done[item] = at
+            elif what == _START:
+                kid.started.add(key)
+                self.running[key] = kid
+            else:
+                if self.running.get(key) is kid:
+                    del self.running[key]
+                if what == _DONE:
+                    _keep(key, os.pread(kid.store, size, at))
+
+    def reap(self, kid):
+        """-> whether the child still runs"""
+        if kid.alive:
+            try:
+                kid.alive = os.waitpid(kid.pid, os.WNOHANG)[0] == 0
+            except ChildProcessError:
+                kid.alive = False
+        return kid.alive
+
+    def bury(self):
+        """Close what the children that are gone left open (a pass that re-forks at each change of the board has hundreds)."""
+        gone = [kid for kid in self.kids if kid.store is not None and not self.reap(kid)]
+        if gone:
+            while select.select([self.r], [], [], 0)[0]:
+                self.drain()
+            for kid in gone:
+                os.close(kid.store)
+                kid.store = None
+
+    def wait(self, key):
+        """The answer a child has for `key` or is at work on, or None: nobody will have it. A child at the parent's own item
+        that has started nothing the parent has not asked for is on the parent's path, and will come to it."""
+        self.asked.add(key)
+        self.drain()
+        t0 = None
+        while key not in _KEPT:
+            kid = self.running.get(key)
+            if kid is None:
+                kid = next((c for c in self.kids if c.item == self.k and c.alive and c.started <= self.asked), None)
+            if kid is None:
+                break
+            if t0 is None:
+                t0 = time.perf_counter()
+                _SAID['waits'] += 1
+            if not select.select([self.r], [], [], 0.5)[0] and not self.reap(kid):
+                self.drain()                            # (gone, and what it said last is read)
+                if self.running.get(key) is kid:
+                    del self.running[key]
+                continue
+            self.drain()
+        if t0 is not None:
+            _SAID['waited'] += time.perf_counter() - t0
+        return _KEPT.get(key)
+
+    def close(self):
+        """The pass is over: what the children have is kept, and they go."""
+        self.stop_tickets()
+        for kid in self.kids:
+            if self.reap(kid):
+                os.kill(kid.pid, signal.SIGKILL)
+                os.waitpid(kid.pid, 0)
+        while select.select([self.r], [], [], 0)[0]:
+            self.drain()
+        for fd in (self.r, self.w, self.turns_r, self.turns_w, *(kid.store for kid in self.kids if kid.store is not None)):
+            os.close(fd)
+
+    # -- in a child ------------------------------------------------------------------------------------------------
+    def born(self, n, store):
+        global _HUB, _ME
+        gc.disable()                                    # (a collection would write to every page of the parent's)
+        try:
+            ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # (PR_SET_PDEATHSIG: a parent killed takes its children along)
+        except (OSError, AttributeError):
+            pass
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+        _HUB, _ME = None, _Child(n, self.w, store)
+
+    def next_item(self):
+        """The next item for this child, which holds a core's turn from here to `item_done`; None: no more."""
+        os.read(self.turns_r, 1)
+        self.holds = True
+        try:
+            got = os.read(self.tickets[0], 4)
+        except BlockingIOError:
+            got = b''
+        if not got:
+            self.give_back()
+            return None
+        _ME.item = int.from_bytes(got, 'little')
+        _ME.say(_BEGIN)
+        return _ME.item
+
+    def item_done(self):
+        _ME.say(_END, at=self.board)
+        self.give_back()
+
+    def give_back(self):
+        if self.holds:
+            self.holds = False
+            os.write(self.turns_w, b'.')
+
+
+def spread(items, board=None):
+    """`items` one after the other, as a plain loop gives them, while children run the later ones ahead (the module's text).
+    `board()`: a number that moves with every change of the copper; the children are then forked anew from the board as it
+    stands.
+
+    Only for `for item in spread(items):` -- in a child the loop's body sees the items that child took, and the child ends
+    where the loop does, by its last item, a `break`, a `return` or an exception: it never goes on as the parent."""
+    global _HUB
+    items = list(items)
+    n = cores() if len(items) > 1 and _HUB is None and _ME is None and _opt_in() else 1
+    if n < 2:
+        yield from items
+        return
+    hub = _HUB = _Hub(items, n)
+    try:
+        for k, item in enumerate(items):
+            if hub.turn(k, board() if board is not None else 0):
+                while True:
+                    k = hub.next_item()
+                    if k is None:
+                        return
+                    yield items[k]
+                    hub.item_done()
+            yield item
+    finally:
+        if _ME is not None:
+            hub.give_back()
+            os._exit(0)
+        _HUB = None
+        hub.close()

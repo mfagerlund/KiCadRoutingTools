@@ -14530,6 +14530,8 @@ For differential pair routing, use route_diff.py:
             report_below_project_rules(args.output_file)
         except Exception as e:                               # noqa: BLE001
             print(f"  (skipped the below-rule report: {e})")
+    import par
+    par.report()
     if _wrote_output:
         # #521: record this step's protection-worthy nets (matched groups) and
         # impedance declarations in the output project so later chain steps
