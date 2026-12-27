@@ -4634,7 +4634,7 @@ Examples:
                              "solid copper (#487: the writer always supported it; nothing could ask)")
 
     # Algorithm options
-    parser.add_argument("--grid-step", type=float, default=defaults.GRID_STEP, help="Grid resolution in mm (default: 0.1)")
+    parser.add_argument("--grid-step", type=float, default=float(__import__("os").environ.get("KRT_PLANE_GRID") or defaults.GRID_STEP), help="Grid resolution in mm (default: 0.1)")
     parser.add_argument("--hole-to-hole-clearance", type=float, default=None, help=f"Minimum clearance between drill holes in mm (default: the board min_hole_to_hole, else {defaults.HOLE_TO_HOLE_CLEARANCE})")
     parser.add_argument("--layers", "-l", nargs="+", default=None,
                         help="All copper layers for routing and via span (default: F.Cu + plane-layers + B.Cu)")

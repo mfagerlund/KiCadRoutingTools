@@ -36,6 +36,7 @@ _RUN_T0 = time.monotonic()  # "Wall time" counts from here, ahead of the heavy i
 import json
 from typing import List, Optional, Tuple, Dict, Set, Sequence
 
+if os.environ.get("KRT_TRACE_HOLE"): import trace_hole_dbg
 from kicad_parser import parse_kicad_pcb, PCBData, Pad, pour_zones
 from via_span import via_span_summary
 from kicad_writer import (
