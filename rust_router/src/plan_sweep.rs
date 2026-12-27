@@ -2,23 +2,27 @@
 //!
 //! A search in the order of its costs jumps about the board, and most of a costly one is waiting for memory. The costs themselves need
 //! no order: a tile of 32 x 32 places, all layers, is swept until nothing in it gets cheaper, then its neighbours that gain by it are, the
-//! least estimate first, until no tile is left that could hold a way cheaper than the best. The costs are single precision; what comes back
-//! is every cell that may lie on a best way or on one that costs the same within that precision, and the exact search then runs on those.
+//! least estimate first, until no tile is left that could hold a way cheaper than the best. The costs are whole numbers of a small unit, each
+//! step's rounded down, so that a way is never more than a few units a step too cheap however dear it is; what comes back is every cell that
+//! may lie on a best way or on one that costs the same within that, and the exact search then runs on those.
 
 pub const TILE: usize = 5;
 pub const T: usize = 1 << TILE;
 /// a tile with a rim of one cell about it
 pub const P: usize = T + 2;
-pub const INF: f32 = f32::INFINITY;
+/// no way, no step (four of them still fit a word)
+pub const INF: u32 = 1 << 30;
+/// what a step that costs more is taken to cost: a way with one is never told from one that costs too much to be counted
+pub const CAP: u32 = INF - 64;
 
 /// a tile's cells on one layer: what a straight step onto each costs (INF: none may), 0 where a diagonal may pass beside it, else INF
 #[derive(Clone)]
 pub struct Cells {
-    pub cost: [[f32; T]; T],
-    pub wall: [[f32; P]; P],
-    pub g: [[f32; T]; T],
-    pub turned: [[f32; T]; T],
-    pub wall_turned: [[f32; P]; P],
+    pub cost: [[u32; T]; T],
+    pub wall: [[u32; P]; P],
+    pub g: [[u32; T]; T],
+    pub turned: [[u32; T]; T],
+    pub wall_turned: [[u32; P]; P],
 }
 
 impl Cells {
@@ -30,55 +34,68 @@ impl Cells {
 /// a tile's places: the estimate to go, what a via there costs (INF: none fits)
 #[derive(Clone)]
 pub struct Places {
-    pub est: [[f32; T]; T],
-    pub via: [[f32; T]; T],
+    pub est: [[u32; T]; T],
+    pub via: [[u32; T]; T],
 }
 
-type Pad = [[f32; P]; P];
+type Pad = [[u32; P]; P];
 const SQ2: f32 = std::f32::consts::SQRT_2;
+
+/// a slanted step where a straight one costs `c`
+#[inline(always)]
+pub fn slanted(c: u32) -> u32 {
+    (c as f32 * SQ2) as u32
+}
 
 #[cfg(target_arch = "x86_64")]
 mod wide {
     use super::*;
     use std::arch::x86_64::*;
 
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load(at: *const u32) -> __m256i {
+        _mm256_loadu_si256(at.cast())
+    }
+
     /// rows j0.. in the order given, each from the one before it (`from` = -1: above, 1: below). true: something got cheaper
     #[target_feature(enable = "avx2")]
-    unsafe fn sweep(g: &mut Pad, c: &[[f32; T]; T], wall: &[[f32; P]; P], down: bool) -> bool {
+    unsafe fn sweep(g: &mut Pad, c: &[[u32; T]; T], wall: &[[u32; P]; P], down: bool) -> bool {
         let sq = _mm256_set1_ps(SQ2);
-        let mut less = _mm256_setzero_ps();
+        let mut same = _mm256_set1_epi32(-1);
         let first = if down { 0 } else { P - 1 };
         let p = g[first].as_ptr();
-        let mut up = [_mm256_loadu_ps(p.add(1)), _mm256_loadu_ps(p.add(9)), _mm256_loadu_ps(p.add(17)), _mm256_loadu_ps(p.add(25))];
+        let mut up = [load(p.add(1)), load(p.add(9)), load(p.add(17)), load(p.add(25))];
         let mut from = first;
         for z in 0..T {
             let j = if down { z + 1 } else { T - z };
-            let (l, r) = (_mm256_set1_ps(g[from][0]), _mm256_set1_ps(g[from][P - 1]));
+            let (l, r) = (_mm256_set1_epi32(g[from][0] as i32), _mm256_set1_epi32(g[from][P - 1] as i32));
             let left = [l, up[0], up[1], up[2]];
             let right = [up[1], up[2], up[3], r];
             let (cost, wu, wj, gp) = (c[j - 1].as_ptr(), wall[from].as_ptr(), wall[j].as_ptr(), g[j].as_mut_ptr());
             let mut now = up;
             for k in 0..4 {
                 let o = 8 * k;
-                let at = _mm256_loadu_ps(cost.add(o));
-                let slant = _mm256_add_ps(_mm256_mul_ps(at, sq), _mm256_loadu_ps(wu.add(o + 1)));
-                let nw = _mm256_add_ps(slant, _mm256_loadu_ps(wj.add(o)));
-                let ne = _mm256_add_ps(slant, _mm256_loadu_ps(wj.add(o + 2)));
-                let a = _mm256_permute2f128_ps(left[k], up[k], 0x21);
-                let a = _mm256_castsi256_ps(_mm256_alignr_epi8(_mm256_castps_si256(up[k]), _mm256_castps_si256(a), 12));
-                let b = _mm256_permute2f128_ps(up[k], right[k], 0x21);
-                let b = _mm256_castsi256_ps(_mm256_alignr_epi8(_mm256_castps_si256(b), _mm256_castps_si256(up[k]), 4));
-                let m = _mm256_min_ps(_mm256_add_ps(a, nw), _mm256_add_ps(b, ne));
-                let m = _mm256_min_ps(m, _mm256_add_ps(up[k], at));
-                let was = _mm256_loadu_ps(gp.add(o + 1));
-                now[k] = _mm256_min_ps(m, was);
-                less = _mm256_or_ps(less, _mm256_cmp_ps(now[k], was, _CMP_LT_OQ));
-                _mm256_storeu_ps(gp.add(o + 1), now[k]);
+                let at = load(cost.add(o));
+                let slant = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(at), sq));
+                let slant = _mm256_max_epu32(slant, load(wu.add(o + 1)));
+                let nw = _mm256_max_epu32(slant, load(wj.add(o)));
+                let ne = _mm256_max_epu32(slant, load(wj.add(o + 2)));
+                let a = _mm256_permute2x128_si256(left[k], up[k], 0x21);
+                let a = _mm256_alignr_epi8(up[k], a, 12);
+                let b = _mm256_permute2x128_si256(up[k], right[k], 0x21);
+                let b = _mm256_alignr_epi8(b, up[k], 4);
+                let m = _mm256_min_epu32(_mm256_add_epi32(a, nw), _mm256_add_epi32(b, ne));
+                let m = _mm256_min_epu32(m, _mm256_add_epi32(up[k], at));
+                let was = load(gp.add(o + 1));
+                now[k] = _mm256_min_epu32(m, was);
+                same = _mm256_and_si256(same, _mm256_cmpeq_epi32(now[k], was));
+                _mm256_storeu_si256(gp.add(o + 1).cast(), now[k]);
             }
             up = now;
             from = j;
         }
-        _mm256_movemask_ps(less) != 0
+        _mm256_movemask_epi8(same) != -1
     }
 
     #[target_feature(enable = "avx2")]
@@ -91,7 +108,7 @@ mod wide {
         }
         for y in (1..=T).step_by(8) {
             for x in (1..=T).step_by(8) {
-                let r: [__m256; 8] = std::array::from_fn(|k| _mm256_loadu_ps(a[y + k].as_ptr().add(x)));
+                let r: [__m256; 8] = std::array::from_fn(|k| _mm256_loadu_ps(a[y + k].as_ptr().add(x).cast()));
                 let t: [__m256; 8] = [
                     _mm256_unpacklo_ps(r[0], r[1]),
                     _mm256_unpackhi_ps(r[0], r[1]),
@@ -113,8 +130,8 @@ mod wide {
                     _mm256_shuffle_ps(t[5], t[7], 0xEE),
                 ];
                 for k in 0..4 {
-                    _mm256_storeu_ps(b[x + k].as_mut_ptr().add(y), _mm256_permute2f128_ps(s[k], s[k + 4], 0x20));
-                    _mm256_storeu_ps(b[x + k + 4].as_mut_ptr().add(y), _mm256_permute2f128_ps(s[k], s[k + 4], 0x31));
+                    _mm256_storeu_ps(b[x + k].as_mut_ptr().add(y).cast(), _mm256_permute2f128_ps(s[k], s[k + 4], 0x20));
+                    _mm256_storeu_ps(b[x + k + 4].as_mut_ptr().add(y).cast(), _mm256_permute2f128_ps(s[k], s[k + 4], 0x31));
                 }
             }
         }
@@ -193,7 +210,7 @@ fn vias(gs: &mut [Pad], tiles: &[Cells], open: &[bool], p: &Places, dirty: &mut 
             let mut any = 0u32;
             let w = &tiles[l].wall[j + 1];
             for i in 0..T {
-                let x = m[i] + w[i + 1];
+                let x = m[i].max(w[i + 1]);
                 let y = g[j + 1][i + 1];
                 any |= (x < y) as u32;
                 g[j + 1][i + 1] = if x < y { x } else { y };
