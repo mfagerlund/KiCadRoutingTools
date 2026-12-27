@@ -6619,7 +6619,10 @@ def pcbnew_protection_accessors_usable(via=None) -> bool:
         import pcbnew
     except ImportError:
         return False
-    if any(getattr(pcbnew, n, None) is None for n in _PROTECTION_ENUM_NAMES):
+    names = _PROTECTION_ENUM_NAMES
+    if not hasattr(getattr(pcbnew, 'PCB_VIA', None), 'GetFrontCoveringMode'):
+        names = names[:2]       # KiCad 9: a via has a tenting and nothing more
+    if any(getattr(pcbnew, n, None) is None for n in names):
         return False
     if via is None:
         return True
@@ -6688,8 +6691,23 @@ def _pcbnew_via_protection_attrs(via) -> Dict[str, str]:
     the board setting", which is the absence of a token in the file. Returns {}
     on a KiCad without these accessors, so the builder degrades to today's
     behavior rather than raising.
+
+    In KiCad 9 it is the tenting alone, in the words of KiCad 9's file (a step
+    writes it into a copy of the board for KiCad's own checks): the sides that
+    are tented, or `none`.
     """
     import pcbnew
+
+    if not hasattr(via, 'GetFrontCoveringMode'):
+        try:
+            modes = {'front': via.GetFrontTentingMode(), 'back': via.GetBackTentingMode()}
+            tented, bare = pcbnew.TENTING_MODE_TENTED, pcbnew.TENTING_MODE_NOT_TENTED
+        except AttributeError:
+            return {}
+        sides = [side for side, mode in modes.items() if mode == tented]
+        if sides or bare in modes.values():
+            return {'tenting': ' '.join(sides) or 'none'}
+        return {}
 
     def _side(getter, tented_const, not_tented_const):
         try:
@@ -9577,6 +9595,25 @@ def pcbnew_copper_layer_names() -> Dict[int, str]:
     return names
 
 
+#: Via.via_type -> pcbnew's names for it (KiCad 9 has one type for blind and
+#: buried, read as `blind`) and KiCad 10's number for it.
+_VIATYPES = (('through', ('VIATYPE_THROUGH',), 4),
+             ('micro', ('VIATYPE_MICROVIA',), 1),
+             ('blind', ('VIATYPE_BLIND', 'VIATYPE_BLIND_BURIED'), 2),
+             ('buried', ('VIATYPE_BURIED', 'VIATYPE_BLIND_BURIED'), 3))
+
+
+def _pcbnew_viatypes() -> Dict[str, int]:
+    """{Via.via_type: the value this pcbnew has for it}. KiCad 10.0.0's bindings
+    give and take KiCad 10's numbers but name none of them."""
+    import pcbnew
+    named = {t: next((getattr(pcbnew, n) for n in names if hasattr(pcbnew, n)), None)
+             for t, names, _number in _VIATYPES}
+    if any(v is not None for v in named.values()):
+        return named
+    return {t: number for t, _names, number in _VIATYPES}
+
+
 def pcbnew_via_type(via) -> str:
     """A pcbnew PCB_VIA's type in Via.via_type's spelling, for parity with
     the text parser's `_via_type_from_block`. KiCad 9 has one BLIND_BURIED
@@ -9586,13 +9623,8 @@ def pcbnew_via_type(via) -> str:
     import pcbnew
     try:
         vt = via.GetViaType()
-        for attr, name in (('VIATYPE_THROUGH', 'through'),
-                           ('VIATYPE_MICROVIA', 'micro'),
-                           ('VIATYPE_BURIED', 'buried'),
-                           ('VIATYPE_BLIND', 'blind'),
-                           ('VIATYPE_BLIND_BURIED', 'blind')):
-            const = getattr(pcbnew, attr, None)
-            if const is not None and vt == const:
+        for name, value in _pcbnew_viatypes().items():
+            if value is not None and vt == value:
                 return name
     except Exception:                                            # noqa: BLE001
         pass
@@ -9605,16 +9637,11 @@ def pcbnew_via_type(via) -> str:
 
 
 def pcbnew_viatype_value(via_type):
-    """The pcbnew VIATYPE constant for a Via.via_type, or None for a through
+    """The pcbnew VIATYPE value for a Via.via_type, or None for a through
     via (a new PCB_VIA is already THROUGH). The reverse of pcbnew_via_type:
     KiCad 10 has BLIND and BURIED, KiCad 9 one BLIND_BURIED for both."""
-    import pcbnew
-    if via_type == 'micro':
-        return getattr(pcbnew, 'VIATYPE_MICROVIA', None)
-    if via_type in ('blind', 'buried'):
-        own = getattr(pcbnew, 'VIATYPE_BURIED' if via_type == 'buried'
-                      else 'VIATYPE_BLIND', None)
-        return own if own is not None else getattr(pcbnew, 'VIATYPE_BLIND_BURIED', None)
+    if via_type in ('micro', 'blind', 'buried'):
+        return _pcbnew_viatypes()[via_type]
     return None
 
 
@@ -10377,14 +10404,18 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                                  ('exclude_from_pos_files',
                                   'FP_EXCLUDE_FROM_POS_FILES'),
                                  ('exclude_from_bom', 'FP_EXCLUDE_FROM_BOM'),
-                                 ('dnp', 'FP_DNP')):
+                                 ('dnp', 'FP_DNP'),
+                                 ('allow_missing_courtyard',
+                                  'FP_ALLOW_MISSING_COURTYARD'),
+                                 ('allow_soldermask_bridges',
+                                  'FP_ALLOW_SOLDERMASK_BRIDGES')):
                 _v = getattr(pcbnew, _const, None)
                 if _v is not None and _bits & int(_v):
                     fp_attrs.append(_tok)
         except Exception:
             pass
-        # Not in the bitmask on KiCad 10 (no FP_ALLOW_* constant exists):
-        # they have getters of their own.
+        # KiCad 9 has the last two in the bitmask, KiCad 10 (no FP_ALLOW_*
+        # constant there) getters of their own.
         for _tok, _getter in (('allow_missing_courtyard',
                                'AllowMissingCourtyard'),
                               ('allow_soldermask_bridges',
