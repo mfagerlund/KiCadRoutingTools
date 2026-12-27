@@ -2464,8 +2464,8 @@ def oracle_custom_rules(config, pcb, rules_src) -> bool:
     --escalation board, whose own hole clearance needs none
     (design_rules.hold_board_hole_rule). True when
     installed. Never raises into the recheck."""
-    from fab_tiers import get_escalation_policy
-    if not rules_src or not (get_escalation_policy()[0] == 'board' or os.path.isfile(
+    from pair_exchange import board_run
+    if not rules_src or not (board_run() or os.path.isfile(
             os.path.splitext(rules_src)[0] + '.kicad_dru')):
         return False
     try:

@@ -4520,9 +4520,10 @@ def hold_board_hole_rule(rules, pcb_data, board_path=None) -> None:
     bind replaces it, a smaller value included. An unconditional rule ahead of
     the file's own says exactly that, and every reader of the rule table (the
     base map, the generators' gates, the step's grade) then holds it. Nothing
-    is added under another policy, or where the project ignores the check."""
-    from fab_tiers import get_escalation_policy
-    if (get_escalation_policy()[0] != 'board' or pcb_data is None
+    is added under another policy, or where the project ignores the check. A
+    lap's sub-run of a board-policy run holds it too (`pair_exchange.board_run`)."""
+    from pair_exchange import board_run
+    if (not board_run() or pcb_data is None
             or any(r.board_setup for r in rules.rules)
             or rules.severity_of('hole_clearance') == 'ignore'):
         return

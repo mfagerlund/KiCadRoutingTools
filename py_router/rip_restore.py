@@ -71,10 +71,8 @@ def _conflict_sweep(pcb_data: PCBData, config: GridRouteConfig,
     # Under `--escalation board` a verdict on two nets takes what those two need:
     # clr_of is floored at the widest class routed in the call, and one wide pair
     # refused every planned route laid at the board's own spacing.
-    from fab_tiers import get_escalation_policy
-    import os
-    pair_exact = (get_escalation_policy()[0] == 'board'
-                  and hasattr(config, 'pair_clearance') and os.environ.get('KRT_PAIR_VERDICT') == '1')
+    from pair_exchange import board_run
+    pair_exact = board_run() and hasattr(config, 'pair_clearance')
 
     def _pair_clr(a_net, b_net, layer=None):
         # KiCad pairwise max of the two nets' resolutions; #498: a .kicad_dru

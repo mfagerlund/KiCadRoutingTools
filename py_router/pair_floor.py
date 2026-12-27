@@ -15,10 +15,7 @@ import copy
 
 import numpy as np
 
-
-def armed() -> bool:
-    from fab_tiers import get_escalation_policy
-    return get_escalation_policy()[0] == 'board'
+from pair_exchange import board_run
 
 
 def install(config, pcb_data, routed_net_ids, net_clearances) -> None:
@@ -29,7 +26,7 @@ def install(config, pcb_data, routed_net_ids, net_clearances) -> None:
     type-scoped rules split the routed nets (their stamps are one shared
     value over the groups, not a floor)."""
     nc = net_clearances or {}
-    if not nc or not routed_net_ids or not armed():
+    if not nc or not routed_net_ids or not board_run():
         return
     sc = config.scoped_clearance
     if sc is not None and len(sc.reps) > 1:
