@@ -679,20 +679,27 @@ class GridRouteConfig:
         except Exception:                                      # noqa: BLE001
             return out
         try:
+            # A rule not resolved per net (an area, a courtyard) keeps the fab
+            # floor of the kinds it sets; a ring rule sets both sizes of a via.
+            held = {k for r in rules.rules if r.unsupported for k in r.constraints}
             for kind, typ, key in (('track_width', 'track', 'track_width'),
                                    ('via_diameter', 'via', 'via_diameter'),
                                    ('hole_size', 'via', 'via_drill')):
+                facts = {'via_type': 'through'} if rescue and typ == 'via' else {}
                 c = rules.resolve_for_copper(
-                    kind, rules.item_for_net(net_id or 0, typ, layer), None, layer)
+                    kind, rules.item_for_net(net_id or 0, typ, layer, **facts), None, layer)
                 v = c.min
-                # A rule bound by a courtyard is not resolved per net: the
-                # fab floor then stays.
-                if rescue and c.fab_bound and not any(
-                        r.courtyard_condition is not None and kind in r.constraints
-                        for r in rules.rules):
+                if (rescue and c.fab_bound and kind not in held
+                        and not (typ == 'via' and 'annular_width' in held)):
                     v = c.kicad_min or v
                 if v:
                     out[key] = v
+            if rescue:
+                # Two sizes lowered apart must still leave a ring.
+                from fab_tiers import min_via_annular_ring
+                ring = min_via_annular_ring(len(self.layers))
+                out['annular'] = max(out.get('annular', 0.0), ring or 0.0,
+                                     rules.board_min.get('min_via_annular_width') or 0.0)
         except Exception:                                      # noqa: BLE001
             return out
         return out

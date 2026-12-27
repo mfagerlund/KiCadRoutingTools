@@ -8,8 +8,9 @@ tried. Rows, each read off the rescue's own rungs and size ladder:
   A. board minimums below the fab floors: the smallest rung is the board's
   B. board minimums above the fab floors: they bind
   C. .kicad_dru minimums between the two bind; so does a layer-scoped one
-  D. a via rule bound by a courtyard: the fab floor stays
+  D. a via or ring rule bound by a courtyard or an area: the fab floor stays
   E. fab and off rungs, and rule_floors outside a rescue: unchanged
+  F. a via-type rule binds; two sizes lowered apart still leave a ring
 
     python3 tests/test_2244_rescue_reaches_board_floors.py
 """
@@ -91,6 +92,20 @@ def main():
                  '(rule y (condition "A.insideCourtyard(\'U1\')")'
                  ' (constraint via_diameter (min 0.4mm)))')
     check('D. courtyard via rule', (d[0][0], d[1][0]), (fab['via_diameter'],) * 2)
+
+    for name, cond, con in (
+            ('area via rule', "A.insideArea('Z')", '(constraint via_diameter (min 0.4mm))'),
+            ('courtyard ring rule', "A.insideCourtyard('U1')",
+             '(constraint annular_width (min 0.1mm))')):
+        d = smallest('board', l4, *small, 0.10, f'(rule y (condition "{cond}") {con})')
+        check(f'D. {name}', (d[0][0], d[1][0]), (fab['via_diameter'],) * 2)
+
+    f = smallest('board', l4, *small, 0.10,
+                 '(rule t (condition "A.Via_Type == \'Through\'")'
+                 ' (constraint via_diameter (min 0.4mm)))')
+    check('F. via-type rule', (f[0][0], f[1][0]), (0.40, 0.40))
+    f = smallest('board', l4, 0.25, 0.30, 0.10)
+    check('F. a ring is left round the hole', (f[0][:2], f[1][:2]), ((0.40, 0.30),) * 2)
 
     check('E. outside a rescue', a[2]['via_diameter'], fab['via_diameter'])
     check('E. fab: no Board Setup floor', smallest('fab', l4, 0.60, 0.35, 0.20)[2], {})
