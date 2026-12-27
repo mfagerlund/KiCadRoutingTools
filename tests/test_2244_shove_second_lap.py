@@ -17,6 +17,9 @@ Rows:
   5. copper laid in the same attempt is a wall in the first lap; in the second
      it can be cut, each cut of a net making the next one dearer. Held copper
      never moves.
+  6. several orders of joins at once (KICAD_SHOVE_ORDERS): the one that
+     leaves the fewest open is taken, the same board and log on one core and
+     on six; DRC clean under fine and coarse rules.
 
     python3 tests/test_2244_shove_second_lap.py [row ...]
 """
@@ -171,9 +174,55 @@ def row5_price(_tmp):
           f'second lap: dearer each time ({a}, {b})')
 
 
+def row6_orders(tmp):
+    print('6. several orders at once')
+    import env_knobs
+    import par
+    import shove_escape as sh
+    real, was = sh.close, (env_knobs.CORES, env_knobs.SHOVE_ORDERS)
+    forks = hasattr(os, 'fork') and hasattr(os, 'memfd_create')
+
+    def close(bd, net, pads, name=str, **kw):
+        # all three join in one order only: E, C, A
+        first = {'A': 'C', 'C': 'E'}.get(name(net))
+        if first and first not in {name(s.net) for s in bd.segs}:
+            return False
+        return real(bd, net, pads, name, **kw)
+    sh.close = close
+    try:
+        for tag, r in RULES:
+            got = {}
+            for n_orders, cores in ((0, 1), (6, 1), (6, 6)):
+                env_knobs.SHOVE_ORDERS, env_knobs.CORES = n_orders, cores
+                par.leaf_reset()
+                own = os.path.join(tmp, f'{tag}{n_orders}{cores}')
+                os.mkdir(own)
+                n, log, _same, path = base._stage(own, r=r, twice=2)
+                got[n_orders, cores] = (n, base._geometry(path),
+                                        re.sub(r'\([0-9, ]+ s\)|[0-9.]+ s\b',
+                                               '', log))
+                fired = re.findall(r'(\d+) orders, open ([0-9, ]+)', log)
+                check(bool(fired) == (n_orders > 1),
+                      f'{tag}, {n_orders} orders, {cores} core(s): {fired}, '
+                      f'{n} closed')
+                check(not base._left(own), 'no file left')
+            check(got[6, 1] == got[6, 6] and got[6, 1][0] > got[0, 1][0],
+                  f'{tag}: more closed ({got[6, 1][0]}, {got[0, 1][0]} by one '
+                  f'order), the same on six cores (forks: {forks})')
+            ref = base._referee(path)
+            if ref is None:
+                print(f'SKIP {tag}: no kicad-cli')
+            else:
+                check(ref == (3 - got[6, 6][0], []),
+                      f'{tag}: kicad-cli DRC (open, errors) {ref}')
+    finally:
+        sh.close = real
+        env_knobs.CORES, env_knobs.SHOVE_ORDERS = was
+
+
 def main():
     rows = [row1_closes, row2_not_needed, row3_only_better, row4_default_path,
-            row5_price]
+            row5_price, row6_orders]
     want = {int(a) for a in sys.argv[1:] if a.isdigit()}
     for i, row in enumerate(rows, 1):
         if not want or i in want:

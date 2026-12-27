@@ -1753,6 +1753,35 @@ def note(bd, join):
             bd.owner.setdefault(id(o), (o, join))
 
 
+def pack(bd):
+    """What the joins made of the board, to go from one process to another
+    (`unpack`): its pieces, those of the parsed board by their place in it,
+    and which join laid the new ones."""
+    def rows(items, parsed):
+        at = {id(o): k for k, o in enumerate(parsed)}
+        return [at[id(o.orig)] if o.orig is not None
+                else (o, bd.owner.get(id(o), (o, None))[1]) for o in items]
+    return rows(bd.segs, bd.pcb.segments), rows(bd.vias, bd.pcb.vias)
+
+
+def unpack(bd, packed):
+    """`bd`, a board as parsed, now as the one that was packed."""
+    def items(rows, mine, parsed):
+        by = {id(o.orig): o for o in mine}
+        out = []
+        for r in rows:
+            if isinstance(r, tuple):
+                if r[1] is not None:
+                    bd.owner[id(r[0])] = r
+                out.append(r[0])
+            else:
+                out.append(by[id(parsed[r])])
+        return out
+    bd.segs = items(packed[0], bd.segs, bd.pcb.segments)
+    bd.vias = items(packed[1], bd.vias, bd.pcb.vias)
+    return bd
+
+
 def nearest(items, net, points):
     """Those `items` (Seg / Via, not of `net`) that lie nearest to each of
     `points`."""

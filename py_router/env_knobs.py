@@ -538,6 +538,9 @@ def refresh() -> None:
     # lap run before the reconciliation laps, which then see only what it leaves open; and the nets a plan has no
     # way for asked in one turn per pass, not in turns of other orders.
     g['SHOVE_FIRST'] = _opt_in('KICAD_SHOVE_FIRST')
+    # (--escalation board) How many orders of the joins a round of the negotiating shove lap tries, each by a process of
+    # its own (0 or 1: one, as before). The same orders and the same choice for any number of cores.
+    g['SHOVE_ORDERS'] = _i('KICAD_SHOVE_ORDERS', 0)
     g['BOXED_ONCE'] = _opt_in('KICAD_BOXED_ONCE')
     # ...and the plan asked to give way once more after the rescue (0: not; the shove asks for the same pads later).
     g['LATE_GIVE_WAY'] = _s('KICAD_LATE_GIVE_WAY') != '0'

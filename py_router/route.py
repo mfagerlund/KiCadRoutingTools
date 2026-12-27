@@ -2264,6 +2264,38 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
             out = [j for j in jobs if j not in order]
             return order + out, last + out
 
+        def _best_order(order, n, stuck, best, tried):
+            """(order, what _join_all says of it) of the order that leaves
+            the fewest pads open, the first of those: `order`, whose first
+            `n` jobs found no way before, those turned round, and shuffles of
+            them and of all. Each is joined by a process of its own."""
+            import random
+            free = [j for j in order if j not in stuck]
+            end = [j for j in order if j in stuck]
+            some = [order, free[:n][::-1] + free[n:] + end]
+            for k in range(2, 4 * env_knobs.SHOVE_ORDERS):
+                a, b = (free[:n], free[n:]) if k % 2 else (free[:], [])
+                random.Random(1000 * len(tried) + k).shuffle(a)
+                some.append(a + b + end)
+            todo = []
+            for o in some:
+                if o not in todo and (o is order or o not in tried):
+                    todo.append(o)
+            todo = todo[:env_knobs.SHOVE_ORDERS]
+
+            def _one(o):
+                t = _time.time()
+                bd, *said = _join_all(o, avoid, best)
+                return _sh.pack(bd), said, _time.time() - t
+            got = _par.each([lambda o=o: _one(o) for o in todo])
+            tried += todo[1:]
+            left = [len(s[1]) + len(s[2]) for _b, s, _t in got]
+            print(f"  Shove escape: {len(todo)} orders, open "
+                  f"{', '.join(map(str, left))} ("
+                  f"{', '.join(f'{t:.0f}' for _b, _s, t in got)} s)")
+            k = left.index(min(left))
+            return todo[k], (_sh.unpack(_board(avoid), got[k][0]), *got[k][1])
+
         def _orders(order, last, best, stuck, gated, line, kept, rounds):
             """Other orders of the joins than `order`, which left the pads
             `last` open (`stuck` of them on the board as it was too), each to
@@ -2292,7 +2324,11 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                 tried.append(order)
                 print(f"  Shove escape: {best} pad(s) left open; again "
                       f"with {len(front)} of them first")
-                bd, won, lost, rest, none = _join_all(order, avoid, best)
+                if again[0] and env_knobs.SHOVE_ORDERS > 1:
+                    order, (bd, won, lost, rest, none) = _best_order(
+                        order, len(front), stuck, best, tried)
+                else:
+                    bd, won, lost, rest, none = _join_all(order, avoid, best)
                 stuck |= none
                 last, held = lost + rest, []
                 if len(last) >= best:
