@@ -244,7 +244,7 @@ try:
         routing_defaults.RESCUE_MAX_ITERATIONS = keep
     check('9b. the rescue\'s budget cut short of the way: CAGED', got is True, got)
     check('9c. the rescue asks its gaps in the same window', 'gap_window(gap, config, fit_gap)' in
-          inspect.getsource(net_rescue._attempt_edge) and 'gap_window(gap' in inspect.getsource(_org))
+          inspect.getsource(net_rescue._attempt_edge_here) and 'gap_window(gap' in inspect.getsource(_org))
 
     # 7. a remedy's selection: the raster alone
     fence = {i for i, nn in off.nets.items() if nn.name == 'FENCE'}

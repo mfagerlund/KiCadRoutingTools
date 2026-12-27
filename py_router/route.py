@@ -1444,7 +1444,7 @@ def _stranded_pad_lap(output_file, rk, filter_names, project_from=None):
                     why = f"pour pad(s) lost on {', '.join(lost)}"
                 elif _stranded(broken_a) >= _stranded(broken):
                     why = "stranded pads did not fall"
-            except Exception as e:  # the lap is optional; the board stays
+            except (Exception, SystemExit) as e:  # the lap is optional; the board stays
                 why = f"{type(e).__name__}: {e}"
             if not why:
                 shutil.copyfile(tmp, output_file)
@@ -1463,7 +1463,7 @@ def _stranded_pad_lap(output_file, rk, filter_names, project_from=None):
                 print(f"  Stranded-pad lap: {net} not kept ({why}); board "
                       f"unchanged")
             _clean_tmp()
-    except Exception as e:  # the lap is optional; what it kept stays
+    except (Exception, SystemExit) as e:  # the lap is optional; what it kept stays
         print(f"  Stranded-pad lap: stopped ({type(e).__name__}: {e}); "
               f"{closed} net(s) closed before it")
     finally:
