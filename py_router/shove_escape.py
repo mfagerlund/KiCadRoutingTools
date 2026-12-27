@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__),
 import rust_alloc  # noqa: F401  (before grid_router loads, #419)
 from grid_router import (ShovePolys, shove_groups, shove_search, shove_stamp,
                          shove_pt_seg as _pt_seg, shove_seg_seg as _seg_seg)
+import par
 from net_keepouts import derive_mating_keepouts
 
 EPS = 1e-4                 # mm, slack of every exact comparison (KiCad: 1 nm)
@@ -366,6 +367,7 @@ class Board:
                         + list(rules.track_min_of.values())
                         + [max(v) for v in rules.via_min_of.values()]) / 2
         self.paths = {}           # what _search found, by all it read
+        self.stage = None         # the stage run, where its searches are kept
         self.nets = {o.net for os in (self.segs, self.vias, self.pads)
                      for o in os}
         self.asked = {}           # net -> what most_asked said
@@ -933,7 +935,15 @@ def _search(bd, net, src, dst, box, walls, pour=False, at=None):
     of the stage, ask for the same search on the same copper many times."""
     key = _search_key(bd, net, src, dst, box, walls, pour, at)
     if key not in bd.paths:
-        bd.paths[key] = _find_path(bd, net, src, dst, box, walls, pour, at)
+        # (`stage` stands for what no search of one stage run sees change; the
+        # pour's islands do, and `key` does not say them)
+        bd.paths[key] = par.leaf(
+            None if bd.stage is None else par.key_of(
+                'shove path', bd.stage, key,
+                [(l, len(p), np.asarray(p, float).tobytes())
+                 for l, p in bd.pours.get(net) or ()] if pour else ''),
+            lambda: _find_path(bd, net, src, dst, box, walls, pour, at),
+            'a shove path')
     return bd.paths[key]
 
 

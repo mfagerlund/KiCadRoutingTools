@@ -1665,6 +1665,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
     from concurrent.futures import ThreadPoolExecutor
     import numpy as _np
     import pair_exchange as _px
+    import par as _par
     if not _px.opt_in() or os.environ.get('KICAD_SHOVE_ESCAPE', '1') == '0':
         return []         # (--escalation board only, #2244)
     if not output_file.endswith('.kicad_pcb'):
@@ -1756,9 +1757,11 @@ def _shove_escape_stage(output_file, config, project_from=None,
         the jobs joined one after the other; ends at `most` with no way."""
         bd = _sh.Board(pcb, rules, fills, hold)
         bd.avoid = avoid
-        bd.paths, bd.fixed_maps, bd.reach = known
+        bd.paths, bd.fixed_maps, bd.reach, bd.stage = known
         won, lost, stuck = {}, [], set()
-        for k, job in enumerate(order):
+        # (a pad that finds no way leaves the board as it was: the later ones
+        # can be searched ahead)
+        for k, job in _par.spread(enumerate(order), lambda: len(won)):
             if len(lost) >= defaults.SHOVE_NOT_CLOSED_BUDGET:
                 print(f"  Shove escape: {len(lost)} pads found no way, the "
                       f"budget -- the rest left as they are")
@@ -1822,7 +1825,8 @@ def _shove_escape_stage(output_file, config, project_from=None,
                    + [v[0] or min(v[1], used_w.get(i, v[1]))
                       for (i, _l), v in rules.width_on.items()])
         before = kbefore = after = unasked = None
-        known = {}, {}, {}      # what the searches found, for all passes
+        # what the searches found, for all passes, and this stage run's name
+        known = {}, {}, {}, _uuid.uuid4().hex
         src = output_file        # the board as it was
 
         def _judge(bd, won):
@@ -2030,7 +2034,8 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 # [(place in todo, no way found by then, the board and pours
                 # before the join, the joins with it, its pad)]
                 run, trial = [], won
-                for k in range(at_, len(todo)):
+                for k in _par.spread(range(at_, len(todo)),
+                                     lambda: len(run)):
                     if none >= defaults.SHOVE_NOT_CLOSED_BUDGET:
                         break
                     if len(trial) + len(todo) - k <= most:
@@ -2113,7 +2118,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
             _was()
             bd = _sh.Board(pcb, rules, fills, hold)
             bd.avoid = avoid
-            bd.paths, bd.fixed_maps, bd.reach = known
+            bd.paths, bd.fixed_maps, bd.reach, bd.stage = known
             one = _singly(bd, {}, [j for j in jobs if j not in noway])
             if one is None:
                 return []
@@ -2232,7 +2237,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
                     _stage_lap_board(output_file, held_)
                     bd = _sh.Board(pcb, rules, fills, hold)
                     bd.avoid = avoid
-                    bd.paths, bd.fixed_maps, bd.reach = known
+                    bd.paths, bd.fixed_maps, bd.reach, bd.stage = known
                     one = _singly(bd, {}, [j for j in jobs if j not in stuck],
                                   n_)
                     if one is not None and one[2] > n_:

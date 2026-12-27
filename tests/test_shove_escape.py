@@ -1030,6 +1030,53 @@ def row25_judged_together(tmp):
         sh.close, route._shove_kicad_drc = real, kd
 
 
+def row26_cores(tmp):
+    print('26. searched ahead on six cores: the copper and the log of one')
+    import re
+    import env_knobs
+    import par
+    was = env_knobs.CORES, env_knobs.PAR_CHECK
+    forks = hasattr(os, 'fork') and hasattr(os, 'memfd_create')
+    try:
+        for tag, r in (('fine', FINE), ('coarse', COARSE)):
+            got = {}
+            for cores, again in ((1, False), (6, False), (6, True)):
+                env_knobs.CORES, env_knobs.PAR_CHECK = cores, again
+                par.leaf_reset()
+                # a folder each: some notes are printed once per board
+                own = os.path.join(tmp, f'{tag}{cores}{again}')
+                os.mkdir(own)
+                n, log, _same, path = _stage(own, r=r, twice=2, wall_far=True)
+                said = dict(par._SAID)
+                got[cores, again] = (n, _geometry(path),
+                                     re.sub(r'[0-9.]+ s\b', '', log))
+                check(said['calls'] > 0 and said['wrong'] == 0
+                      and (said['ahead'] > 0) == (cores > 1 and forks),
+                      f'{tag}, {cores} core(s), check {again}: {said}')
+                check(not _left(own), 'no file left')
+            check(got[1, False][0] == 2
+                  and all(g == got[1, False] for g in got.values()),
+                  f'{tag}: the same copper and log, '
+                  f'{got[1, False][0]} nets closed')
+            ref = _referee(path)
+            if ref is None:
+                print(f'SKIP {tag}: no kicad-cli')
+            else:
+                check(ref == (1, []),
+                      f'{tag}: kicad-cli DRC (open, errors) {ref}')
+    finally:
+        env_knobs.CORES, env_knobs.PAR_CHECK = was
+
+
+def _geometry(path):
+    from kicad_parser import parse_kicad_pcb
+    with contextlib.redirect_stdout(io.StringIO()):
+        p = parse_kicad_pcb(path)
+    return ([(s.net_id, s.layer, s.width, s.start_x, s.start_y, s.end_x,
+              s.end_y) for s in p.segments],
+            [(v.net_id, v.x, v.y, v.size, v.drill) for v in p.vias])
+
+
 def main():
     rows = (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
@@ -1038,7 +1085,8 @@ def main():
                 row15_moved_pour, row16_weld, row17_loose, row18_again,
                 row19_fingers, row20_blame, row21_width_per_layer,
                 row22_groups, row23_from_the_start,
-                row24_order_repaired, row25_judged_together)
+                row24_order_repaired, row25_judged_together,
+                row26_cores)
     want = set(sys.argv[1:])            # row numbers; none = all
     for n, row in enumerate(rows, 1):
         if not want or str(n) in want:
