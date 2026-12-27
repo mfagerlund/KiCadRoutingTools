@@ -518,7 +518,7 @@ src/
   Point, track and polygon distances, the cost raster's stamps and a net's joined groups, float for float what the Python
   and numpy they replace gave. `tests/test_shove_geom_parity.py` holds them to that.
 - **`plan_search`: the costs swept a tile at a time first** (`plan_sweep.rs`). The search in order then enters only the cells a best way
-  can lie on: the same way, some 9 times sooner on the costly searches of a dense board. Costs are counted in whole units there, so no
+  can lie on: the same way, some 8 times sooner on the costly searches of a dense board. Costs are counted in whole units there, so no
   rounding error builds up along a way. Without AVX2 it runs as before.
   `tests/test_plan_search_same_way.py` holds it to the Python's.
 

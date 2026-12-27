@@ -1237,6 +1237,7 @@ _EXHAUSTED_HITS = [0]
 def exhausted_reset() -> None:
     """A new board: forget the last board's exhausted searches."""
     _EXHAUSTED.clear()
+    _LARGE.clear()
     _EXHAUSTED_HITS[0] = 0
 
 
@@ -1254,19 +1255,58 @@ def _shown(cls):
     return got
 
 
+#: id -> (a large dict or list, the items it had, its `_value_bytes`). A config
+#: carries the board's rules, hundreds of KB on a large board, and every rung
+#: of the rescue makes a key of them.
+_LARGE: Dict[int, tuple] = {}
+_LARGE_BYTES = 4096
+
+
+def _items_of(v) -> list:
+    return [*v, *v.values()] if type(v) is dict else list(v)
+
+
+def _same_items(v, items) -> bool:
+    """Whether `v` holds the very objects of `items`, in their order."""
+    now = _items_of(v)
+    return len(now) == len(items) and all(map(operator.is_, now, items))
+
+
+def _never_changes(x) -> bool:
+    kind = type(x)
+    if kind is tuple or kind is frozenset:
+        return all(map(_never_changes, x))
+    return x is None or kind in (str, int, float, bool, bytes)
+
+
 def _value_bytes(v) -> bytes:
     """Bytes that are equal only where repr(v) is, for a digest: marshal walks
     numbers, strings and lists of them about ten times faster than repr writes
-    them out. What marshal cannot take goes in as its repr. (Equal values can
+    them out. What marshal cannot take goes in as its repr, and a large dict or
+    list as the hash of its bytes, kept while it holds the same objects. (Equal values can
     give different bytes, a set in another order: that costs one more search,
     never a wrong skip.)"""
+    kind = type(v)
+    seen = _LARGE.get(id(v)) if kind is dict or kind is list else None
+    if seen is not None and seen[0] is v and _same_items(v, seen[1]):
+        return seen[2]
     try:
-        return b'm' + marshal.dumps(v, 2)
+        got = b'm' + marshal.dumps(v, 2)
     except ValueError:
         pass
+    else:
+        if len(got) < _LARGE_BYTES or (kind is not dict and kind is not list):
+            return got
+        got = b'h' + hashlib.sha256(got).digest()
+        items = _items_of(v)
+        if all(map(_never_changes, items)):
+            while len(_LARGE) >= 32:
+                del _LARGE[next(iter(_LARGE))]
+            _LARGE[id(v)] = (v, items, got)
+        return got
     if is_dataclass(v) and not isinstance(v, type):
-        names, get = _shown(type(v))
-        return b'd' + _joined([type(v).__qualname__.encode()]
+        names, get = _shown(kind)
+        return b'd' + _joined([kind.__qualname__.encode()]
                               + [_value_bytes(x) for x in get(v)])
     return b'r' + repr(v).encode('utf-8', 'surrogatepass')
 

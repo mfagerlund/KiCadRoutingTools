@@ -154,6 +154,38 @@ def test_config_key_covers_nested_edits():
         pair_exchange.opt_in = real
 
 
+def test_large_container_kept_bytes():
+    """A large dict or list keeps its bytes only while it holds the same
+    objects in the same order; each edit in place reads as a fresh one would."""
+    def fresh(v):
+        nr._LARGE.clear()
+        return nr._value_bytes(v)
+
+    names = {f'U{i}': frozenset({f'group {i}', f'sheet {i % 7}'}) for i in range(900)}
+    rows = [(i, i / 7.0, f'net {i}') for i in range(900)]
+    for v, edits in ((names, (lambda: names.update(U5=frozenset({'x'})),
+                              lambda: names.pop('U6'),
+                              lambda: names.update(U0=names.pop('U0')),
+                              lambda: names.update(new=frozenset()))),
+                     (rows, (lambda: rows.__setitem__(3, (3, 0.5, 'net 3')),
+                             lambda: rows.append((1, 2.0, '')),
+                             lambda: rows.reverse(),
+                             lambda: rows.__setitem__(0, (rows[0][0], 0.0, ''))))):
+        seen = {nr._value_bytes(v)}
+        assert id(v) in nr._LARGE and nr._value_bytes(v) in seen
+        for n, edit in enumerate(edits, 2):
+            edit()
+            got = nr._value_bytes(v)
+            assert got == nr._value_bytes(v) == fresh(v)
+            seen.add(got)
+            assert len(seen) == n
+    # What can change inside is written out each time
+    deep = [[float(i)] for i in range(2000)]
+    was = nr._value_bytes(deep)
+    assert id(deep) not in nr._LARGE
+    deep[7][0] = -1.0
+    assert nr._value_bytes(deep) != was
+
 if __name__ == '__main__':
     for name, fn in sorted(globals().items()):
         if name.startswith('test_') and callable(fn):
