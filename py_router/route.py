@@ -1698,10 +1698,21 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 for c in _kef.exact_clusters(pcb, i, mine) if c['pads']]
         return list(parts[i][1])
 
-    def _open(path):
+    asides = []     # what other cores work out meanwhile (par.aside)
+
+    def _ahead(fn, check=True):
+        asides.append(_par.aside(fn, check))
+        return asides[-1]
+
+    def _open(path, parsed=None):
         """(pcb, {net id: [(x, y)] open pads}, {pour id: [(layer, poly)] of
-        its main body})."""
+        its main body}). `parsed(pcb)` is called as soon as the board is
+        read."""
+        refill = _ahead(lambda: _kef.refill_for_another(
+            path, project_from=project_from))
         pcb = parse_kicad_pcb(path)
+        if parsed is not None:
+            parsed(pcb)
         pour = {z.net_id for z in pour_zones(pcb.zones)}
         g = _grade(pcb, [i for i in (pcb.pads_by_net or {})
                          if i and i not in pour])
@@ -1710,9 +1721,11 @@ def _shove_escape_stage(output_file, config, project_from=None,
         isl = None
         if pour and len(pcb.board_info.board_outlines or []) < 2:
             try:
-                isl = _kef.refill_islands(path, project_from=project_from)
+                isl = _kef.take_refill(refill.get())
             except Exception:                                    # noqa: BLE001
                 isl = None
+        else:
+            refill.drop()
         fills = {}
         if isl is not None:
             li = {l: k for k, l in enumerate(pcb.board_info.copper_layers)}
@@ -1824,10 +1837,16 @@ def _shove_escape_stage(output_file, config, project_from=None,
                     for i, w in rules.track_min_of.items()]
                    + [v[0] or min(v[1], used_w.get(i, v[1]))
                       for (i, _l), v in rules.width_on.items()])
-        before = kbefore = after = unasked = None
+        after = unasked = None
         # what the searches found, for all passes, and this stage run's name
         known = {}, {}, {}, _uuid.uuid4().hex
         src = output_file        # the board as it was
+        # what both DRCs say of it (a copy under another name says the same)
+        before = _ahead(lambda: _drc(src, pcb, rules))
+        # (KiCad's counts of hole clearances differ from run to run)
+        kbefore = _ahead(lambda: _shove_kicad_drc(src, project_from, cli),
+                         check=False)
+        n_stage = len(asides)
 
         def _judge(bd, won):
             """(why not, joins to blame, new copper KiCad refuses, nets
@@ -1836,8 +1855,10 @@ def _shove_escape_stage(output_file, config, project_from=None,
             has failed: the router's DRC of it waits for _whole, which only a
             caller that needs all its reasons and all the nets to blame
             asks."""
-            nonlocal before, kbefore, after, unasked
+            nonlocal after, unasked
             unasked = None
+            while len(asides) > n_stage:         # (of the board judged last)
+                asides.pop().drop()
             gone_s, gone_v, new_s, new_v = _sh.changes(bd)
             _stage_lap_board(src, tmp)
             loose = []
@@ -1856,7 +1877,11 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 [dict(x=v.x, y=v.y, size=v.size, drill=v.drill,
                       layers=['F.Cu', 'B.Cu'], net_id=v.net) for v in new_v],
                 net_id_to_name=names)
-            pcb_a, bad_a, fills_a = _open(tmp)
+            kafter = _ahead(lambda: _shove_kicad_drc(tmp, project_from, cli),
+                            check=False)
+            found = []
+            pcb_a, bad_a, fills_a = _open(tmp, lambda p: found.append(
+                _ahead(lambda: _drc(tmp, p, rules))))
             after = bad_a, fills_a
             blame, why, off = set(), [], []
             new = [(o, names.get(o.net)) for o in new_s + new_v]
@@ -1896,11 +1921,9 @@ def _shove_escape_stage(output_file, config, project_from=None,
                     why.append(f"{names.get(job[0])} still open")
 
             def _ask_drc():
-                nonlocal before
-                if before is None:
-                    before = _drc(src, pcb, rules)
-                for key, rows in _drc(tmp, pcb_a, rules).items():
-                    n = len(rows) - len(before.get(key, ()))
+                old = before.get()
+                for key, rows in found[0].get().items():
+                    n = len(rows) - len(old.get(key, ()))
                     if n <= 0:
                         continue
                     ids = {i for i, nm in names.items() if nm in key[1:]}
@@ -1913,14 +1936,14 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 unasked = _ask_drc
             else:
                 _ask_drc()
-            if not why:
-                with ThreadPoolExecutor(2) as ex:
-                    ka = ex.submit(_shove_kicad_drc, tmp, project_from, cli)
-                    if kbefore is None:
-                        kbefore = _shove_kicad_drc(src, project_from,
-                                                   cli)
+            if why:
+                kafter.drop()
+            else:
+                with ThreadPoolExecutor(1) as ex:
+                    ka = ex.submit(kafter.get)
+                    kbefore_ = kbefore.get()
                     kafter = ka.result()
-                if kbefore is None or kafter is None:
+                if kbefore_ is None or kafter is None:
                     print("  Shove escape: not kept (no verdict from "
                           "kicad-cli); board "
                       f"{state}")
@@ -1930,7 +1953,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 # shows. Between two items that both stood there before it
                 # is no finding of this change.
                 old = _shove_old_items(src, pcb_a, gone_s, gone_v)
-                for key, n in (kafter[0] - kbefore[0]).items():
+                for key, n in (kafter[0] - kbefore_[0]).items():
                     if key[0] in _PAIR_FINDINGS and len(key) == 3 \
                             and set(key[1:]) <= old:
                         continue
@@ -1949,7 +1972,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
                                f"{sorted(kafter[1][key])}")
                 won_n = {names.get(j[0]) for j in won}
                 for nm in set(kafter[2]) | won_n:
-                    was = kbefore[2][nm]
+                    was = kbefore_[2][nm]
                     if kafter[2][nm] > max(0, was - (nm in won_n)):
                         ids = {i for i, n in names.items() if n == nm}
                         blame |= _of(ids, [] if ids & set(fills) else [
@@ -2279,6 +2302,8 @@ def _shove_escape_stage(output_file, config, project_from=None,
               f"{state}")
         return closed
     finally:
+        for a in asides:
+            a.drop()
         _clean_tmp()
 
 

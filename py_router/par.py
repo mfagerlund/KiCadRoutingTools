@@ -12,6 +12,9 @@ function of the copper near it. So:
   hand back is the answers of their pure calls. A child that ran on a board that has changed since asked other calls:
   their keys are never asked for here, and what it did is lost, nothing more.
 
+`aside(fn)` is the third way: one long call this process will ask for later, on what it knows now (a DRC of a file just
+written), worked out by a child meanwhile.
+
 At one core, or where a process cannot fork (Windows), `spread` is a plain loop, and `leaf` still answers a call made
 before on the same copper. Only a run under `--escalation board` uses either (pair_exchange.opt_in).
 
@@ -19,9 +22,11 @@ KRT_CORES: how many processes at once (1: no fork). Unset: the cores this proces
 KRT_PAR_CHECK=1: each answer taken from the store is worked out again and compared: a difference is a key that leaves out
 something its call reads, and is said in the log (`PAR CHECK`).
 """
+import contextlib
 import ctypes
 import gc
 import hashlib
+import io
 import os
 import pickle
 import select
@@ -41,10 +46,12 @@ _KEPT_MAX = 1 << 30
 CHECKING = [False]
 
 #: What the run did, for `report`.
-_SAID = dict(calls=0, kept=0, ahead=0, forks=0, waits=0, waited=0.0, fork_s=0.0, work=0.0, wrong=0)
+_SAID = dict(calls=0, kept=0, ahead=0, forks=0, waits=0, waited=0.0, fork_s=0.0, work=0.0, wrong=0, aside=0,
+             aside_s=0.0)
 
 _HUB = None         # the parent's end of the children there are (_Hub)
 _ME = None          # in a child: its own end (_Child)
+_ASIDE = set()      # the children of `aside` there are
 
 _MSG = struct.Struct('<iBi16sQQ')
 _BEGIN, _END, _START, _DONE, _FAIL = range(5)
@@ -106,7 +113,9 @@ def report() -> None:
         s = _SAID
         print(f"Cores: {cores()}; {s['calls']} kept call(s): {s['kept']} answered from the store, {s['ahead']} of them run "
               f"ahead; {s['work']:.1f}s worked out here, {s['waits']} wait(s) {s['waited']:.1f}s, {s['forks']} fork(s) "
-              f"{s['fork_s']:.1f}s, {_KEPT_BYTES[0] / 1e6:.0f} MB" + (f"; {s['wrong']} WRONG" if s['wrong'] else ''))
+              f"{s['fork_s']:.1f}s, {_KEPT_BYTES[0] / 1e6:.0f} MB"
+              + (f"; {s['aside']} call(s) aside, {s['aside_s']:.1f}s waited for" if s['aside'] else '')
+              + (f"; {s['wrong']} WRONG" if s['wrong'] else ''))
 
 
 def key_of(*parts) -> bytes:
@@ -175,6 +184,106 @@ def _check(blob, fn, what):
         at = next((i for i, (a, b) in enumerate(zip(was, now)) if a != b), min(len(was), len(now)))
         print(f"PAR CHECK: a kept answer of {what or 'a call'} is not what the call gives now: "
               f"...{was[max(0, at - 60):at + 60]!r} / ...{now[max(0, at - 60):at + 60]!r}")
+
+
+def _settle_in(out, err):
+    """A child just forked: what it says goes to `out` and `err`, and it takes one core."""
+    gc.freeze()                                     # (a collection leaves the parent's objects, and so its pages, alone)
+    try:
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # (PR_SET_PDEATHSIG: a parent killed takes its children along)
+    except (OSError, AttributeError):
+        pass
+    os.dup2(out, 1)
+    os.dup2(err, 2)
+    try:
+        import grid_router
+        grid_router.plan_search_threads(1)
+    except (ImportError, AttributeError):
+        pass
+
+
+class _Aside:
+    """The answer of `fn()`, there when `get` asks: from the child at work on it, or worked out then."""
+
+    def __init__(self, fn, fork, check):
+        self.fn, self.pid, self.got, self.check = fn, None, None, check
+        if not fork:
+            return
+        self.store, self.said = os.memfd_create('krt-aside'), os.memfd_create('krt-said')
+        sys.stdout.flush()
+        sys.stderr.flush()
+        self.pid = os.fork()
+        if self.pid:
+            _ASIDE.add(self)
+            _SAID['aside'] += 1
+            return
+        code = 1
+        try:
+            # (dropped: it leaves by the way of an exception, so its own child is killed and its folder removed)
+            signal.signal(signal.SIGTERM, lambda *_a: sys.exit(1))
+            null = os.open(os.devnull, os.O_WRONLY)
+            _settle_in(self.said, null)
+            sys.stdout = os.fdopen(1, 'w', encoding='utf-8', errors='surrogateescape')
+            global _ME
+            _ME = _Child(0, null, null)                 # (its own leaves stay its own)
+            blob = memoryview(pickle.dumps(fn(), 5))
+            sys.stdout.flush()
+            while blob:
+                blob = blob[os.write(self.store, blob):]
+            code = 0
+        finally:
+            os._exit(code)
+
+    def _end(self):
+        """Wait for the child. -> (it ended well, its answer, what it printed)"""
+        pid, self.pid = self.pid, None
+        _ASIDE.discard(self)
+        try:
+            ok = os.waitpid(pid, 0)[1] == 0
+        except ChildProcessError:
+            ok = False
+        blob, said = (_whole_file(fd) if ok else b'' for fd in (self.store, self.said))
+        os.close(self.store)
+        os.close(self.said)
+        return ok, blob, said
+
+    def get(self):
+        if self.got is None:
+            if self.pid:
+                t0 = time.perf_counter()
+                ok, blob, said = self._end()
+                _SAID['aside_s'] += time.perf_counter() - t0
+                if ok:
+                    sys.stdout.write(said.decode('utf-8', 'surrogateescape'))
+                    self.got = (pickle.loads(blob),)
+                    if self.check and env_knobs.PAR_CHECK:
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            again = self.fn()
+                        if again != self.got[0]:
+                            _SAID['wrong'] += 1
+                            print('PAR CHECK: a call aside answered otherwise than here')
+            if self.got is None:                        # (no child, or one that failed: its error is this call's)
+                self.got = (self.fn(),)
+        return self.got[0]
+
+    def drop(self):
+        """Nobody will ask."""
+        if self.pid:
+            os.kill(self.pid, signal.SIGTERM)
+            self._end()
+
+
+def _whole_file(fd):
+    os.lseek(fd, 0, os.SEEK_SET)
+    with os.fdopen(os.dup(fd), 'rb') as f:
+        return f.read()
+
+
+def aside(fn, check=True):
+    """`fn()`, begun now by a child where a core is free for it: `.get()` gives its answer (and prints what it printed),
+    `.drop()` ends it unasked, one of the two always. `fn` must read nothing that changes before `get`, and change nothing
+    but its answer; that must pickle. `check`: KRT_PAR_CHECK=1 may ask it twice and compare."""
+    return _Aside(fn, _HUB is None and _ME is None and len(_ASIDE) < cores() - 1 and _opt_in(), check)
 
 
 class _Child:
@@ -346,20 +455,9 @@ class _Hub:
     # -- in a child ------------------------------------------------------------------------------------------------
     def born(self, n, store):
         global _HUB, _ME
-        gc.freeze()                                     # (a collection leaves the parent's objects, and so its pages, alone)
-        try:
-            ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # (PR_SET_PDEATHSIG: a parent killed takes its children along)
-        except (OSError, AttributeError):
-            pass
         null = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(null, 1)
-        os.dup2(null, 2)
+        _settle_in(null, null)
         _HUB, _ME = None, _Child(n, self.w, store)
-        try:
-            import grid_router
-            grid_router.plan_search_threads(1)
-        except (ImportError, AttributeError):
-            pass
 
     def next_item(self):
         """The next item for this child, which holds a core's turn from here to `item_done`; None: no more."""

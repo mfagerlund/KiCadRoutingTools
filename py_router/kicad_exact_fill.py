@@ -568,6 +568,28 @@ def refill_islands(board_file: str, timeout: int = EXACT_FILL_TIMEOUT,
                              project_from=project_from)[0]
 
 
+def refill_for_another(board_file: str, project_from: str = None):
+    """`refill_islands`, by a process that ends after it: with what this one remembers of it, for `take_refill`."""
+    out = refill_islands(board_file, project_from=project_from)
+    mk = _refill_memo_key(board_file, project_from)
+    return out, mk, mk in _REFILL_FAILED, set(_LATER_FORMATS)
+
+
+def take_refill(got):
+    """The islands of `refill_for_another`, remembered here as if this process had asked KiCad."""
+    out, mk, failed, later = got
+    _LATER_FORMATS.update(later)
+    if mk is not None and failed and mk not in _REFILL_FAILED:
+        if len(_REFILL_FAILED) >= _REFILL_MEMO_CAP:
+            _REFILL_FAILED.clear()
+        _REFILL_FAILED.add(mk)
+    if mk is not None and out is not None and mk not in _REFILL_MEMO:
+        if len(_REFILL_MEMO) >= _REFILL_MEMO_CAP:
+            _REFILL_MEMO.pop(next(iter(_REFILL_MEMO)))
+        _REFILL_MEMO[mk] = _own_islands(out)
+    return out
+
+
 def _own_islands(islands):
     """The islands a caller may change without changing the ones they were taken from (their points are tuples)."""
     return {k: [list(ring) for ring in rings] for k, rings in islands.items()}

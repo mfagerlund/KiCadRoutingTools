@@ -1051,7 +1051,9 @@ def row26_cores(tmp):
                 got[cores, again] = (n, _geometry(path),
                                      re.sub(r'[0-9.]+ s\b', '', log))
                 check(said['calls'] > 0 and said['wrong'] == 0
-                      and (said['ahead'] > 0) == (cores > 1 and forks),
+                      and (said['ahead'] > 0) == (cores > 1 and forks)
+                      and (said['aside'] > 3) == (cores > 1 and forks)
+                      and not par._ASIDE,
                       f'{tag}, {cores} core(s), check {again}: {said}')
                 check(not _left(own), 'no file left')
             check(got[1, False][0] == 2
@@ -1088,8 +1090,12 @@ def main():
                 row24_order_repaired, row25_judged_together,
                 row26_cores)
     want = set(sys.argv[1:])            # row numbers; none = all
+    import env_knobs
+    cores = env_knobs.CORES
     for n, row in enumerate(rows, 1):
         if not want or str(n) in want:
+            # a stand-in for KiCad's DRC that counts its calls does so here
+            env_knobs.CORES = 1 if n in (11, 24, 25) else cores
             _in_tmp(row)
     print(f'\n{len(FAILS)} failure(s)')
     return 1 if FAILS else 0
