@@ -1250,9 +1250,6 @@ fn swept_by(ask: &Ask, fine: i32) -> Result<Option<Option<Only>>, ()> {
         }
         // THE CELLS OF A BEST WAY: back from the pads over every step that is as cheap as the cheapest, within what the rounding loses. That
         // is lost once along a whole way, not at every step of it: what a step is dearer than the cheapest is taken from what is left
-        let eps = slack(best);
-        let mut only: Only = FxHashMap::default();
-        let mut todo: BinaryHeap<Reverse<(u32, usize, i64, i64)>> = BinaryHeap::new();
         let g_at = |l: usize, j: i64, i: i64| -> u32 {
             if j < 0 || i < 0 || j >= bh || i >= bw {
                 return INF;
@@ -1262,6 +1259,43 @@ fn swept_by(ask: &Ask, fine: i32) -> Result<Option<Option<Only>>, ()> {
                 s => cells[s as usize * nl + l].g[j as usize & low][i as usize & low],
             }
         };
+        let slack = |steps: u64| (3 * steps + (best as u64 >> 19) + 64).min(slack(best) as u64) as u32;
+        // HOW MUCH THAT IS: what the steps of one way that costs the least lose. The best way costs no more than that one does unrounded,
+        // so counted it is dearer by no more. (Its price does not tell its steps: over ground a hundred times as dear as open ground, a
+        // hundred times too many of them, and then all the board is within what they lose)
+        let mut steps = 0;
+        let mut at = tgt.iter().copied().find(|&(l, j, i)| g_at(l as usize, j, i) == best);
+        while let Some((l, j, i)) = at {
+            let s = slot[(j as usize >> TILE) * tw + (i as usize >> TILE)] as usize;
+            let (y, x, l) = (j as usize & low, i as usize & low, l as usize);
+            let c = &cells[s * nl + l];
+            if c.g[y][x] == 0 {
+                break;
+            }
+            let mut from = (INF, 0, 0, 0);
+            for (dj, di) in [(0i64, 1i64), (0, -1), (1, 0), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                let mut k = c.cost[y][x];
+                if dj != 0 && di != 0 && k < INF {
+                    k = slanted(k).max(c.wall[(y as i64 + 1 + dj) as usize][x + 1]).max(c.wall[y + 1][(x as i64 + 1 + di) as usize]);
+                }
+                from = from.min((g_at(l, j + dj, i + di) + k, l as i64, j + dj, i + di));
+            }
+            if c.wall[y + 1][x + 1] == 0 {
+                for o in (0..nl).filter(|&o| o != l && open[o]) {
+                    from = from.min((cells[s * nl + o].g[y][x] + places[s].via[y][x], o as i64, j, i));
+                }
+            }
+            steps += 1;
+            // (never: no step to it, or more of them than its price buys. The slack is then what the price tells)
+            if from.0 > c.g[y][x] || slack(steps) == slack(u32::MAX as u64) {
+                steps = u32::MAX as u64;
+                break;
+            }
+            at = Some((from.1, from.2, from.3));
+        }
+        let eps = slack(steps);
+        let mut only: Only = FxHashMap::default();
+        let mut todo: BinaryHeap<Reverse<(u32, usize, i64, i64)>> = BinaryHeap::new();
         for &(l, j, i) in &tgt {
             if g_at(l as usize, j, i) <= best + eps {
                 todo.push(Reverse((g_at(l as usize, j, i) - best, l as usize, j, i)));
