@@ -370,7 +370,6 @@ class Board:
                         + list(rules.track_min_of.values())
                         + [max(v) for v in rules.via_min_of.values()]) / 2
         self.paths = {}           # what _search found, by all it read
-        self.work = [0, 0]
         self.nets = {o.net for os in (self.segs, self.vias, self.pads)
                      for o in os}
         self.asked = {}           # net -> what most_asked said
@@ -1423,8 +1422,6 @@ def _close(bd: Board, net, pads, name, log, max_tries, lead):
         bd.cuts = Counter()          #  over in one is dear in the next)
     walls: List[Tuple[int, float, float, float]] = []
     for attempt in range(bd.tries or max_tries):
-        if bd.work[1] and bd.work[0] >= bd.work[1]:
-            break
         moved: List[int] = []
         widths = {}
         queue = [(net, None)]
@@ -1436,7 +1433,6 @@ def _close(bd: Board, net, pads, name, log, max_tries, lead):
                 range(len(queue)), key=lambda i: lead.index(queue[i][0])
                 if queue[i][0] in lead else len(lead)) if lead else 0)
             joins += 1
-            bd.work[0] += 1
             if joins > (bd.joins or MAX_JOINS):
                 fail = (m, 'too many nets to move')
                 break

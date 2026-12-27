@@ -11,7 +11,8 @@ Rows:
   2. nothing left open by the first lap: no second one, and the board is the
      one the first lap alone gives. The same where only held pads stay open.
   3. the second lap's board is taken only when fewer pads are open on it, and
-     a lap that stops leaves the first one's. No file stays behind.
+     a lap that stops leaves the first one's. No file stays behind. The
+     second starts from the first one's order of joins and its open pads.
   4. no lap at all without --escalation board.
   5. copper laid in the same attempt is a wall in the first lap; in the second
      it can be cut, each cut of a net making the next one dearer. Held copper
@@ -106,6 +107,12 @@ def row3_only_better(tmp):
 
         def lap(path, _c, _p=None, _r=None, again=(0, 0), about=None):
             calls.append(again)
+            if again[0]:
+                check(about.get('order') == 'the order'
+                      and about.get('best') == first - held,
+                      f"handed the first lap's order and count ({about})")
+            else:
+                about['order'] = 'the order'
             left = second if again[0] else first
             if isinstance(left, Exception):
                 raise left

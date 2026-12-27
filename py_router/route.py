@@ -1642,20 +1642,17 @@ def _shove_settle(closed, singles, multipoint):
     return len(was)
 
 
-X = {k: int(v) for k, v in (a.split('=') for a in os.environ.get(
-    'KICAD_SHOVE_X', '').split('/') if a)}
-
-
 def _shove_escape_stage(output_file, config, project_from=None,
                         run_pcb=None):
     """Join the pads still open on the routed board `output_file` by moving
     other nets' tracks (_shove_lap). Where that leaves pads open, once more
-    from the board as it was, the moved nets negotiating for their room: one
-    may cut what another was just laid on, dearer each time. That lap finds
-    ways the first cannot and searches much longer, so it runs only then, and
-    its board is taken only when fewer pads are open on it. Returns the ids of
-    the nets closed. --escalation board only (#2244); KICAD_SHOVE_ESCAPE=0
-    disables it, KICAD_SHOVE_AGAIN_JOINS=0 the second lap."""
+    from the board as it was, the pads left open first and the moved nets
+    negotiating for their room: one may cut what another was just laid on,
+    dearer each time. That lap finds ways the first cannot and searches much
+    longer, so it runs only then, and its board is taken only when fewer pads
+    are open on it. Returns the ids of the nets closed. --escalation board
+    only (#2244); KICAD_SHOVE_ESCAPE=0 disables it, KICAD_SHOVE_AGAIN_JOINS=0
+    the second lap."""
     import glob as _glob
     import uuid as _uuid
     import pair_exchange as _px
@@ -1676,16 +1673,14 @@ def _shove_escape_stage(output_file, config, project_from=None,
             except OSError as e:
                 print(f"  Shove escape: one lap only ({e})")
                 joins = 0
-        if joins and X.get('only'):
-            return _shove_lap(output_file, config, project_from, run_pcb,
-                              (joins, tries), first)
         closed = _shove_lap(output_file, config, project_from, run_pcb,
                             about=first)
         left = first.get('open', 0) - first.get('held', 0)
         if not joins or left <= 0:
             return closed
         print(f"  Shove escape: {left} pad(s) left open; again from the "
-              f"start, the moved nets negotiating")
+              f"start, these first, the moved nets negotiating")
+        second.update(best=left, order=first.get('order'))
         more = _shove_lap(was, config, project_from or output_file, run_pcb,
                           (joins, tries), second)
         if more and second['open'] < first['open']:
@@ -1723,8 +1718,11 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
     carries the nets its --nets negates. Returns the ids of the nets closed
     (empty = board untouched). Without kicad-cli it does not run. `again`:
     (joins, tries) of an attempt whose moved nets may cut what it laid
-    itself (shove_escape.Board). `about` takes 'open', the pads open on the
-    board it leaves, and 'held', those of them no join may touch."""
+    itself (shove_escape.Board); such a lap only tries other orders than the
+    one of `about`. `about` takes 'open', the pads open on the board it
+    leaves, 'held', those of them no join may touch, and 'order', the order of
+    joins that left the fewest open with the pads it left; it gives such a lap
+    'best', the pads open to beat."""
     import glob as _glob
     import shutil
     import time as _time
@@ -1814,19 +1812,10 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                 []).append(r)
         return by
 
-    work = [0, X.get('work', 0) if again[0] else 0]
-    missed, plain = set(), [bool(X.get('late'))]
-
-    def _tries(kind):
-        return min(again[1], X.get(kind) or again[1]) \
-            if again[0] and not plain[0] else 0
-
     def _board(avoid):
         bd = _sh.Board(pcb, rules, fills, hold)
-        bd.avoid, (bd.joins, bd.tries) = avoid, (
-            (0, 0) if plain[0] else again)
+        bd.avoid, (bd.joins, bd.tries) = avoid, again
         bd.paths, bd.fixed_maps, bd.reach = known
-        bd.work = work
         return bd
 
     def _keep():
@@ -1852,13 +1841,11 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                 continue
             if _sh._joined(bd, i, [pad]):   # an earlier join took it in
                 continue
-            bd.tries = _tries('retry' if job in missed else 'first')
             if _sh.close(bd, i, [pad], lambda n: names.get(n, str(n))):
                 won[job] = [i] + bd.moved
                 _sh.note(bd, job)
             else:
                 lost.append(job)
-                missed.add(job)
                 if not won:
                     stuck.add(job)
                 if len(lost) == most:
@@ -2078,7 +2065,6 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                             :defaults.SHOVE_MEND_PADS]:
                     pad = min((q for q in bd.pads if q.net == i),
                               key=lambda q: (q.x - x) ** 2 + (q.y - y) ** 2)
-                    bd.tries = _tries('mend')
                     if _sh.close(bd, i, [pad],
                                  lambda n: names.get(n, str(n))):
                         # Tried again when it is off still: the pour is
@@ -2129,7 +2115,6 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                     if pad is None or _sh._joined(bd, i, [pad]):
                         continue
                     snap = bd.snapshot()
-                    bd.tries = _tries('single')
                     if not _sh.close(bd, i, [pad],
                                      lambda n: names.get(n, str(n))):
                         none += 1
@@ -2210,11 +2195,136 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
 
         dropped, avoid, twice = set(), [], set()
         noway, _pass = set(), 0       # noway: none on the board as it was
+
+        def _left(order, last):
+            """`order` and the pads it left, with the jobs taken out of it."""
+            out = [j for j in jobs if j not in order]
+            return order + out, last + out
+
+        def _orders(order, last, best, stuck, gated, line, kept, rounds):
+            """Other orders of the joins than `order`, which left the pads
+            `last` open (`stuck` of them on the board as it was too), each to
+            leave fewer than `best`, then the pads left out one by one. `kept`: the board of `order` and its
+            joins, None when none stands. Returns the nets closed."""
+            # The order decides who finds room: what an early join moves
+            # can stand in the only exit of a later pad. Again from the
+            # board as it was, the pads the last order left without a way
+            # first, then those of the orders before it; an order that
+            # leaves fewer open and passes the same checks is taken
+            # instead. A pad with no way on the board as it was is not
+            # one an order can help: it goes last, and with only such
+            # pads open the orders end. An order is left as soon as it
+            # cannot beat the best.
+            nonlocal closed, state
+            tried = [] if again[0] else [order]
+            for _round in range(rounds):
+                if best <= len(stuck):
+                    break
+                front = [j for j in last if j not in stuck]
+                order = (front + [j for j in order
+                                  if j not in front and j not in stuck]
+                         + [j for j in order if j in stuck])
+                if order in tried:
+                    break
+                tried.append(order)
+                print(f"  Shove escape: {best} pad(s) left open; again "
+                      f"with {len(front)} of them first")
+                bd, won, lost, rest, none = _join_all(order, avoid, best)
+                stuck |= none
+                last, held = lost + rest, []
+                if len(last) >= best:
+                    print(f"  Shove escape: that order leaves {best} or "
+                          f"more open, not taken")
+                    continue
+                got = _judge(bd, won)
+                # What the check finds is mended, or the joins it blames
+                # are left out and the others laid again, as in the first
+                # order: one join of many is no reason to drop them all.
+                for _again in range(defaults.SHOVE_ORDER_REPAIRS):
+                    if got is None or not got[0]:
+                        break
+                    got = _whole(_mend(bd, won, got))
+                    if got is None or not got[0]:
+                        break
+                    out = [j for j in won if j in got[1]]
+                    if (not out or len(out) == len(won)
+                            or len(last) + len(out) >= best):
+                        break
+                    held += out
+                    print(f"  Shove escape: that order not kept "
+                          f"({'; '.join(got[0][:6])}); again without "
+                          f"{len(out)} of {len(won)} pad(s)")
+                    bd, won, lost, rest, _none = _join_all(
+                        [j for j in order if j not in held], avoid,
+                        best - len(held))
+                    last = held + lost + rest
+                    if len(last) >= best:
+                        break
+                    got = _judge(bd, won)
+                if got is None:
+                    break
+                if len(last) >= best:
+                    print(f"  Shove escape: that order leaves {best} or "
+                          f"more open, not taken")
+                    continue
+                if got[0]:
+                    print(f"  Shove escape: that order not taken "
+                          f"({'; '.join(got[0][:6])})")
+                    continue
+                _keep()
+                closed, state = got[3], 'as kept'
+                line, best, kept = got[4], len(last), (bd, won)
+                about['order'] = _left(order, last)
+                gated += [j for j in held if j not in gated]
+            if kept is None:
+                return []
+            # Those the check took out as a group, now one by one.
+            if gated:
+                print(f"  Shove escape: kept -- {line}; the "
+                      f"{len(gated)} pad(s) left out again, one by one")
+                one = _singly(*kept, gated + [j for j in last
+                                              if j not in noway])
+                if one is not None:
+                    closed, line = one[:2]
+            elif best > len(stuck) and not again[0]:
+                # Pads an order can still help, and no order did: each on
+                # its own from the board as it was. Judged one at a time
+                # a join may cut a pour, which is mended before the next.
+                print(f"  Shove escape: {best} pad(s) left open; from the "
+                      f"start, one by one")
+                held_, n_ = tmp[:-len('.kicad_pcb')] + '.held.kicad_pcb', \
+                    len(kept[1])
+                _stage_lap_board(output_file, held_)
+                open_ = about['open']
+                bd = _board(avoid)
+                one = _singly(bd, {}, [j for j in jobs if j not in stuck],
+                              n_)
+                if one is not None and one[2] > n_:
+                    closed, line = one[:2]
+                else:
+                    print("  Shove escape: no more joined that way, not "
+                          "taken")
+                    if one is not None:
+                        os.replace(held_, output_file)
+                        about['open'] = open_
+            print(f"  Shove escape: kept -- {line}, "
+                  f"{_time.time() - t0:.1f} s")
+            return closed
+
+        if again[0]:
+            # The orders alone, all of them negotiating: a pad that found no
+            # way before may find one now.
+            _was()
+            order, last = about.get('order') or (jobs, jobs)
+            return _orders(order, last, min(len(last), about.get(
+                'best', len(last))), set(), [], '', None,
+                           defaults.SHOVE_AGAIN_ROUNDS)
         for _pass in range(defaults.SHOVE_PASSES):
             order = [j for j in jobs if j not in dropped]
             bd, won, lost, rest, stuck = _join_all(order, avoid)
             dropped |= set(lost)
             noway |= stuck
+            about['order'] = _left(order, lost + rest)
             if not won:
                 return _fall_back() if dropped - noway else []
             got = _judge(bd, won)
@@ -2230,110 +2340,8 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                 # (one step: a full disk or a crash leaves the old board)
                 _keep()
                 closed, state = shut, 'as kept'
-                kept = bd, won
-                # The order decides who finds room: what an early join moves
-                # can stand in the only exit of a later pad. Again from the
-                # board as it was, the pads the last order left without a way
-                # first, then those of the orders before it; an order that
-                # leaves fewer open and passes the same checks is taken
-                # instead. A pad with no way on the board as it was is not
-                # one an order can help: it goes last, and with only such
-                # pads open the orders end. An order is left as soon as it
-                # cannot beat the best.
-                tried, last, best = [order], lost + rest, len(lost + rest)
-                if again[0] and plain[0] and best:
-                    plain[0], stuck, noway = False, set(), set()
-                    missed.clear()
-                for _round in range(X.get('rounds', defaults.SHOVE_ORDER_ROUNDS)):
-                    if best <= len(stuck):
-                        break
-                    front = [j for j in last if j not in stuck]
-                    order = (front + [j for j in order
-                                      if j not in front and j not in stuck]
-                             + [j for j in order if j in stuck])
-                    if order in tried and not (_round == 0 and X.get('late')):
-                        break
-                    tried.append(order)
-                    print(f"  Shove escape: {_time.time() - t0:.0f} s, {work[0]} joins: {best} pad(s) left open; again "
-                          f"with {len(front)} of them first")
-                    bd, won, lost, rest, none = _join_all(order, avoid, best)
-                    stuck |= none
-                    last, held = lost + rest, []
-                    if len(last) >= best:
-                        print(f"  Shove escape: that order leaves {best} or "
-                              f"more open, not taken")
-                        continue
-                    got = _judge(bd, won)
-                    # What the check finds is mended, or the joins it blames
-                    # are left out and the others laid again, as in the first
-                    # order: one join of many is no reason to drop them all.
-                    for _again in range(defaults.SHOVE_ORDER_REPAIRS):
-                        if got is None or not got[0]:
-                            break
-                        got = _whole(_mend(bd, won, got))
-                        if got is None or not got[0]:
-                            break
-                        out = [j for j in won if j in got[1]]
-                        if (not out or len(out) == len(won)
-                                or len(last) + len(out) >= best):
-                            break
-                        held += out
-                        print(f"  Shove escape: that order not kept "
-                              f"({'; '.join(got[0][:6])}); again without "
-                              f"{len(out)} of {len(won)} pad(s)")
-                        bd, won, lost, rest, _none = _join_all(
-                            [j for j in order if j not in held], avoid,
-                            best - len(held))
-                        last = held + lost + rest
-                        if len(last) >= best:
-                            break
-                        got = _judge(bd, won)
-                    if got is None:
-                        break
-                    if len(last) >= best:
-                        print(f"  Shove escape: that order leaves {best} or "
-                              f"more open, not taken")
-                        continue
-                    if got[0]:
-                        print(f"  Shove escape: that order not taken "
-                              f"({'; '.join(got[0][:6])})")
-                        continue
-                    _keep()
-                    closed, line, best = got[3], got[4], len(last)
-                    kept = bd, won
-                    gated += [j for j in held if j not in gated]
-                # Those the check took out as a group, now one by one.
-                if gated:
-                    print(f"  Shove escape: kept -- {line}; the "
-                          f"{len(gated)} pad(s) left out again, one by one")
-                    one = _singly(*kept, gated + [j for j in last
-                                                  if j not in noway])
-                    if one is not None:
-                        closed, line = one[:2]
-                elif best > len(stuck) and not (again[0] and X.get('nosingle')):
-                    # Pads an order can still help, and no order did: each on
-                    # its own from the board as it was. Judged one at a time
-                    # a join may cut a pour, which is mended before the next.
-                    print(f"  Shove escape: {best} pad(s) left open; from the "
-                          f"start, one by one")
-                    held_, n_ = tmp[:-len('.kicad_pcb')] + '.held.kicad_pcb', \
-                        len(kept[1])
-                    _stage_lap_board(output_file, held_)
-                    open_ = about['open']
-                    bd = _board(avoid)
-                    one = _singly(bd, {}, [j for j in jobs if j not in stuck],
-                                  n_)
-                    if one is not None and one[2] > n_:
-                        closed, line = one[:2]
-                    else:
-                        print("  Shove escape: no more joined that way, not "
-                              "taken")
-                        if one is not None:
-                            os.replace(held_, output_file)
-                            about['open'] = open_
-                print(f"  Shove escape: kept -- {line}, "
-                      f"{_time.time() - t0:.1f} s")
-                return closed
+                return _orders(order, lost + rest, len(lost + rest), stuck, gated,
+                               line, (bd, won), defaults.SHOVE_ORDER_ROUNDS)
             out = {job for job in won if job in blame}
             # New copper KiCad refuses, for what the router does not model:
             # once more round it, before the pad is given up.
