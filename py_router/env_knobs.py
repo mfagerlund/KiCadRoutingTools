@@ -544,6 +544,9 @@ def refresh() -> None:
     g['BOXED_ONCE'] = _opt_in('KICAD_BOXED_ONCE')
     # ...and the plan asked to give way once more after the rescue (0: not; the shove asks for the same pads later).
     g['LATE_GIVE_WAY'] = _s('KICAD_LATE_GIVE_WAY') != '0'
+    # ...and the last ask the net rescue makes of a gap: 0 its own window, 1 the far window, 2 a move, 3 without the
+    # mask openings (3: all, as before). A lower one is quicker and leaves the rest to the shove.
+    g['RESCUE_ASKS'] = min(3, max(0, _i('KICAD_RESCUE_ASKS', 3)))
     # ...and the most reconciliation laps on the board file (0: none, nor the pair and stranded-pad laps after them).
     g['RECONCILE_LAPS'] = min(5, max(0, _i('KICAD_RECONCILE_LAPS', 5)))
     # A line with the run's clock at the start of each late stage (printing only).

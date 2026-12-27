@@ -3606,7 +3606,7 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
     # nets' pads: they are no copper, no net stays open for one, and their room
     # is still free, for every other net keeps off it (mask_openings). The run
     # names the nets that went through one.
-    last_ask = 3 if mask_openings.bind(pcb_data, config) else 2
+    last_ask = min(env_knobs.RESCUE_ASKS, 3 if mask_openings.bind(pcb_data, config) else 2)
 
     print(f"\nPer-net fine-parameter rescue (#331/#371): "
           f"{len(candidates)} candidate net(s)")
@@ -4031,7 +4031,7 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
             # any other gap is a try of its own)
             gaps = [g for g in gaps if attempts < tries or (turn and seen.get(g[0]) == 1)]
             if not gaps:
-                if turn:
+                if turn or not last_ask:
                     break
                 # (the far ways' turn: each gap asked from the ask after the
                 # last it had in vain)
