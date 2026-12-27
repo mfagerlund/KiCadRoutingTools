@@ -501,6 +501,22 @@ holds its way and site reserved while the next is routed: a lane routed
 again for the ground pad took the site it had just been routed round for the
 rail pad beside it, and walled that pad in once more.
 
+Where a lane's band has no room round the way it is routed again in no band,
+and there it keeps off what every OTHER BUS of the group has planned, laid or
+not and whatever the standing order (`joint_lanes.foreign`'s `every`), as it
+does off its own bus's lanes not laid yet: they planned round it where it
+lay. One lane of the first bus, moved so for a capacitor's pad onto an inner
+layer, lay there across eleven of another bus's sixteen, and all eleven were
+left to the group's router; kept off them, another via site of that pad
+serves. Where none does, those no lane found a way round are asked again
+without the other buses' plans, last of all: a pad shut in for good weighs
+more than lanes still to be laid (`tests/test_622_supply_way_lanes.py`).
+The few lanes a bus's lay leaves open, planned again by themselves
+(`whole_route.mini_reroute`), are held to the same: first round what the
+buses after it have planned (`JOINT_EVERY`), and without it only where that
+lays no more of them. Two lanes planned again across the next bus's plans
+cost it three of its ten.
+
 A ball that leaves walled in all the same has its WHOLE way out kept,
 BETWEEN the lanes (`route_bus.ball_channel`): the cage test's own way from
 the end of the ball's copper to the rest of its net or the edge of its view,
@@ -1334,7 +1350,13 @@ cuts), which the lay after it reads. A group has one round.
   the passages it takes and how many lanes fit them, and whether a change of
   layer has a place (`change_places.py`, the one reading of it for this
   search and for the lanes' solve). Two lanes of two buses cross where their
-  ways meet as drawn (`one_buses.py`).
+  ways meet as drawn (`one_buses.py`), and one dives there only where the
+  place is farther than `whole_joint.STRETCH` from both its ends: the solve
+  between the buses grants it no change of layer nearer. A search does not know
+  of that at first: a field that has settled says who crosses so
+  (`Search.no_room`), and the best start, where it has such a crossing, is
+  searched once more, told of it from its first round on
+  (`lattice_group.batches`). No other start is touched, nor a field without one.
 - **Several buses** (`one_buses.py`). Each bus's own solve chooses its lanes'
   layers again and knows nothing of the others': the lanes whose layers are
   what keeps them off another bus's are held to them (`kept_apart`, the
@@ -1816,7 +1838,15 @@ corridor, branch or path:
   berths round the destination -- two lanes at one place round a box (within
   `TIE_MM`: a stack, one exit on two layers) in the order the other end gives
   them, so a stack makes no crossing, as the ends count them;
-- each lane's taut **reference path**.
+- each lane's taut **reference path**: its chord, pushed off what it runs
+  along. A track it crosses does not push it, so where it lies across a
+  track of another bus on the lane's own layer it is drawn anew, the shortest
+  way that crosses none (`past_tracks.py`): that bus's tracks go from the
+  array the two share to a part in front of it, and the chord to a part
+  behind that one lies across them all, though the layer is open round their
+  outer side. Lanes that go round together share the passages out, as many
+  through each as it holds; a way longer than the chord and the two vias of a
+  dive is none.
 
 Its lanes are the run's nets that start at its source: each net's source the
 part of its pad nearest its tooth, the destination's own pads never one (a
@@ -2184,6 +2214,10 @@ starts from its layout where that stage is run.
   middle (`whole_geo.static_sides`). Each via given a side of its own, a lane
   was sent above one via of a part's dog-bone row and below the next, through
   a ring gap of 0.06 mm.
+- **A lane drawn past another bus's tracks** has its sides read off that line,
+  not off the first pass, which knows of nothing that stands there: told by
+  the one to pass south of those tracks and by the other north of the part
+  just behind them, it went through both.
 - **Each column measured on its own line:** a part's rows hold a lane off
   where that column's offset line meets the part's pads (`corridor.line_extent`),
   within the frame's box of the part and the lane's reach; the box of its four
@@ -3428,6 +3462,7 @@ With nothing supplied, as on the benches:
 | `ship_vias.py`, `rules.py` | Type VII on a via in a pad; the routing numbers |
 | `board_rules.py`, `copper_gates.py`, `pair_rules.py`, `pours.py` | the board's own rules as the router applies them (a hole with no copper, a pad's own clearance, cut-outs, the edge); what a track or a via a stage lays itself keeps off (the outline, keep-out areas, filled copper); a clearance rule between two kinds of nets, held pair by pair; every pour of the board named once, and those the step cut (the summary's `pours_cut`: a cost, no part of the verdict) |
 | `detect_buses.py`, `taut_clean.py` | a bus's nets grouped by the way they go, read off taut strings; a relaxed string checked clear of copper |
+| `past_tracks.py` | the lines of the lanes that lie across another bus's tracks, drawn past them (`tests/test_622_past_tracks.py`) |
 
 **The braid's pieces:** `braid.py`.
 
