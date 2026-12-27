@@ -514,6 +514,9 @@ src/
   dijkstra found on a graph of the window, node for node, without the graph: an A* over the cost rasters that settles
   ties as scipy does. A flood from both ends answers "no way" first. `tests/test_shove_search_parity.py` holds the two
   to each other.
+- **`shove_pt_seg`, `shove_seg_seg`, `shove_stamp`, `shove_groups`, `ShovePolys`: the shove stage's distances** (`shove_geom.rs`).
+  Point, track and polygon distances, the cost raster's stamps and a net's joined groups, float for float what the Python
+  and numpy they replace gave. `tests/test_shove_geom_parity.py` holds them to that.
 
 ### 0.25.0 (2026-12-25)
 

@@ -60,6 +60,7 @@ import contextlib
 import glob
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -844,6 +845,20 @@ def row21_width_per_layer(tmp):
                 check(got == (0, []), f'{t}: kicad-cli DRC (open, errors) {got}')
 
 
+def _touch(a, b):
+    """Whether two items (0, Seg) or (1, Via) touch, asked one by one."""
+    import shove_escape as sh
+    (ka, a), (kb, b) = sorted((a, b), key=lambda o: o[0])
+    if kb == 0:
+        return a.layer == b.layer and sh._seg_seg(
+            (a.x1, a.y1, a.x2, a.y2), (b.x1, b.y1, b.x2, b.y2)) \
+            < (a.w + b.w) / 2 - sh.EPS
+    if ka == 0:
+        return sh._pt_seg(b.x, b.y, a.x1, a.y1, a.x2, a.y2) \
+            < (a.w + b.size) / 2 - sh.EPS
+    return math.hypot(a.x - b.x, a.y - b.y) < (a.size + b.size) / 2 - sh.EPS
+
+
 def row22_groups(_tmp):
     """Board.groups gives the groups, in the order, a plain search finds."""
     print('22. connected groups')
@@ -868,7 +883,7 @@ def row22_groups(_tmp):
                 group.add(i)
                 left.remove(i) if i in left else None
                 edge += [j for j in left if j not in edge
-                         and sh._touch(items[i], items[j])]
+                         and _touch(items[i], items[j])]
             want.append([id(items[i][1]) for i in sorted(group)])
         bd = object.__new__(sh.Board)
         bd.segs, bd.vias, bd.pads = segs, vias, []

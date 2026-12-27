@@ -110,7 +110,8 @@ def row2_weld(_tmp):
                                   ("the file's own", object(), [], 1)):
         a = sh.Seg(1, 0.0, 0.0, 1.0, 0.0, 0.2, 0, False, orig)
         c = sh.Seg(1, 1.05, 0.08, 1.05, 2.0, 0.2, 0, False, object())
-        bd = types.SimpleNamespace(segs=[a, c], vias=[], layers=['F.Cu'],
+        bd = types.SimpleNamespace(segs=sh._Items([a, c]),
+                                   vias=sh._Items(), layers=['F.Cu'],
                                    conflicts=lambda _t, _n=near: _n,
                                    rules=types.SimpleNamespace(
                                        track=lambda _n, _l=None: 0.2, floor_of={},
@@ -352,7 +353,7 @@ def row8_joint(_tmp):
 
     def board(segs, bad=(), floor=()):
         return types.SimpleNamespace(
-            segs=segs, vias=[], layers=['F.Cu'],
+            segs=sh._Items(segs), vias=sh._Items(), layers=['F.Cu'],
             rules=types.SimpleNamespace(track=lambda _n, _l=None: 0.2,
                                         floor_of=dict(floor),
                                         floor=lambda n, _l: dict(floor).get(n)),
