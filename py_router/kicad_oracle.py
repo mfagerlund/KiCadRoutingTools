@@ -148,6 +148,8 @@ def find_kicad_cli(warn: bool = True) -> Optional[str]:
     # candidates, so `KICAD_CLI=/my/build/kicad-cli` was ignored on any machine
     # that also had a packaged one -- an override that the presence of a
     # default silently defeats is not an override.
+    if os.environ.get('TRY_NO_KICAD_ACTIVE'):
+        return None
     env = os.environ.get('KICAD_CLI', '')
     if env and os.path.exists(env):
         return env
