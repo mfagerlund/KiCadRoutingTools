@@ -524,6 +524,12 @@ def refresh() -> None:
     # ended before it routes anything.
     g['PLAN_MAX_PADS'] = _i('KICAD_PLAN_MAX_PADS', 0)
     g['PLAN_ROUNDS'] = _i('KICAD_PLAN_ROUNDS', 0)
+    # (...under --escalation board, WHAT HOLDS A FINE-PITCH PIN'S ESCAPE for its own net while the plan is made, in units
+    # of a route's price, a route's own being 5: plan_together.plan_run; 0 holds none)
+    g['PLAN_ESCAPES'] = _i('KICAD_PLAN_ESCAPES', 0)
+    g['PLAN_ESCAPE_REACH'] = _f('KICAD_PLAN_ESCAPE_REACH', 0.0)   # (mm; 0 = plan_together.ESCAPE_REACH)
+    g['PLAN_ESCAPE_KEEP'] = _opt_in('KICAD_PLAN_ESCAPE_KEEP')     # (held to the plan's end)
+    g['PLAN_STALL'] = _i('KICAD_PLAN_STALL', 0)                   # (rounds without gain before it stops; 0 = its own)
     g['PLAN_ONLY'] = _s('KICAD_PLAN_ONLY')
     # ...and, with it, THE NETS WITH NO WAY ALONE (plan_together.plan_routes' `verdict`): each net's first leg
     # searched once, no route priced against another and none kept -- a net has no way where that leg has none,
