@@ -2016,41 +2016,89 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 bd.pours = pours
             return got
 
-        def _singly(bd, won, todo):
-            """Join the jobs `todo` onto the board bd one at a time, each
-            judged alone and taken back when it fails: (nets closed, line,
-            pads joined) of the last board kept, None when none was."""
-            got_any, none = None, 0
+        def _singly(bd, won, todo, most=0):
+            """Join the jobs `todo` onto the board bd one at a time, a join
+            the checks refuse taken back: (nets closed, line, pads joined) of
+            the last board kept, None when none was. The joins are laid on and
+            judged together, a board of no more than `most` pads joined not
+            at all; one that fails is halved down to the first join it fails
+            at, which is mended or taken back, and the rest are laid again
+            from there."""
+            got_any, none, at_ = None, 0, 0
             won = dict(won)
-            for job in todo:
-                if none >= defaults.SHOVE_NOT_CLOSED_BUDGET:
-                    break
-                i, x, y = job
-                pad = min((q for q in bd.pads if q.net == i), default=None,
-                          key=lambda q: (q.x - x) ** 2 + (q.y - y) ** 2)
-                if pad is None or _sh._joined(bd, i, [pad]):
-                    continue
-                snap, pours = bd.snapshot(), bd.pours
-                if not _sh.close(bd, i, [pad],
-                                 lambda n: names.get(n, str(n))):
-                    none += 1
-                    continue
-                trial = {**won, job: [i] + bd.moved}
-                _sh.note(bd, job)
-                got = _judge(bd, trial)
+            while True:
+                # [(place in todo, no way found by then, the board and pours
+                # before the join, the joins with it, its pad)]
+                run, trial = [], won
+                for k in range(at_, len(todo)):
+                    if none >= defaults.SHOVE_NOT_CLOSED_BUDGET:
+                        break
+                    if len(trial) + len(todo) - k <= most:
+                        return got_any
+                    i, x, y = job = todo[k]
+                    pad = min((q for q in bd.pads if q.net == i),
+                              default=None,
+                              key=lambda q: (q.x - x) ** 2 + (q.y - y) ** 2)
+                    if pad is None or _sh._joined(bd, i, [pad]):
+                        continue
+                    snap = bd.snapshot()
+                    if not _sh.close(bd, i, [pad],
+                                     lambda n: names.get(n, str(n))):
+                        none += 1
+                        continue
+                    trial = {**trial, job: [i] + bd.moved}
+                    _sh.note(bd, job)
+                    run.append((k, none, snap, bd.pours, trial, pad))
+                if not run or len(trial) <= most:
+                    return got_any
+                end = bd.snapshot()
+
+                def _look(m):
+                    """_judge of the board as the join run[m] left it."""
+                    bd.restore(run[m + 1][2] if m + 1 < len(run) else end)
+                    return _judge(bd, run[m][4])
+
+                good, fails, m, hit = -1, len(run), len(run) - 1, None
+                while True:
+                    got = _look(m)
+                    if got is None:
+                        return got_any
+                    if got[0]:
+                        fails = m
+                    else:
+                        os.replace(tmp, output_file)
+                        good, won = m, run[m][4]
+                        got_any = got[3], got[4], len(won)
+                    if fails - good <= 1:
+                        break
+                    # The board before the first join blamed and the one with
+                    # it, else the middle.
+                    if got[0]:
+                        hit = next((n for n in range(good + 1, fails)
+                                    if todo[run[n][0]] in got[1]), None)
+                        m = (hit - 1 if hit is not None and hit > good + 1
+                             else (good + fails) // 2)
+                    else:
+                        m = hit if hit is not None and good < hit < fails \
+                            else (good + fails) // 2
+                if fails == len(run):
+                    return got_any
+                k, none, snap, pours, trial, pad = run[fails]
+                if m != fails:
+                    got = _look(fails)
                 if got is not None and got[0]:
                     got = _mend(bd, trial, got)
                 if got is None:
-                    break
+                    return got_any
                 if got[0]:
                     bd.restore(snap)
                     bd.pours = pours
                     print(f"  Shove escape: {pad.ref} alone not kept "
                           f"({'; '.join(got[0][:6])})")
-                    continue
-                os.replace(tmp, output_file)
-                won, got_any = trial, (got[3], got[4], len(trial))
-            return got_any
+                else:
+                    os.replace(tmp, output_file)
+                    won, got_any = trial, (got[3], got[4], len(trial))
+                at_ = k + 1
 
         def _was():
             nonlocal src
@@ -2185,7 +2233,8 @@ def _shove_escape_stage(output_file, config, project_from=None,
                     bd = _sh.Board(pcb, rules, fills, hold)
                     bd.avoid = avoid
                     bd.paths, bd.fixed_maps, bd.reach = known
-                    one = _singly(bd, {}, [j for j in jobs if j not in stuck])
+                    one = _singly(bd, {}, [j for j in jobs if j not in stuck],
+                                  n_)
                     if one is not None and one[2] > n_:
                         closed, line = one[:2]
                     else:
@@ -7203,7 +7252,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     _lm_mark1801('the rescue')
     # ...and the nets the rescue leaves open are asked of the plan, those asked above once more: the gaps it joined at its
     # finer grid need no planned route moved, and what is left open is walled in by a planned route alone.
-    if not (_ckpt_stop or quick):
+    if not (_ckpt_stop or quick or os.environ.get('KICAD_TRY_NO_LATE_WAY') == '1'):
         plan_gives_way(state, single_ended_nets, net_clearances=net_clearances, cancel_check=cancel_check,
                        after_rescue=True)
         _lm_mark1801('the plan giving way after the rescue')
@@ -11165,6 +11214,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             def _next_lap1763(_lrok, _lrfail, _lap):
                 """The lap loop's continue decision. Returns the names the
                 next lap routes, or None to stop."""
+                if _lap + 1 >= int(os.environ.get('KICAD_TRY_LAPS') or 9):
+                    return None
                 _granted = bool(_lrfail) and _harvest_lap_authority572()
                 if _rung1763['active']:
                     # The rung's own follow-on: one more half-grid lap when

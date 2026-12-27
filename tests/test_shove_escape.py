@@ -51,7 +51,9 @@ Rows:
     that joins no more, the board the orders kept stays.
  24. an order the check refuses for one of its joins is laid again without that
     join and kept, under fine and coarse rules.
-  In rows 2, 3, 11 to 15, 18, 19, 21 and 24 kicad-cli's own DRC under the board's project finds nothing
+ 25. joins laid one by one are judged together: of three the one refused is
+    found and taken back, the others stay, under fine and coarse rules.
+  In rows 2, 3, 11 to 15, 18, 19, 21, 24 and 25 kicad-cli's own DRC under the board's project finds nothing
   open and nothing wrong (skipped, said so, where there is no kicad-cli).
 
     python3 tests/test_shove_escape.py [row number ...]
@@ -513,7 +515,7 @@ def row11_order(tmp):
             for tag, verdicts, want, rounds in (
                     ('first result refused: no other order', [new], 0, 0),
                     ('better order refused: the first stays',
-                     [fine, new, fine], 1, 1),    # (last: A one by one)
+                     [fine, new], 1, 1),  # (A one by one: no more, unasked)
                     ('better order fails: the first stays', [fine, OSError],
                      1, 1),
                     ('better order passes: taken', [fine, fine], 2, 1)):
@@ -980,6 +982,54 @@ def row24_order_repaired(tmp):
         sh.close, route._shove_kicad_drc = real, kd
 
 
+def row25_judged_together(tmp):
+    print('25. one by one, judged together: the refused join in the middle')
+    import route
+    import shove_escape as sh
+    from collections import Counter
+    real, kd = sh.close, route._shove_kicad_drc
+    fine = (Counter(), {}, Counter(), {})
+    bad = ('t', 'u1', 'u2')
+    new = (Counter({bad: 1}), {bad: {'C'}}, Counter(), {})
+    try:
+        for tag, r in (('fine', FINE), ('coarse', COARSE)):
+            seen, asked = [], []
+
+            def close(bd, net, pads, name=str, **kw):
+                if not any(b is bd for b in seen):
+                    seen.append(bd)
+                # one of the three an order; from the start (last) all
+                if len(seen) < 4 and {'A', 'C', 'E'} - {name(net)} & {
+                        name(s.net) for s in bd.segs}:
+                    return False
+                return real(bd, net, pads, name, **kw)
+
+            def drc(p, _f, _c):
+                if '.shove-' not in p or '.was.' in p:
+                    return fine
+                nets = {s[0] for s in _copper(p)[0]} & {'A', 'C', 'E'}
+                asked.append(''.join(sorted(nets)))
+                return new if {'A', 'C'} <= nets else fine
+            sh.close, route._shove_kicad_drc = close, drc
+            n, log, same, path = _stage(tmp, r=r, twice=2)
+            sh.close, route._shove_kicad_drc = real, kd
+            nets = {s[0] for s in _copper(path)[0]} & {'A', 'C', 'E'}
+            check(n == 2 and not same and nets == {'A', 'E'}
+                  and log.count('alone not kept') == 1
+                  and asked[-4:] == ['ACE', 'A', 'AC', 'AE']
+                  and not _left(tmp),
+                  f'{tag}: A and E stay, C is taken back ({n}, '
+                  f'{sorted(nets)}, {asked}, {log.strip()[-200:]})')
+            got = _referee(path)
+            if got is None:
+                print(f'SKIP {tag}: no kicad-cli')
+            else:
+                check(got == (1, []),
+                      f'{tag}: kicad-cli DRC (open, errors) {got}')
+    finally:
+        sh.close, route._shove_kicad_drc = real, kd
+
+
 def main():
     rows = (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
@@ -988,7 +1038,7 @@ def main():
                 row15_moved_pour, row16_weld, row17_loose, row18_again,
                 row19_fingers, row20_blame, row21_width_per_layer,
                 row22_groups, row23_from_the_start,
-                row24_order_repaired)
+                row24_order_repaired, row25_judged_together)
     want = set(sys.argv[1:])            # row numbers; none = all
     for n, row in enumerate(rows, 1):
         if not want or str(n) in want:
