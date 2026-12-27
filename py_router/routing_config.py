@@ -687,7 +687,7 @@ class GridRouteConfig:
                 v = c.min
                 # A rule bound by a courtyard is not resolved per net: the
                 # fab floor then stays.
-                if rescue and c.fab_bound and not any(
+                if c.fab_bound and not any(
                         r.courtyard_condition is not None and kind in r.constraints
                         for r in rules.rules):
                     v = c.kicad_min or v
