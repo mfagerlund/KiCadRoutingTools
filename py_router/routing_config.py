@@ -630,14 +630,19 @@ class GridRouteConfig:
             cache[key] = best
         return cache[key]
 
-    def rule_floors(self, net_id: int, layer: Optional[str] = None) -> Dict[str, float]:
+    def rule_floors(self, net_id: int, layer: Optional[str] = None,
+                    rescue: bool = False) -> Dict[str, float]:
         """The .kicad_dru / Board Setup size minimums that bind ``net_id`` (on
         ``layer`` when given), in fab_tiers FLOOR_KEYS vocabulary, for the
         descent sites: a rescue may narrow a track or shrink a via only down
         to these. Under ``--escalation board`` every minimum the board
         declares; under ``--escalation fab`` the board's CUSTOM rules (its
         .kicad_dru) only, which no descent goes below, while a Board Setup
-        minimum or a net class size stays soft. Empty when nothing binds."""
+        minimum or a net class size stays soft. Empty when nothing binds.
+
+        A minimum below the fab floor is reported at the fab floor, except to
+        a ``rescue`` (net_rescue's rungs): that gets the board's own, so its
+        last rungs reach the smallest via and track the board allows (#2244)."""
         out = {}
         # #1676: a via rule binds this net under every policy that may descend:
         # no rung of the ladder goes below it (fab_tiers.escalation_rungs).
@@ -674,15 +679,20 @@ class GridRouteConfig:
         except Exception:                                      # noqa: BLE001
             return out
         try:
-            tw = rules.floor('track_width', net_id, layer)
-            if tw:
-                out['track_width'] = tw
-            vd = rules.floor('via_diameter', net_id, layer, type='via')
-            if vd:
-                out['via_diameter'] = vd
-            hs = rules.floor('hole_size', net_id, layer, type='via')
-            if hs:
-                out['via_drill'] = hs
+            for kind, typ, key in (('track_width', 'track', 'track_width'),
+                                   ('via_diameter', 'via', 'via_diameter'),
+                                   ('hole_size', 'via', 'via_drill')):
+                c = rules.resolve_for_copper(
+                    kind, rules.item_for_net(net_id or 0, typ, layer), None, layer)
+                v = c.min
+                # A rule bound by a courtyard is not resolved per net: the
+                # fab floor then stays.
+                if rescue and c.fab_bound and not any(
+                        r.courtyard_condition is not None and kind in r.constraints
+                        for r in rules.rules):
+                    v = c.kicad_min or v
+                if v:
+                    out[key] = v
         except Exception:                                      # noqa: BLE001
             return out
         return out

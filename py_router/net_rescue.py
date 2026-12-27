@@ -934,7 +934,7 @@ def _rescue_rungs(config, fine_grid, pcb_data, net_id, keep_width=False):
                        (config.netclass_width_floors or {}).get(
                            net_id, nominal_w))
     # #530: never below the net's own .kicad_dru / Board Setup minimum.
-    _rf = config.rule_floors(net_id, config.layers[0]).get('track_width')
+    _rf = config.rule_floors(net_id, config.layers[0], rescue=True).get('track_width')
     if _rf:
         rescue_track = min(nominal_w, max(rescue_track, _rf))
     # #1033: the rescued net KEEPS its power width, so each rung routes it the
@@ -978,7 +978,7 @@ def _rescue_rungs(config, fine_grid, pcb_data, net_id, keep_width=False):
     n_layers = len(pcb_data.board_info.copper_layers) or 2
     # escalation_rungs: empty under --escalation off, raised to the board's
     # own minimums under board (#857) and to this net's rule minimums (#530).
-    _ladder = escalation_rungs(n_layers, extra_floors=config.rule_floors(net_id))
+    _ladder = escalation_rungs(n_layers, extra_floors=config.rule_floors(net_id, rescue=True))
     # Smaller than the via this NET draws (its own #530 via, else the run's).
     _own_via = config.net_via(net_id)[0]
     for floor in _ladder:
@@ -3752,7 +3752,7 @@ def _size_escalation_ladder(config, pcb_data, net_id):
         w_floor = min(w0, fab_track,
                       (config.netclass_width_floors or {}).get(net_id, w0))
         # #530: never below the net's own .kicad_dru / Board Setup minimum.
-        _rf = config.rule_floors(net_id, layer).get('track_width')
+        _rf = config.rule_floors(net_id, layer, rescue=True).get('track_width')
         if _rf:
             w_floor = min(w0, max(w_floor, _rf))
         return w0, w_floor
@@ -3769,7 +3769,7 @@ def _size_escalation_ladder(config, pcb_data, net_id):
     n_layers = len(pcb_data.board_info.copper_layers) or 2
     # escalation_rungs: raised to the board's own minimums under board (#857)
     # and to this net's rule minimums (#530).
-    ladder = escalation_rungs(n_layers, extra_floors=config.rule_floors(net_id))
+    ladder = escalation_rungs(n_layers, extra_floors=config.rule_floors(net_id, rescue=True))
     # Smaller than the via this NET draws (its own #530 via, else the run's).
     own_via = config.net_via(net_id)
     via_rungs = [(f['via_diameter'], f['via_drill']) for f in ladder
