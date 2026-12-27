@@ -270,6 +270,10 @@ class Board:
         self.avoid = []           # Seg/Via a net may not be laid on again
         self.lanes = []           # ways out of pads others pay to cross (_lane)
         self.stuck = []           # the pads of the last join without a way
+        self.joins = 0            # joins of an attempt whose moved nets may cut
+        #                           what it laid (0: they may not, MAX_JOINS)
+        self.tries = 0            # tries of a join (0: MAX_TRIES)
+        self.cuts = None          # net -> times cut, where they may
         self.li = {n: i for i, n in enumerate(self.layers)}
         self.pours = pour_islands or {}
         hold = hold or set()
@@ -414,6 +418,15 @@ class Board:
         return got
 
     # -- transactions -----------------------------------------------------
+    def price(self, o):
+        """How dear the piece `o` is to push away, as a factor, or None where
+        it may not move. Copper this attempt laid may not, unless its nets
+        negotiate: then each time a net is cut, the next cut of it costs more."""
+        if o.locked or o.new and self.cuts is None:
+            return None
+        return 1 if self.cuts is None else \
+            1 + self.cuts.get(o.net, 0) + bool(o.new)
+
     def snapshot(self):
         return self.segs.copy(), self.vias.copy()
 
@@ -729,13 +742,13 @@ def _maps(bd: Board, net, win: _Win, walls):
         if max(o.x1, o.x2) + m < X0 or min(o.x1, o.x2) - m > X1 or \
                 max(o.y1, o.y2) + m < Y0 or min(o.y1, o.y2) - m > Y1:
             continue
-        l = o.layer
-        if o.locked or o.new or seg_walled(o):
+        l, k = o.layer, bd.price(o)
+        if k is None or seg_walled(o):
             ops = [(l, nt, SHUT, 0), (nl, nv, SHUT, 0)]
         else:
-            ops = [(l, nt, RAMP, RING_COST), (l, CORE_HALF, ADD, CORE_COST),
-                   (nl, nv, ADD, VIA_HIT_COST),
-                   (nl, ohw + vr, ADD, VIA_HIT_COST)]
+            ops = [(l, nt, RAMP, k * RING_COST), (l, CORE_HALF, ADD, k * CORE_COST),
+                   (nl, nv, ADD, k * VIA_HIT_COST),
+                   (nl, ohw + vr, ADD, k * VIA_HIT_COST)]
         laid.append(((o.x1, o.y1, o.x2, o.y2), m, 0, 0, None, ops))
     for o in bd.vias.within(*far):
         same = o.net == net
@@ -751,14 +764,15 @@ def _maps(bd: Board, net, win: _Win, walls):
         m = max(*nts, nv, nh)
         if same:
             ops = [(nl, nh, SHUT, 0)]
-        elif o.locked or o.new or walled(o, o.x, o.y):
+        elif (k := bd.price(o)) is None or walled(o, o.x, o.y):
             ops = [(l, nt, SHUT, 0) for l, nt in enumerate(nts)]
             ops.append((nl, max(nv, nh), SHUT, 0))
         else:
             ops = [op for l, nt in enumerate(nts) for op in (
-                (l, nt, RAMP, RING_COST), (l, o.size / 2, ADD, VIA_MOVE_COST))]
-            ops += [(nl, max(nv, nh), ADD, 2 * VIA_HIT_COST),
-                    (nl, o.size / 2 + vr, ADD, 3 * VIA_HIT_COST)]
+                (l, nt, RAMP, k * RING_COST),
+                (l, o.size / 2, ADD, k * VIA_MOVE_COST))]
+            ops += [(nl, max(nv, nh), ADD, 2 * k * VIA_HIT_COST),
+                    (nl, o.size / 2 + vr, ADD, 3 * k * VIA_HIT_COST)]
         laid.append(((o.x, o.y, o.x, o.y), m, 0, 0, None, ops))
     for n, x1, y1, x2, y2, on in bd.lanes:   # the way out of a shut-in pad
         if n == net:
@@ -904,7 +918,7 @@ def _search_key(bd, net, src, dst, box, walls, pour, at):
                 (o.y1 - h > y1 and o.y2 - h > y1):
             continue
         segs.append((o.net, o.x1, o.y1, o.x2, o.y2, o.w, o.layer,
-                     bool(o.locked or o.new) or o.net in held and any(
+                     bd.price(o) or 0, o.net in held and any(
                          _pt_seg(wx, wy, o.x1, o.y1, o.x2, o.y2) < wr
                          for wx, wy, wr in held[o.net]),
                      side.get(id(o), 0)))
@@ -913,7 +927,7 @@ def _search_key(bd, net, src, dst, box, walls, pour, at):
         if x0 <= o.x + h and o.x - h <= x1 and y0 <= o.y + h \
                 and o.y - h <= y1:
             vias.append((o.net, o.x, o.y, o.size, o.drill,
-                         bool(o.locked or o.new) or any(
+                         bd.price(o) or 0, any(
                              math.hypot(o.x - wx, o.y - wy) < wr
                              for wx, wy, wr in held.get(o.net, ())),
                          side.get(id(o), 0)))
@@ -1027,7 +1041,7 @@ def _refused(bd, net, win, nodes, asked):
             (lu, xu, yu), (lv, xv, yv) = at(u), at(v)
             it = Via(net, xu, yu, *R.via(net)) if nl in (lu, lv) else \
                 Seg(net, xu, yu, xv, yv, R.track(net, lu), lu)
-            asked[key] = any(o is None or o.new or o.locked
+            asked[key] = any(o is None or bd.price(o) is None
                              for o in bd.conflicts(it))
         return asked[key]
 
@@ -1395,7 +1409,7 @@ def close(bd: Board, net, pads, name=str, log=print, max_tries=MAX_TRIES):
         try:
             ok, order = _close(bd, net, pads, name, log, max_tries, lead)
         finally:
-            bd.lanes = []
+            bd.lanes, bd.cuts = [], None
         if ok:
             return True
         if not order:
@@ -1414,8 +1428,10 @@ def _close(bd: Board, net, pads, name, log, max_tries, lead):
     order = False
     tried = set()
     start = bd.snapshot()
+    if bd.joins:                     # (kept from try to try: what was fought
+        bd.cuts = Counter()          #  over in one is dear in the next)
     walls: List[Tuple[int, float, float, float]] = []
-    for attempt in range(max_tries):
+    for attempt in range(bd.tries or max_tries):
         moved: List[int] = []
         widths = {}
         queue = [(net, None)]
@@ -1427,7 +1443,7 @@ def _close(bd: Board, net, pads, name, log, max_tries, lead):
                 range(len(queue)), key=lambda i: lead.index(queue[i][0])
                 if queue[i][0] in lead else len(lead)) if lead else 0)
             joins += 1
-            if joins > MAX_JOINS:
+            if joins > (bd.joins or MAX_JOINS):
                 fail = (m, 'too many nets to move')
                 break
             laid = _join(bd, m, walls, before, pads if before is None else None)
@@ -1443,7 +1459,7 @@ def _close(bd: Board, net, pads, name, log, max_tries, lead):
                     if o is None:
                         fail = (m, 'raster path fails the exact check')
                         break
-                    if o.new or o.locked:
+                    if bd.price(o) is None:
                         fail = (m, f'meets fixed copper of {name(o.net)}')
                         break
                     hit_by[o.net].append((it, o))
@@ -1453,7 +1469,9 @@ def _close(bd: Board, net, pads, name, log, max_tries, lead):
                 break
             for v, hits in hit_by.items():
                 bf = _family(bd, v)
-                if v not in widths:       # as wide as what is cut away
+                if bd.cuts is not None:
+                    bd.cuts[v] += 1
+                if v not in widths and v != net:       # as wide as what is cut away
                     cut = [(o.layer, o.w) for _i, o in hits
                            if isinstance(o, Seg)]
                     widths[v] = {l: max(w for k, w in cut if k == l)
@@ -1466,7 +1484,7 @@ def _close(bd: Board, net, pads, name, log, max_tries, lead):
                     cut_at.setdefault(v, (x, y))
                     now = [o for o in bd.conflicts(it, True) if o.net == v]
                     _cut(bd, it, now)
-                if v not in moved:
+                if v not in moved and v != net:
                     moved.append(v)
                     first[v] = bf
                 for i, (q, b) in enumerate(queue):
@@ -1496,6 +1514,8 @@ def _close(bd: Board, net, pads, name, log, max_tries, lead):
         log(f"    shove try {attempt + 1}: {name(who)} {fail[1]}"
             + (f" after cuts of {', '.join(name(v) for v in moved)}"
                if moved else ''))
+        if bd.cuts is not None and fail[1] == 'too many nets to move':
+            continue
         if who == net or who not in cut_at:
             break
         if fail[1] == 'no path' and len(moved) > 1:

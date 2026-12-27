@@ -385,6 +385,9 @@ SHOVE_PASSES = 6                  # shove escape: sets of joins tried before one
 SHOVE_NET_BLAME_PASS = 4          # shove escape: from here all that moved the net are blamed
 SHOVE_MEND_ROUNDS = 8             # shove escape: joins laid to mend a pour the joins cut
 SHOVE_MEND_PADS = 3               # shove escape: pads tried for each of them
+SHOVE_AGAIN_JOINS = 60            # shove escape, second lap: joins one attempt may make
+SHOVE_AGAIN_TRIES = 6             # shove escape, second lap: tries of a join
+SHOVE_AGAIN_ROUNDS = 3            # shove escape, second lap: orders tried
 EXCHANGE_NOT_KEPT_BUDGET = 8      # rescue exchange: pocket asks not kept, then
                                   # no more pockets (the whole box is always asked)
 EXCHANGE_MAX_NETS = 8             # rescue exchange: ask pockets only when no end of

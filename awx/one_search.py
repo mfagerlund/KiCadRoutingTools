@@ -16,6 +16,7 @@ import time
 import numpy as np
 
 import ends_kernels
+import one_matched as OM
 from held import Held, trim
 from one_buses import Buses
 from one_leaving import Leaving
@@ -825,14 +826,14 @@ class Gap:
             return x, kind, int(a[i]), b, None, (t, [(r, int(t.into[i]))] + pts, i, o), extra[(id(m), o, b)]
         return None
 
-    def choose(self, lane, da, db, standing, taut=None, passes=None, cross=False, least=None):
+    def choose(self, lane, da, db, standing, taut=None, passes=None, cross=False, least=None, drawn=None):
         """(price, its kind (`kinds`), a, b, what a dive costs it or None, what it takes of a third part's lattice: `passing`) -- a, b places in `edges`' -- the least over every kind
         and every two edge points"""
-        c = self.choice(lane, standing, taut, passes, least)
+        c = self.choice(lane, standing, taut, passes, least, drawn)
         return c.least(c.put(da[:, self.edges[0]], db[:, self.edges[1]], cross))
 
-    def choice(self, lane, standing, taut=None, passes=None, least=None):
-        return Choice(self, lane, standing, taut, passes, least)
+    def choice(self, lane, standing, taut=None, passes=None, least=None, drawn=None):
+        return Choice(self, lane, standing, taut, passes, least, drawn)
 
 
 class Choice:
@@ -841,11 +842,12 @@ class Choice:
     one place's row or column and nothing else.
     `least(layer, free, dive)` [a, b]: what a way there costs AT THE LEAST beyond what the table holds, never more than what it is found to cost once it is asked (`passes`):
     the table is read with it, so that a way that cannot be the cheapest is not asked; what is found is the same. It is made once ASKS ways have been asked by themselves: most
-    lanes find theirs among the first few"""
+    lanes find theirs among the first few.
+    `drawn` (one_matched.Drawn): what a way owes by its length, where the lane is of a group that will be drawn out to one another"""
     ASKS = 24
 
-    def __init__(self, g, lane, standing, taut=None, passes=None, least=None):
-        self.g, self.lane, self.passes, self.at_least = g, lane, passes, least
+    def __init__(self, g, lane, standing, taut=None, passes=None, least=None, drawn=None):
+        self.g, self.lane, self.passes, self.at_least, self.drawn = g, lane, passes, least, drawn
         self.fronts = g.ends(lane)
         # (a pair leaves on one layer and comes in on it, dives with two vias for a lane's one, and is two tracks long)
         n = lane.legs
@@ -867,6 +869,8 @@ class Choice:
                 m = m + g.change(lane, e)
             if g.room is not None:
                 m = m + g.room.price(lane, (La, Lb))[None, :]
+            if drawn is not None:
+                m = m + drawn.low(g.runs(on), kind)
             self.mid.append(m)
 
     def put(self, da, db, cross=False, mate=None):
@@ -953,6 +957,8 @@ class Choice:
                 more, mid = 0.0, None
                 if g.later is not None:
                     more += self.g.later(self.lane, kind[:2], a, b, self.lands.get((kind[1], b), 0.0))
+                if self.drawn is not None and self.drawn.got is not None:
+                    more += self.drawn.more(float(g.runs(kind[3])[a, b]), kind, a, b)
                 if g.passing is not None:
                     on = kind[3]
                     y, mid = min((g.passes(L, a, b, self.passes, (own, g.short), second) for L in on), key=lambda t: t[0])
@@ -964,7 +970,7 @@ class Choice:
                 more_[f] = 0.0
             least[l, a] = self.row(h, l, a).min()
 
-class Search(Parties, Pairs, Buses, Leaving):
+class Search(Parties, Pairs, Buses, Leaving, OM.Matched):
     """the queue. `lanes` [Lane], `gap_of` {lane's key: Gap}, `sides`; prices as lattice_ends' (VIA a lane's via)"""
 
     def __init__(self, sides, lanes, gap_of, order, via=1.0, log=print, pads=(), known=None, inside=False):
@@ -977,7 +983,8 @@ class Search(Parties, Pairs, Buses, Leaving):
         self.gap_of = gap_of
         self.several = len({g.bus for g in gap_of.values()}) > 1 or any(getattr(a, 'goal', None) is not None for a in self.others.values())
         self._laid, self._line, self._legs, self._outs, self._fellows, self.off_vias = None, {}, {}, {}, {}, {}
-        self._through = None        # {(layer, passage): the lanes that stand in it}, as things stand (full)
+        self._through = None        # {(layer, passage): the lanes that stand in it}, as things stand (through)
+        self.strips = False         # (do the strips before a part's edge put off who finds no room in them? relieve)
         ring = sorted(self.others.values(), key=lambda a: (-a.depth, str(a.key)))
         self.order = [k for k in order if k in self.lanes] + [a.key for a in ring]
         self.way, self.t0, self.asked, self.pen = {}, time.time(), 0, False
@@ -1005,6 +1012,7 @@ class Search(Parties, Pairs, Buses, Leaving):
         self.leans = collections.defaultdict(set)       # agent -> those whose copper hangs on its via
         self.lines = collections.defaultdict(dict)      # layer -> {party: (its net, [(a, b)] its lines on no lattice)} as they stand
         self.bar = min((a.cast[0][1][0] for a in pads if isinstance(a, Pad)), default=0.0)        # (mm between two such lines)
+        self.set_matched()
         self.set_leaving(())
 
     # ---- prices
@@ -1082,15 +1090,18 @@ class Search(Parties, Pairs, Buses, Leaving):
                 D = s.reach(start, T, V, E=E, rows=rows)
             got.append((s, start, T, V, D, E, by))
             self.asked += 1
-        st, under = self.standing(k), self.unders(k)
+        st, under, drawn = self.standing(k), self.unders(k), self.by_length(k, got)
         while True:
             passes = lambda sh, at, line=None: self.beside(sh, [], k, at, line) + (self.meeting(k, line) if line is not None and self.several else 0.0)          # noqa: E731
-            ch = g.choose(L_, got[0][4], got[1][4], st, under, passes, least=self.at_least(k))
+            ch = g.choose(L_, got[0][4], got[1][4], st, under, passes, least=self.at_least(k), drawn=drawn)
             way = g.choose_under(L_, got[0][4], got[1][4], st, self.maps,
                                  lambda t, L, o, b: self.beside(t.casts(L, o, b), [(L, np.array(t.line(o, b, L), float), None, t.sides[0][1])] if t.sides else [], k),
                                  SHUT if ch is None else ch[0], passes) if g.thru else None
             if ch is None and way is None:
                 return None
+            if way is not None and drawn is not None:
+                its = self.between(k, (way[0], way[1][:2], None, None, way[2:4], {'thru': way[5], 'mid': way[6], 'on': way[1][3]}))
+                way = way[0] + sum(drawn.traced(OM.mm_of(pts) * self.pace.track[L], *way[1:4]) for L, pts in its), *way[1:]
             if way is not None and (ch is None or way[0] < ch[0]):
                 x, kind, a, b, dive, way, mid = way
             else:
@@ -1274,19 +1285,24 @@ class Search(Parties, Pairs, Buses, Leaving):
         over = self.tracks_over(but, *line[:2]) | self.posts(but, (line[1], *line[3:4])) if line is not None else set()
         return sum(self.p[o] if self.pen else self.pres for o in self.on_line(casts, but) | self.meets(pieces, but) | self.full(at, but) | over)
 
+    def through(self):
+        """{(layer, passage): the lanes that stand in it}: made once a change of who stands where, a lane asks it of thousands of ways, and hardly a passage is ever full"""
+        if self._through is None:
+            self._through = {}
+            for j, w in self.way.items():
+                for g in w[5]['mid'][4] if j in self.lanes and w is not None and w[5].get('mid') else ():
+                    self._through.setdefault(g, []).append(j)
+        return self._through
+
     def full(self, at, but):
         """the lanes that must be put off for lane `but` to go through the passages `at` {(layer, passage): how many lanes wide it is}, a pair
-        as wide as it is: of those in one with no room left the ones that cost least"""
+        as wide as it is: of those in one with no room left the ones that cost least. (A strip before a part's edge, (layer, strip, True), from `relieve` on)"""
         out = set()
         if at:
-            # (made once a change of who stands where: a lane asks it of thousands of ways, and hardly a passage is ever full)
-            if self._through is None:
-                self._through = {}
-                for j, w in self.way.items():
-                    for g in w[5]['mid'][4] if j in self.lanes and w is not None and w[5].get('mid') else ():
-                        self._through.setdefault(g, []).append(j)
             for g, room in at.items():
-                there = [j for j in self._through.get(g, ()) if j != but]
+                if len(g) > 2 and not self.strips:
+                    continue
+                there = [j for j in self.through().get(g, ()) if j != but]
                 if sum(self.lanes[j].width for j in there) + self.lanes[but].width - room <= 1e-6:
                     continue
                 there.sort(key=lambda j: (self.p[j], str(j)))
@@ -1318,6 +1334,8 @@ class Search(Parties, Pairs, Buses, Leaving):
         for s, c in cu:
             s.lay_on(k, c, 1, self.p[k])
         self.way[k], self._laid, self._through = w, None, None
+        if k in self.fellows_of:
+            self.length_of[k] = self.long(k, w)
         self.cu[k] = (cu, self.p[k])
         for o in self.on_whom(k, w):
             self.leans[o].add(k)
@@ -1574,7 +1592,7 @@ class Search(Parties, Pairs, Buses, Leaving):
         w = self.way[k]
         if k in self.lanes:
             L, g = self.lanes[k], self.gap_of[k]
-            x = (w[5]['mid'][2] if w[5].get('mid') is not None else 0.0) + (self.leg_own(k) if L.legs == 2 else 0.0)
+            x = (w[5]['mid'][2] if w[5].get('mid') is not None else 0.0) + (self.leg_own(k) if L.legs == 2 else 0.0) + self.share(k)
             for (s, start, more), (pts, v) in zip(L.ends, w[2]):
                 x += self.walked(s, pts, start) + (self.VIA + float(more[v]) if v is not None and self.pays_via(k, s, v, L.net) else 0.0)
             (La, Lb), (a, b) = w[1], w[4]
@@ -1637,7 +1655,7 @@ class Search(Parties, Pairs, Buses, Leaving):
 
     def total(self):
         """what the whole state costs: every agent's way by itself, and each two lanes out of order once"""
-        x = sum(self.own(k) for k in self.way if self.way[k] is not None)
+        x = sum(self.own(k) for k in self.way if self.way[k] is not None) - self.lacked()
         got = [(k, self.stands(k, w)) for k, w in self.way.items() if w is not None and (k in self.lanes or w[5] is not None)]
         g = next(iter(self.gap_of.values()))
         x += g.under * sum(self.crossed_under(k) for k in self.lanes if self.way.get(k) is not None) / 2
@@ -1990,6 +2008,7 @@ class Search(Parties, Pairs, Buses, Leaving):
         """everybody laid; from the ways `told` (go_on), and in `most` placings or not at all, where they are given. False: not all found one"""
         if told is not None:
             if self.go_on(told, most):
+                self.relieve()
                 return True
             if most is not None:
                 return False
@@ -2005,4 +2024,22 @@ class Search(Parties, Pairs, Buses, Leaving):
         self.shut_ways(True)
         ok = self.rounds() or self.turns()
         self.shut_ways(False)
-        return self.made_cheaper(ok)
+        if self.made_cheaper(ok):
+            self.relieve()
+        return ok
+
+    def relieve(self):
+        """THE STRIPS BEFORE A PART'S EDGE (one_sides.right_before), asked of a field that has settled: where more lanes come out in front of a thing, to one side, than fit between it and the
+        edge, whoever comes out there from now on puts off the one that costs least, as in any passage, and those too many are laid again. Not from the first round on: there every lane still
+        lies where it likes best, on top of the others, and a field that never came to fill one came out another"""
+        room = {g: r for k in self.lanes if self.way.get(k) is not None and self.way[k][5].get('mid') for g, r in self.way[k][5]['mid'][4].items() if len(g) > 2}
+        wide = lambda g: sum(self.lanes[j].width for j in self.through()[g])          # noqa: E731
+        over = [g for g, r in sorted(room.items(), key=lambda t: str(t[0])) if wide(g) > r + 1e-6]
+        if not over or self.strips:
+            return
+        self.log('  ONE SEARCH: too many lanes come out in front of ' + '; '.join(f'{g[1][1]} at {g[1][0]} on {g[0]}: {wide(g):.1f} where {room[g]:.1f} fit' for g in over)
+                 + ' -- laid again with that room kept', flush=True)
+        self.strips = True
+        if not self.lay_again(()):
+            self.strips = False
+            self.log('  ONE SEARCH: not all found a way then: left as it was', flush=True)

@@ -54,8 +54,8 @@ The 39 nets of its SDRAM and a row of 8 resistors are laid as buses, then the re
 ### What it needs
 
 - **OR-Tools**, which no other step uses: `python3 -m pip install -r requirements.txt` installs it. In the plugin, the Bus tab's **Check Python** says whether it is there and offers to install it.
-- **Time**: 1 to 4 minutes for 45 to 75 nets, 14 to 18 minutes for 120 to 230 nets in several buses, twice as long where a group is laid once more (Mac minis; [the table](../awx/README.md#results)). Up to an hour on the largest boards tried so far. `tail -f bus.bus/events.jsonl` follows it.
-- **Memory**: 1.5 to 3.5 GB for one or two buses, 4 to 8 GB for four to seven buses off one chip (all the processes of the step together), 9 GB on the largest board tried so far. Where the machine is short of memory the step runs fewer searches at a time: the result is the same, it only takes longer.
+- **Time**: 1 to 4 minutes for 45 to 75 nets, 15 to 18 minutes for 120 to 230 nets in several buses, twice as long where a group is laid once more (Mac minis; [the table](../awx/README.md#results)). Up to an hour on the largest boards tried so far. `tail -f bus.bus/events.jsonl` follows it.
+- **Memory**: 1.5 to 3.5 GB for one or two buses, 4 to 8 GB for four to seven buses off one chip (all the processes of the step together), up to 13 GB on the largest boards tried so far. Where the machine is short of memory the step runs fewer searches at a time: the result is the same, it only takes longer.
 
 ### What you get
 
@@ -78,7 +78,7 @@ These are the bus nets not joined, the violations the step made, and the balls a
 
 ### What it does not do
 
-- It matches no lengths itself: one of the last steps does, on the finished board ([Matched Lengths](matched-lengths.md)). What each net lacks, or has too much, of a length or skew rule of the board is named, group by group, on the console and in the summary (`length_groups`, #1363).
+- It matches no lengths itself: one of the last steps does, on the finished board ([Matched Lengths](matched-lengths.md)). It lays the nets of a DDR memory with that in mind: it prefers ways on which those of a byte, or the addresses, can still be drawn out to one another. What each net lacks, or has too much, of a length or skew rule of the board is named, group by group, on the console and in the summary (`length_groups`, #1363).
 - It lays a group of buses at one clearance. A custom rule (`.kicad_dru`) that this and its sizes cannot hold is named, on the console and in the summary (`rules_not_obeyed`).
 - It leaves coarse-pitch connectors to the router, and an edge connector the bus reaches on both faces.
 - It leaves an array whose rows of balls stand too close for a track beside a via, at the finest sizes it may use: one of 0.5 mm pitch turned by 45 degrees, whose rows stand 0.35 mm apart on the board.
@@ -137,7 +137,8 @@ The group's ends are one negotiated search: every lane, pair, ball, pin and pad 
 - A few lanes a lay leaves open are planned again by themselves on the laid board. When nothing was laid, a **last resort** lays a partial plan without the lanes the solve named.
 - **`--escalation fab|board|off`** (default `fab`, route.py's own flag): a group of buses that still leaves a net open, a violation or a walled ball is routed again a rung down the fab ladder -- the lanes' track, the escapes' track and the via together, never the clearance -- each rung laid from the start, down to the policy's floor (`board`: the board's own minimums; `off`: no rung). Where only some of the group's buses left nets open, those buses alone are routed again at the rung's sizes and the other buses' copper is kept as it stands. A group whose search leaves a bus net without an end at the sizes asked for steps down without laying anything, where there is a rung. The result with the fewest nets open stands (of two alike, the one with fewer buses left to route again, then the earlier); the board's project floor is lowered to the copper it ships, and all it laid below the sizes asked for, on whatever net, is listed in the summary's `design_rules`.
 - **Before any rung**, what is cheap is mended where it stands: single nets the lanes left open are routed by the step's own router (`route.py`, every lane held), and supply pads the lanes cut off their pour are tied to it. A rung is laid only where the board is not clean after that.
-- **Laid once more**: where the lanes shut in a pad of the group's parts that nothing frees, the pad is given a via of its own and the group is laid a second time, at the same sizes. The better of the two stands. The step then takes about twice as long.
+- **Laid once more**: where the lanes shut in a pad of the group's parts that nothing frees, the pad is given a via of its own, with it those that leave the part by the same side as it did, and the group is laid a second time, at the same sizes. The better of the two stands. The step then takes about twice as long. Where nothing else is wrong with the first lay, this comes before any rung.
+- **A way kept for a net**: a single net that the lanes still leave open after the rungs, or a pad they still shut in, has its way found on the board without the lanes and kept there, and the group is laid once more round it. The better of the two stands.
 - `--rounds`, `--feedback-rounds` and `--round-edits` are taken, so that a recorded chain replays, and do nothing: a group runs one round. The step says so.
 - **`--pack`** (off by default; the setting `BUS_PACK=1`): after the lay, each single-net lane is pulled taut against its neighbour and laid again as packed octilinear copper. The packed board is graded as the lay is and kept only where it has no more nets open, no more DRC violations and no more pads shut in than the lay; otherwise the lay stands. A differential pair, and a lane the lay necked, stay as laid.
 

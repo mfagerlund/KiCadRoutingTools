@@ -72,6 +72,7 @@ import tempfile
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS_DIR)
+os.environ['KICAD_SHOVE_AGAIN_JOINS'] = '0'      # the first lap's own rows
 sys.path.insert(0, TESTS_DIR)
 sys.path.insert(0, os.path.join(ROOT, 'py_router'))
 
