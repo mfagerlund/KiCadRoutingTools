@@ -1346,6 +1346,8 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
     for s in starts:
         ready(s)
 
+    stood = {}        # (`shared` below: row of a route: (its path, floor vias, own copper then, {lanes_too: the answer}))
+
     def lane(s, sign):
         """a lane's copper (`s`, of `lanes`) on the tables (made once): its tracks' and vias' reach, as a route's, at
         LANE times a route's price -- taken off while its own net's route is found"""
@@ -1373,6 +1375,7 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
             s['l_core'] = {u for u in core if 0 <= u < nL * N}
             s['l_vst'] = {i for i in vst if 0 <= i < N}
             s['l_tn'] = set(np.flatnonzero(p_v.reshape(-1)).tolist())
+        stood.clear()
         for u in s['l_st']:
             LREACH[u] += sign
         for i in s['l_tn']:
@@ -1887,6 +1890,27 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
             p_ *= s.get('placed', 0) + 1
         return q_ * p_, 2 * p_, p_, 2 * p_, p_
 
+    # WHERE A ROUTE STANDS ON ANOTHER'S GROUND (`shared`) IS KEPT UNTIL A ROUTE IS LAID OR TAKEN UP THAT REACHES IT: the
+    # placing asks it of every route near the one just laid, turn after turn, and next to none of them has changed
+    row_of = {id(s): k for k, s in enumerate(starts)}
+    spans = np.full((4, len(starts)), -1, dtype=np.int64)         # (least x, y, greatest x, y of each route laid last, in cells)
+
+    def ground_box(s):
+        """the box, in cells, of everything the route `s` marks on the tables `shared` reads"""
+        at = [a for a in (s['stamp'], s['vstamp'], s['tn'], s['vstamp_s'], s['tn_s']) if len(a)]
+        if not at:
+            return 0, 0, -1, -1
+        c = np.concatenate(at) % N
+        x, y = c % W, c // W
+        return int(x.min()), int(y.min()), int(x.max()), int(y.max())
+
+    def disturbed(s, box):
+        """the answers forgotten of each route a cell of which the marks of `s`, within `box`, may stand on"""
+        x0, y0, x1, y1 = box
+        for k in np.flatnonzero((spans[0] <= x1) & (spans[2] >= x0) & (spans[1] <= y1) & (spans[3] >= y0)).tolist():
+            stood.pop(k, None)
+        stood.pop(row_of.get(id(s)), None)
+
     def stamp(s, sign):
         if sign > 0:
             st, vst, tn, vst_s, tn_s = [], [], [], [], []
@@ -1934,6 +1958,10 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
             s['room'] = room_of(s, s['path']) if ROOM_A is not None and s['nid'] in wide else None
             c_ = np.asarray([u for u in s['path'] if u is not None], dtype=np.int64) % N
             s['box'] = (int((c_ % W).min()), int((c_ // W).min()), int((c_ % W).max()), int((c_ // W).max()))
+            s['ground'] = ground_box(s)
+            if id(s) in row_of:
+                spans[:, row_of[id(s)]] = s['box']
+        disturbed(s, s.get('ground', (0, 0, -1, -1)))
         if s.get('room') is not None:
             hold_room(s['room'], sign)
         for key, arr in (('stamp', REACH), ('vstamp', VNEAR), ('tn', TNEAR), ('vstamp_s', VNEAR_S), ('tn_s', TNEAR_S)):
@@ -1956,6 +1984,20 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
             s['vat'] = set()
 
     def shared(s, lanes_too=True):
+        """`shared_now`, kept while nothing it reads has changed (`stood`)"""
+        k = row_of.get(id(s))
+        if k is None or not s['path']:
+            return shared_now(s, lanes_too)
+        was = stood.get(k)
+        if was is None or was[0] is not s['path'] or was[1] is not s.get('tiny') or was[2] is not s['mine']:
+            was = stood[k] = s['path'], s.get('tiny'), s['mine'], {}
+        if lanes_too not in was[3]:
+            was[3][lanes_too] = tuple(shared_now(s, lanes_too))
+        elif env_knobs.PAR_CHECK and was[3][lanes_too] != tuple(shared_now(s, lanes_too)):
+            print(f"  PAR CHECK: where the route of {s['name']} stands on another's ground was kept and is not so now")
+        return was[3][lanes_too]
+
+    def shared_now(s, lanes_too=True):
         """where the net's route stands on another's ground: its cells within a pitch of another route (the copper
         the net has, apart), and its vias within a via's spacing of another's or with another route's track in reach
         -- and, `lanes_too`, the same of a lane's copper (not its own net's)"""
@@ -2663,7 +2705,7 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
     if dbg is not None:
         dbg.update(N=N, W=W, H=H, I0=I0, J0=J0, h=h, layers=layers, OWN=OWN, VOWN=VOWN, hist=dict(hist),
                    nets=[dict(nid=s['nid'], name=s['name'], path=list(s['path'] or ()), full=s['full'],
-                              shared=shared(s) if s['path'] else [], src=list(s['src']),
+                              shared=list(shared(s)) if s['path'] else [], src=list(s['src']),
                               tparts=[sorted(t) for t, _x in s['tparts']]) for s in starts])
     tell(0, 0, 'Planning the nets together: which routes are kept...')
     routes = keep(rep, log)
