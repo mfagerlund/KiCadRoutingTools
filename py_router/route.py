@@ -13453,8 +13453,11 @@ For differential pair routing, use route_diff.py:
                              "(0 = abrupt width change, default: 0.5)")
 
     # Router algorithm parameters
-    parser.add_argument("--grid-step", type=float, default=defaults.GRID_STEP,
-                        help=f"Grid resolution in mm (default: {defaults.GRID_STEP})")
+    parser.add_argument("--grid-step", type=float, default=None,
+                        help=f"Grid resolution in mm (default: {defaults.GRID_STEP}; with "
+                             f"--escalation board, half of it on a board whose own track + "
+                             f"clearance rounds up by more than "
+                             f"{defaults.RUN_GRID_MAX_WASTE * 100:.0f}%% on it)")
     parser.add_argument("--via-cost", type=int, default=defaults.VIA_COST,
                         help=f"Penalty for placing a via, in 0.1mm grid steps (default: {defaults.VIA_COST} = {defaults.VIA_COST * 0.1:g}mm of path; mm-equivalent at any --grid-step)")
     parser.add_argument("--via-proximity-cost", type=int, default=defaults.VIA_PROXIMITY_COST,
@@ -13921,6 +13924,17 @@ For differential pair routing, use route_diff.py:
         if len(args.layers) > 2:
             print(f"Using all {len(args.layers)} copper layers: "
                   f"{' '.join(args.layers)} (override with --layers)")
+
+    if args.grid_step is None:
+        args.grid_step = defaults.GRID_STEP
+        if __import__('fab_tiers').get_escalation_policy()[0] == 'board':
+            from finer_grid_rung import run_grid
+            args.grid_step, _why = run_grid(
+                args.track_width, args.clearance, pcb_data.board_info.board_bounds,
+                len(args.layers))
+            if _why:
+                print(f"--grid-step not given; routing on grid {args.grid_step:g} "
+                      f"(--escalation board): {_why}.")
 
     if args.list_groups:
         from group_routing import block_net_names

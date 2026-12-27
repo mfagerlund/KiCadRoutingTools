@@ -407,6 +407,11 @@ RESCUE_MAX_ITERATIONS = 1_000_000  # per-rung A* backstop. Deliberately generous
 # that map would exceed this many cells summed over the routing layers.
 FINER_GRID_RUNG_MAX_CELLS = 40_000_000
 
+# --escalation board with no --grid-step: the run halves GRID_STEP where the
+# board's own track + clearance rounds up by more than this on it (0.25 = a
+# quarter wider than the rules ask), see finer_grid_rung.run_grid.
+RUN_GRID_MAX_WASTE = 0.25
+
 
 # GUI-specific ranges (min, max, increment, digits)
 # These define the SpinCtrl ranges for the GUI

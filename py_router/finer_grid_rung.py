@@ -21,6 +21,8 @@ layers) skips the rung and says so (#105: halving the grid quadruples the
 cells).
 """
 
+import math
+
 import routing_defaults as defaults
 
 
@@ -79,3 +81,34 @@ def plan(open_targets: dict, outer_boxed: set, grid_step: float,
             f"over {n_layers} layer(s), past the "
             f"{defaults.FINER_GRID_RUNG_MAX_CELLS / 1e6:.0f}M budget")
     return names, fine, cells, None
+
+
+def rounding_waste(spacing: float, grid_step: float) -> float:
+    """How much wider than `spacing` two parallel tracks lie on `grid_step`:
+    0.25 for a quarter more. 0.0 where the spacing is a multiple of it."""
+    if spacing <= 0 or grid_step <= 0:
+        return 0.0
+    cells = math.ceil(spacing / grid_step - 1e-6)
+    return cells * grid_step / spacing - 1.0
+
+
+def run_grid(track_width: float, clearance: float, board_bounds,
+             n_layers: int, grid_step: float = defaults.GRID_STEP):
+    """The grid a run starts on when none was asked for: (grid, reason).
+
+    Track centres sit on the grid, so the board's own track + clearance is
+    rounded UP to whole cells. Where that costs more than
+    RUN_GRID_MAX_WASTE, half the grid costs less, and the half-grid map is
+    within FINER_GRID_RUNG_MAX_CELLS, the run takes half the grid. `reason`
+    is None when it keeps `grid_step`."""
+    spacing = track_width + clearance
+    fine = grid_step / 2.0
+    waste, fine_waste = rounding_waste(spacing, grid_step), rounding_waste(spacing, fine)
+    if waste <= defaults.RUN_GRID_MAX_WASTE or fine_waste >= waste - 1e-9:
+        return grid_step, None
+    cells = rung_cells(board_bounds, fine, n_layers)
+    if not cells or cells > defaults.FINER_GRID_RUNG_MAX_CELLS:
+        return grid_step, None
+    return fine, (f"track + clearance {spacing:g} mm rounds up {waste * 100:.0f}% on "
+                  f"grid {grid_step:g} and {fine_waste * 100:.0f}% on {fine:g}; "
+                  f"~{cells / 1e6:.1f}M cells over {n_layers} layer(s)")
