@@ -15,6 +15,7 @@ import eight_ways
 import lane_ways
 import lattice_array as RE
 import lattice_ends as FL
+import one_matched
 import one_search as OS
 import pad_agents as PA
 import round_room
@@ -875,6 +876,33 @@ def ways_on(x, B):
     return x.way_to[B.ref]
 
 
+def right_before(x, R, qs):
+    """{layer: [edge point of part R] (the strip, how many lanes wide it is, the way along the edge) or None}: WHAT STANDS RIGHT BEFORE THE PLACES LANES COME OUT BY, so near that no more
+    than a few lanes fit between it and the part's edge. Whoever only passes can go outside of it, but those that come out in front of it get away through that strip alone, to the one side or
+    the other. Nobody counted them: three lanes came out before one capacitor, with room for one, and the lanes' route found no plan for them. A strip is the places in a row before one
+    thing, named (R, what stands there, the side, its first place), as wide as where it is narrowest"""
+    W, out = x.lane_ways, {L: [None] * len(qs) for L in x.layers}
+    far, by = W.MOST * W.beside.pitch, collections.defaultdict(list)
+    for n, q in enumerate(qs):
+        by[R.face(q)].append(n)
+    for face, its in by.items():
+        nx, ny = FL.NRMV[face]
+        its = sorted(its, key=lambda n: np.dot(R.xy(qs[n]), (-ny, nx)))
+        runs = [W.beside.runs(R.xy(qs[n]), (nx, ny), 0.0, far) for n in its]
+        for i, L in enumerate(x.layers):
+            strip = []
+            for n, r in [*zip(its, runs), (None, {i: []})]:
+                a, b, _in, what = r[i][0] if r[i] else (far, far, '', '')
+                what = what.split('.')[0] if a < 1e-6 and b < far - 1e-6 else None
+                if strip and what != strip[0][1]:
+                    for m, w, _b in strip:
+                        out[L][m] = (R.ref, w, face, strip[0][0]), min(b_ for *_, b_ in strip) / W.beside.pitch + 1.0, (-ny, nx)
+                    strip = []
+                if what is not None:
+                    strip.append((n, what, b))
+    return out
+
+
 def body_of(R):
     """the box of array R's pads"""
     return (min(p.global_x - p.size_x / 2 for p in R.pads), min(p.global_y - p.size_y / 2 for p in R.pads),
@@ -909,9 +937,9 @@ class Passing:
     one queue, each with its own reading of the board: a passage is then named by where it stands, the same for all. `tells`: a way tells its line (ask)"""
     many = tells = False
 
-    def __init__(self, W, sides, cols=None):
-        # (`cols` [q]: the places in W's row of the points asked for. A planned lane's bar off a via on every layer: round_room.Beside's)
-        self.cols = cols
+    def __init__(self, W, sides, cols=None, before=None):
+        # (`cols` [q]: the places in W's row of the points asked for. A planned lane's bar off a via on every layer: round_room.Beside's. `before` (the source's, the part's): right_before)
+        self.cols, self.before = cols, before
         self.W, self.sides, self._named = W, [(s, (b[0], b[2], b[2], b[3]), X, Y) for s, b, X, Y in sides], getattr(W.W, 'named', {})
         self._cast, self._at, self._hits = OS.Held(OS.CASTS, OS.CAST), OS.Held(OS.CASTS, OS.CAST), {}
 
@@ -923,10 +951,15 @@ class Passing:
         return self._cast((L, p, q), ask)
 
     def crosses(self, L, p, q, round_):
-        """{(layer, passage): how many lanes wide it is} on that way"""
+        """{(layer, passage): how many lanes wide it is} on that way; and of a strip it comes out into at either end, by the side it goes off to: (layer, strip, True)"""
         def ask():
-            names = self.names(L)
-            return dict(names[g] for g in self.W.crosses(L, self.W.points(L, p, q, round_)))
+            names, pts = self.names(L), self.W.points(L, p, q, round_)
+            got = dict(names[g] for g in self.W.crosses(L, pts))
+            for it, tip, on in ((self.before[0][L][p], pts[0], pts[1]), (self.before[1][L][q], pts[-1], pts[-2])) if self.before is not None else ():
+                if it is not None:
+                    strip, wide, along = it
+                    got[(L, (*strip, int(np.sign(np.round(np.dot(np.subtract(on, tip), along), 6)))), True)] = wide
+            return got
         return self._at((L, p, q, round_), ask)
 
     def read(self, crossed):
@@ -1447,7 +1480,7 @@ def search_group(xs, told=None, forks=None, brief=False):
                                             beside=beside, room=WR,
                                             behind={L: np.array([behind(x.RW, B.ref, p, L) for p in ps]) for L, ps in part.items()}, under=FL.VIA,
                                             thru=under(x, S, B, qb, front_of, over_all),
-                                            passing=Passing(W, [over[R.ref] for R in every(x) if R not in (x.A, B)]), ground=x.ground, blocked=blocked if x.front else None,
+                                            passing=Passing(W, [over[R.ref] for R in every(x) if R not in (x.A, B)], before=(right_before(x, x.A, qa), right_before(x, B, qb))), ground=x.ground, blocked=blocked if x.front else None,
                                             bus=xs.index(x))
         gap.slot = 2 * planned(x.rules)[3] * FL.STEP_MM
         gap.front_b = {L: np.array([p[1] == 0 for p in ps]) for L, ps in part.items()}
@@ -1502,12 +1535,16 @@ def search_group(xs, told=None, forks=None, brief=False):
         lanes = [as_pair(own[L.key], L, by[two[L.key]], kin.get(L.key)) if L.key in two else L for L in lanes if L.key not in two.values()]
         of.update((m, l) for l, m in two.items())
 
+    matched = [list(dict.fromkeys(of[l] for l in g)) for x_ in xs for g in one_matched.groups_of(x_)]
+
     def begun(order, known=None):
         """the search on all that is read, the lanes taken in `order`; `known`: Search's"""
         search[0] = OS.Search(list(S.values()), lanes, {l: kin.get(l) or gaps[ends[l][0].ref, ends[l][1].ref] for l in x.legs}, order, via=FL.VIA, pads=pads, known=known,
                               inside=getattr(xs[0], 'inside', False))
         for x_ in xs:
             way_round(x_).begin(search[0])
+        if matched:
+            search[0].set_matched(matched, one_matched.pace_of(xs[0], planned(x.rules)[0]), FL.STEP_MM)
         return search[0]
     known, boths = None, None
     if forks is not None:
@@ -2072,6 +2109,8 @@ def worth(x, nid=None, count=None, lines=None):
     `nid` the nets of all their lanes, `count` the parts whose parties it counts, `lines` filled with (lane, {layer: its way's turns, a step inside its part before and after them}, as
     Gap.stand)"""
     bad, vias, mm, L, U, rides, cost_of, WR, ways = 0, 0, 0.0, [], [], {}, {}, way_round(x), between(x, nid)
+    together, long = one_matched.groups_of(x), {}
+    drawn, pace = {l for g in together for l in g}, one_matched.pace_of(x, planned(x.rules)[0]) if together else None
     for l in x.legs:
         B = x.dst_of[l]
         a, b = x.A.routes.get(l), B.routes.get(l)
@@ -2116,6 +2155,9 @@ def worth(x, nid=None, count=None, lines=None):
             q = np.array([*b['under']['line'][::-1], B.xy(pb)], float)
             far += float(np.hypot(*(q[1:] - q[:-1]).T).sum())
         mm += min(far, 1000.0) + (len(a['pts']) - 1) * x.A.h / x.A.m + (len(b['pts']) - 1) * B.h / B.m
+        if l in drawn:
+            mid = min((pace.track[L_] * one_matched.mm_of(p) for L_, p in (b.get('way') or {}).items() if b.get('under') is None), default=min(far, 1000.0) * pace.track[Lb])
+            long[l] = pace.lane(mid, (La, Lb), ((a['pts'], x.A.xy), (b['pts'], B.xy)), 1 + (x.mate.get(l) in drawn))
     for R in x.Rs if count is None else count:
         bad += len(FL.unserved(R) - R.un0) + sum(1 for k in R.others if k not in R.routes and k not in x.walled0[R.ref])
         # (the pads that hang on the lanes: a via of their own, their tracks)
@@ -2139,4 +2181,6 @@ def worth(x, nid=None, count=None, lines=None):
         n = collections.Counter(l for e in es for l in e)
         top = min(n, key=lambda l: (-n[l], str(l)))
         es, dive = [e for e in es if top not in e], dive + FL.VIA
-    return bad, float(vias + dive), len(out), round(mm, 3)
+    # (and what the groups that will be drawn out lack of their longest: one_matched)
+    lack = sum(one_matched.lacking([long[l] for l in g if l in long]) for g in together)
+    return bad, float(vias + dive + FL.VIA * FL.STEP_MM * lack), len(out), round(mm, 3)
