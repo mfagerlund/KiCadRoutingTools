@@ -6,7 +6,7 @@ searches and obstacle map, the search of the nets planned together, the placer's
 per-move kernels, and the inner loops of the `awx/` bus step. The rest is Python
 that calls in here.
 
-**Current Version: 0.25.0** (the crate version in `Cargo.toml`)
+**Current Version: 0.25.1** (the crate version in `Cargo.toml`)
 
 > **Release note:** the newest published release is
 > [v0.25.0](https://github.com/drandyhaas/KiCadRoutingTools/releases/tag/v0.25.0)
@@ -507,6 +507,13 @@ src/
 - **Placement kernels**: the trees and gap trees keep the Python's float expressions in order; the crossing and pad-hit kernels skip pairs whose boxes cannot meet; the congestion kernels sum a move's change over the cells it reaches, so their totals can differ from a whole-window Python sum in the last bits
 
 ## Version History
+
+### 0.25.1
+
+- **`shove_search`: the shove stage's raster search** (`shove_search.rs`, `py_router/shove_escape.py`). The path scipy's
+  dijkstra found on a graph of the window, node for node, without the graph: an A* over the cost rasters that settles
+  ties as scipy does. A flood from both ends answers "no way" first. `tests/test_shove_search_parity.py` holds the two
+  to each other.
 
 ### 0.25.0 (2026-12-25)
 
