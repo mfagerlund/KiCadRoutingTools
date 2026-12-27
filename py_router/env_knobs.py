@@ -539,6 +539,8 @@ def refresh() -> None:
     # way for asked in one turn per pass, not in turns of other orders.
     g['SHOVE_FIRST'] = _opt_in('KICAD_SHOVE_FIRST')
     g['BOXED_ONCE'] = _opt_in('KICAD_BOXED_ONCE')
+    # ...and the plan asked to give way once more after the rescue (0: not; the shove asks for the same pads later).
+    g['LATE_GIVE_WAY'] = _s('KICAD_LATE_GIVE_WAY') != '0'
     # ...and the routes of a plan's round found this many at once, each on the ground as it stands before any of them
     # moves, by every core there is (plan_together.found_at_once; 0: one after the other, as laid). The batches, and
     # so the copper, are the same at any number of cores.

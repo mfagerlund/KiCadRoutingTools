@@ -22,6 +22,8 @@ net, clear of all.
 3. the board: N, B and C joined, check_drc clean, and N's way out of the pocket at the run's track or wider.
 
 2 and 3 fail on a tree that asks once: N ships with NP apart.
+
+4. KICAD_LATE_GIVE_WAY=0: the plan is not asked again, everything before that is the same, and what is laid is clean.
 """
 import json
 import math
@@ -70,10 +72,14 @@ def main():
             json.dump({'board': {}, 'kicad_routing_tools': {'protected_nets': {'B': 'bus'}}}, f)
         env = {k: v for k, v in os.environ.items() if not k.startswith('KICAD_PLAN')}
         env.update(KICAD_PLAN_TOGETHER='1', KICAD_PLAN_MAX_PADS='2')
-        r = subprocess.run([sys.executable, tool('route.py'), b_in, out, '--nets', 'N', 'B', 'C', '--layers', 'F.Cu',
-                            '--clearance', str(CLEAR), '--track-width', str(TRACK), '--via-size', '0.5', '--via-drill',
-                            '0.3', '--grid-step', '0.1', '--power-nets', 'N', '--power-nets-widths', '0.2'], env=env,
-                           capture_output=True, text=True, encoding='utf-8', errors='replace')
+        cmd = [sys.executable, tool('route.py'), b_in, out, '--nets', 'N', 'B', 'C', '--layers', 'F.Cu',
+               '--clearance', str(CLEAR), '--track-width', str(TRACK), '--via-size', '0.5', '--via-drill',
+               '0.3', '--grid-step', '0.1', '--power-nets', 'N', '--power-nets-widths', '0.2']
+        once = os.path.join(td, 'once.kicad_pcb')
+        two = subprocess.Popen(cmd[:3] + [once] + cmd[4:], env=dict(env, KICAD_LATE_GIVE_WAY='0'), stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding='utf-8', errors='replace')
+        log4 = two.communicate()[0]
         log = r.stdout + r.stderr
         said = ' | '.join(ln.strip() for ln in log.splitlines() if 'gives way' in ln or 'joined (' in ln)[:900]
         first = log.find('Plan gives way to N: not joined -- 1 of its gaps had a way')
@@ -99,6 +105,11 @@ def main():
                   'or wider', all(len(v) == 1 for v in pieces.values()) and d.returncode == 0 and mouth
                   and min(mouth) >= TRACK - 1e-9,
                   f'{pieces}; check_drc exit {d.returncode}; widths at the mouth {sorted(set(mouth))}')
+        d = subprocess.run([sys.executable, tool('check_drc.py'), once, '--clearance', str(CLEAR)],
+                           capture_output=True, text=True, encoding='utf-8', errors='replace')
+        check('4. KICAD_LATE_GIVE_WAY=0: the first ask and the rescue as before, no ask after it, check_drc clean',
+              'Plan gives way to N: not joined' in log4 and 'Rescuing N (' in log4
+              and 'asked again after the rescue' not in log4 and d.returncode == 0, log4[-600:])
     print(f'{N[0] - len(BAD)}/{N[0]} checks passed')
     return 1 if BAD else 0
 

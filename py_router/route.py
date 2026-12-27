@@ -7479,7 +7479,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     _lm_mark1801('the rescue')
     # ...and the nets the rescue leaves open are asked of the plan, those asked above once more: the gaps it joined at its
     # finer grid need no planned route moved, and what is left open is walled in by a planned route alone.
-    if not (_ckpt_stop or quick):
+    if env_knobs.LATE_GIVE_WAY and not (_ckpt_stop or quick):
         plan_gives_way(state, single_ended_nets, net_clearances=net_clearances, cancel_check=cancel_check,
                        after_rescue=True)
         _lm_mark1801('the plan giving way after the rescue')
