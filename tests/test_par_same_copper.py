@@ -3,7 +3,7 @@
 
 Rows, on a board of 16 nets, six of whose joins cross each other and ten of which lie apart:
   1. the loop over `_attempt_edge`, each join's copper on the board for the next: the same copper and the same via
-     ledgers with nothing kept, at one core, at two and at six; at six, answers did come from children (Linux).
+     ledgers and books with nothing kept, at one core, at two and at six; at six, answers did come from children (Linux).
   2. every kept answer worked out again (KRT_PAR_CHECK) is the answer kept.
   3. asked again on the finished board, each join is answered from the store, and as the call itself answers.
   4. a foreign track moved inside a join's window: another key, worked out again.
@@ -24,8 +24,11 @@ ROOT = os.path.dirname(TESTS_DIR)
 sys.path.insert(0, TESTS_DIR)
 sys.path.insert(0, os.path.join(ROOT, 'py_router'))
 
+import clearance_ledger                                         # noqa: E402
 import env_knobs                                                # noqa: E402
+import fab_tiers                                                # noqa: E402
 import net_rescue                                               # noqa: E402
+import plane_pad_tap                                            # noqa: E402
 import pair_exchange                                            # noqa: E402
 import par                                                      # noqa: E402
 from kicad_parser import parse_kicad_pcb                        # noqa: E402
@@ -35,6 +38,9 @@ from synth import RoutingBoard                                  # noqa: E402
 FAILS = []
 FORKS = hasattr(os, 'fork') and hasattr(os, 'memfd_create')
 N = 16
+
+
+HERE = net_rescue._attempt_edge_here
 
 
 def check(cond, msg):
@@ -77,6 +83,14 @@ def _gap(e):
     return (((e[0] - e[2]) ** 2 + (e[1] - e[3]) ** 2) ** 0.5, *e)
 
 
+def _writes(pcb, net_id, *a, **kw):
+    """`_attempt_edge_here`, with the rows a join under the asked rules writes to the run's books: this board needs none."""
+    plane_pad_tap.note_clearance_used(pcb, 0.2 - net_id / 1000, net_id=net_id, requested=0.2, site='test')
+    if net_id % 3 == 0:
+        fab_tiers.warn_fab_escalation(f'net {net_id % 2}')
+    return HERE(pcb, net_id, *a, **kw)
+
+
 def _run(cores, cfg, ask=None, keep=False):
     ask = ask or net_rescue._attempt_edge
     env_knobs.CORES = cores
@@ -84,6 +98,8 @@ def _run(cores, cfg, ask=None, keep=False):
         with contextlib.redirect_stdout(io.StringIO()):
             net_rescue.exhausted_reset()
     pcb, ends = _board()
+    fab_tiers.reset_ledger()
+    clearance_ledger.reset()
     pcb._unblock_via_sizes, pcb._via_unblock_failed, pcb._via_place_fail_memo = {}, set(), set()
     ids = {n.name: i for i, n in pcb.nets.items()}
     out = []
@@ -94,18 +110,20 @@ def _run(cores, cfg, ask=None, keep=False):
             if r is not None:
                 pcb.segments.extend(r['new_segments'])
                 pcb.vias.extend(r.get('new_vias') or [])
-    led = (sorted(pcb._unblock_via_sizes.items()), sorted(pcb._via_unblock_failed), sorted(pcb._via_place_fail_memo))
+    led = (sorted(pcb._unblock_via_sizes.items()), sorted(pcb._via_unblock_failed), sorted(pcb._via_place_fail_memo),
+           fab_tiers._LEDGER['narrowed'][:], fab_tiers._LEDGER['fab_tier'][:], clearance_ledger.get_min(),
+           getattr(pcb.board_info, 'min_clearance_used', None))
     return (_copper(pcb), out, led), pcb, ends, ids, dict(par._SAID), log.getvalue()
 
 
 def rows(cfg, tag):
     want, *_ = _run(1, cfg, ask=net_rescue._attempt_edge_here)
     n = sum(ok for ok, _u in want[1])
-    print(f'{tag}: {n} of {N} joined, {len(want[0][0])} segments, {len(want[0][1])} vias')
+    print(f'{tag}: {n} of {N} joined, {len(want[0][0])} segments, {len(want[0][1])} vias, {len(want[2][3])} narrowing(s), least clearance {want[2][5]}')
     check(n > N // 2, 'the board routes')
     for cores in (1, 2, 6):
         got, pcb, ends, ids, said, _log = _run(cores, cfg)
-        check(got == want, f'{cores} core(s): the same copper, sizes and ledgers')
+        check(got == want, f'{cores} core(s): the same copper, sizes, ledgers and books')
         check((said['ahead'] > 0 and said['forks'] > 0) == (cores > 1 and FORKS),
               f"{cores} core(s): {said['forks']} fork(s), {said['ahead']} answer(s) run ahead")
     env_knobs.PAR_CHECK = True
@@ -124,6 +142,7 @@ def rows(cfg, tag):
 
 def main():
     pair_exchange.opt_in_reset('board')
+    net_rescue._attempt_edge_here = _writes
     rows(_cfg(), '1-3. plain rules')
     env_knobs.CORES = 1
     with contextlib.redirect_stdout(io.StringIO()):

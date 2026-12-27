@@ -1490,7 +1490,8 @@ def _table_parts(pcb_data, window) -> list:
     """The rest of what a call in `window` reads off the board, as bytes: the parse's tables and `_READ_BESIDE`."""
     parts = []
     whole = vars(pcb_data.board_info)
-    for owner, name, v in ([('b', k, v) for k, v in sorted(vars(window.board_info).items())]
+    for owner, name, v in ([('b', k, v) for k, v in sorted(vars(window.board_info).items())
+                               if k != 'min_clearance_used']          # one of the run's books: written, never read
                            + [('w', k, v) for k, v in sorted(vars(window).items())
                               if k[0] != '_' and k not in ('segments', 'vias', 'pads_by_net', 'board_info', 'zones')]):
         the_boards = v is (whole if owner == 'b' else vars(pcb_data)).get(name)
@@ -1539,8 +1540,9 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
                   endpoints=None, stats=None, fit_gap: bool = False,
                   run_grid: bool = False, lifted=None, run_sizes: bool = False):
     """`_attempt_edge_here`, or the answer it gave before to the same question on the same copper, in this process or in
-    one that ran ahead of it (par). What the call writes beside its answer goes with it: the tally of its searches and
-    its net's entries in the board's via ledgers."""
+    one that ran ahead of it (par). What the call writes beside its answer goes with it: the tally of its searches,
+    its net's entries in the board's via ledgers and its rows in the run's books (clearance_ledger)."""
+    import clearance_ledger
     import par
     asked = dict(strict_endpoints=strict_endpoints, island_points=island_points, endpoints=endpoints, fit_gap=fit_gap,
                  run_grid=run_grid, lifted=lifted, run_sizes=run_sizes)
@@ -1551,18 +1553,24 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
 
     def _work():
         tally = {}
-        result, cfg = _attempt_edge_here(pcb_data, net_id, gap, config, net_clearances, stats=tally, **asked)
+        wrote = clearance_ledger.books_of_call(pcb_data.board_info)
+        try:
+            result, cfg = _attempt_edge_here(pcb_data, net_id, gap, config, net_clearances, stats=tally, **asked)
+        finally:
+            books = wrote()
         here[0] = (result, cfg)
         mine = vars(config)
         moved = None if cfg is None else (
             {k: v for k, v in vars(cfg).items() if k not in mine or mine[k] is not v}, [k for k in mine if k not in vars(cfg)])
-        return result, moved, tally, _written_since(was, _written(pcb_data, net_id))
+        return result, moved, tally, _written_since(was, _written(pcb_data, net_id)), books
 
-    result, moved, tally, new = par.leaf(_attempt_key(pcb_data, net_id, gap, config, net_clearances, asked, was),
+    result, moved, tally, new, books = par.leaf(_attempt_key(pcb_data, net_id, gap, config, net_clearances, asked, was),
                                          _work, 'a gap')
     if here[0] is not None and not env_knobs.PAR_CHECK:
         result, cfg = here[0]
     else:
+        if here[0] is None:
+            clearance_ledger.rewrite(pcb_data.board_info, books)
         _write(pcb_data, net_id, new)
         cfg = None
         if moved is not None:
@@ -1618,7 +1626,8 @@ def _fanout_key(fp, pcb_data, net_id, asked, held):
 def _fanout_of(fp, pcb_data, net_id, net_name, config, track_width, held):
     """(tracks, vias) of the fanout ladder for one net's bare balls on `fp`; `held`: every foreign part is immovable
     (`_fanout_all_foreign_immovable`). Under --escalation board an answer is kept (par.leaf), with what the call leaves
-    beside it: the run's via rule floors, its rows in the fab ledger and the marks on the board."""
+    beside it: the run's via rule floors, its rows in the run's books and the marks on the board."""
+    import clearance_ledger
     import fab_tiers
     import par
     from bga_fanout import generate_bga_fanout
@@ -1634,26 +1643,25 @@ def _fanout_of(fp, pcb_data, net_id, net_name, config, track_width, held):
 
     def _work():
         here[0] = True
-        n = {k: len(fab_tiers._LEDGER[k]) for k in ('narrowed', 'fab_tier')}
+        wrote = clearance_ledger.books_of_call(pcb_data.board_info)
         if held:
             pcb_data._fanout_all_foreign_immovable = True
         try:
             tracks, vias, *_ = generate_bga_fanout(fp, pcb_data, **asked)
         finally:
+            books = wrote()
             if held:
                 pcb_data._fanout_all_foreign_immovable = False
-        return (tracks, vias, fab_tiers.get_rule_via_floors(), {k: fab_tiers._LEDGER[k][n[k]:] for k in n},
+        return (tracks, vias, fab_tiers.get_rule_via_floors(), books,
                 {k: getattr(pcb_data, k) for k in marks if hasattr(pcb_data, k)})
 
     if not par.wanted():
         return _work()[:2]
-    was = {k: len(fab_tiers._LEDGER[k]) for k in ('narrowed', 'fab_tier')}
-    tracks, vias, floors, rows, mark = par.leaf(_fanout_key(fp, pcb_data, net_id, asked, held), _work, 'a fanout')
+    tracks, vias, floors, books, mark = par.leaf(_fanout_key(fp, pcb_data, net_id, asked, held), _work, 'a fanout')
+    if not here[0]:
+        clearance_ledger.rewrite(pcb_data.board_info, books)
     if not here[0] or env_knobs.PAR_CHECK:
         fab_tiers.set_rule_via_floors(floors)
-        for k, new in rows.items():
-            fab_tiers._LEDGER[k][was[k]:] = new
-        fab_tiers._escalation_warned.update(rows['fab_tier'])
         for k, v in mark.items():
             setattr(pcb_data, k, v)
     return tracks, vias

@@ -22,6 +22,7 @@ TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS_DIR)
 sys.path.insert(0, os.path.join(ROOT, 'py_router'))
 
+import clearance_ledger                                         # noqa: E402
 import env_knobs                                                # noqa: E402
 import fab_tiers                                                # noqa: E402
 import net_rescue                                               # noqa: E402
@@ -47,6 +48,7 @@ def _run(base, nets, cfg, cores, check_too=False):
     pcb, out = copy.deepcopy(base), []
     fab_tiers._LEDGER.update(narrowed=[], fab_tier=[])
     fab_tiers.set_rule_via_floors({})
+    clearance_ledger.reset()
     log = io.StringIO()
     with contextlib.redirect_stdout(log):
         net_rescue.exhausted_reset()
@@ -62,6 +64,7 @@ def _run(base, nets, cfg, cores, check_too=False):
                             for v in fv)
     env_knobs.PAR_CHECK = False
     left = repr((fab_tiers._LEDGER['narrowed'], fab_tiers._LEDGER['fab_tier'], fab_tiers.get_rule_via_floors(),
+                 clearance_ledger.get_min(), getattr(pcb.board_info, 'min_clearance_used', None),
                  pcb._fanout_immovable_refs))
     return (out, left), pcb, dict(par._SAID), log.getvalue()
 
