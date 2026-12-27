@@ -4098,7 +4098,7 @@ def main():
                     help='write the shipped board with its zones FILLED (KiCad\'s own '
                          'ZONE_FILLER, needs KiCad\'s python), so it reads no phantom '
                          'plane opens when opened or graded before a refill (#910)')
-    if os.environ.get('TRY_BOARD_RULES'):
+    if os.environ.get('TRY_BOARD_RULES') or (os.environ.get('TRY_SITES') is not None and 'cm4_lvds' in ' '.join(sys.argv)):
         sys.argv.append('--board-rules')
     if os.environ.get('TRY_NO_KICAD'):
         os.environ['TRY_NO_KICAD_ACTIVE'] = '1'

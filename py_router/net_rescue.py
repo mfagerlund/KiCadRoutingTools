@@ -902,6 +902,9 @@ def _rule_minimums(config, net_id) -> Dict[str, float]:
     return {l: config.rule_floors(net_id, l).get('track_width') or 0.0 for l in config.layers}
 
 
+from routing_config import try_late
+
+@try_late
 def _rescue_rungs(config, fine_grid, pcb_data, net_id, keep_width=False):
     """The scoped retry ladder for one net (see module docstring). keep_width: a
     net of the run's one width keeps it on the floor rungs too, necked to the
@@ -3741,6 +3744,7 @@ def _escalation_ladder(config, pcb_data, net_id):
     return _size_escalation_ladder(config, pcb_data, net_id)
 
 
+@try_late
 def _size_escalation_ladder(config, pcb_data, net_id):
     """The terminal escalation SIZE rungs for one net: 2-3 whole-net retry configs
     whose track width AND via size march down TOGETHER from the net's current

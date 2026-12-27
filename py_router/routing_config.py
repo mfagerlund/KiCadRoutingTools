@@ -681,7 +681,7 @@ class GridRouteConfig:
             c = rules.resolve_for_copper(
                 kind, rules.item_for_net(net_id or 0, layer=layer, **item), None, layer)
             # (a rule not resolved here, an area's say, may ask more: the fab floor stays)
-            if c.fab_bound and not any(r.unsupported and kind in r.constraints for r in rules.rules):
+            if _try_low() and c.fab_bound and not any(r.unsupported and kind in r.constraints for r in rules.rules):
                 return c.kicad_min or c.min
             return c.min
 
@@ -1636,3 +1636,47 @@ class GridCoord:
             lo = lo_n + k + math.floor(lo_a + b)
             hi = hi_n - k + math.ceil(hi_a - b)
         return lo, hi
+
+
+_TRY_FORCE = [None]
+
+
+def _try_low():
+    """scratch: is the lowered floor on for the site asking? TRY_SITES=plan+rescue+late+tap+other"""
+    import os
+    import sys
+    sites = os.environ.get('TRY_SITES')
+    if sites is None:
+        return True
+    if _TRY_FORCE[0] is not None:
+        return _TRY_FORCE[0]
+    f = sys._getframe(1)
+    while f and f.f_code.co_filename.endswith('routing_config.py'):
+        f = f.f_back
+    n = os.path.basename(f.f_code.co_filename)[:-3] if f else ''
+    tag = {'plan_together': 'plan', 'net_rescue': 'rescue', 'plane_pad_tap': 'tap'}.get(n, 'other')
+    return tag in sites.split('+')
+
+
+def try_late(build):
+    """scratch: main's rungs first, then the lowered ones not among them (TRY_SITES has late)"""
+    import functools
+    import os
+
+    @functools.wraps(build)
+    def both(*a, **k):
+        if 'late' not in (os.environ.get('TRY_SITES') or '').split('+'):
+            return build(*a, **k)
+        key = lambda c: (c.track_width, c.clearance, c.grid_step, c.via_size, c.via_drill,
+                         repr(c.layer_widths), repr(c.net_layer_widths), repr(sorted(c.power_net_widths.items())),
+                         repr(sorted((c.net_via_sizes or {}).items())))
+        try:
+            _TRY_FORCE[0] = False
+            one = build(*a, **k)
+            _TRY_FORCE[0] = True
+            two = build(*a, **k)
+        finally:
+            _TRY_FORCE[0] = None
+        have = {key(c) for c in one}
+        return one + [c for c in two if key(c) not in have]
+    return both
