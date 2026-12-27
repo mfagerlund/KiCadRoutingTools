@@ -2107,7 +2107,10 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 # pads open the orders end. An order is left as soon as it
                 # cannot beat the best.
                 tried, last, best = [order], lost + rest, len(lost + rest)
-                for _round in range(defaults.SHOVE_ORDER_ROUNDS):
+                for _round in range(
+                        defaults.SHOVE_ORDER_ROUNDS
+                        if env_knobs.SHOVE_ORDERS < 0
+                        else env_knobs.SHOVE_ORDERS):
                     if best <= len(stuck):
                         break
                     front = [j for j in last if j not in stuck]
