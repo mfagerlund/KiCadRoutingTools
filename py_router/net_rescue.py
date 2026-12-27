@@ -2568,6 +2568,7 @@ def route_boxed_first(pcb_data, config, net_ids, net_clearances=None, keep=None,
     are asked again (at most plan_together's CUT_PASSES times). A net every gap of which is joined is returned: the
     loop lays it first with the plan's routes, and no later net of the run rips it. A net left open is the run's
     search's, as before."""
+    import pair_exchange as _px
     keep = dict(keep or {})
     if not net_ids:
         return {}
@@ -2729,7 +2730,7 @@ def route_boxed_first(pcb_data, config, net_ids, net_clearances=None, keep=None,
                 better = best is None or len(open_) < len(best[1])
                 if better:
                     best = (got, open_, ask)
-                if not open_ or not better:
+                if not open_ or not better or (env_knobs.BOXED_ONCE and _px.opt_in()):
                     break
                 ask = open_ + [n for n in ask if n in got]
             cut = _cut_joins(best[0]) if _pass < CUT_PASSES else []

@@ -1642,6 +1642,41 @@ def _shove_settle(closed, singles, multipoint):
     return len(was)
 
 
+_STAGE_T0 = time.perf_counter()
+
+
+def _stage_clock(what):
+    """KICAD_STAGE_CLOCK=1: a line with the seconds since the process started."""
+    if env_knobs.STAGE_CLOCK:
+        print(f"  [stage clock] {time.perf_counter() - _STAGE_T0:.1f} s: "
+              f"{what}", flush=True)
+
+
+def _shove_first_stage(output_file, config, project_from=None, run_pcb=None):
+    """The negotiating lap of _shove_escape_stage on its own, for a board the
+    reconciliation has not seen yet: what it joins, no lap has to. The same
+    accept as the late stage; the late stage still runs, on what is open
+    then. Returns the ids of the nets closed. --escalation board with
+    KICAD_SHOVE_FIRST=1 only."""
+    import pair_exchange as _px
+    if (not env_knobs.SHOVE_FIRST or not _px.opt_in()
+            or os.environ.get('KICAD_SHOVE_ESCAPE', '1') == '0'
+            or not output_file.endswith('.kicad_pcb')):
+        return []
+    joins, tries = (d if k < 0 else k for k, d in (
+        (env_knobs.SHOVE_AGAIN_JOINS, defaults.SHOVE_AGAIN_JOINS),
+        (env_knobs.SHOVE_AGAIN_TRIES, defaults.SHOVE_AGAIN_TRIES)))
+    if not joins:
+        return []
+    about = {}
+    print("\n  Shove escape: first, before the reconciliation")
+    closed = _shove_lap(output_file, config, project_from, run_pcb,
+                        (joins, tries), about)
+    print(f"  Shove escape: first: {len(closed)} net(s) closed, "
+          f"{about.get('open', 0)} pad(s) open")
+    return closed
+
+
 def _shove_escape_stage(output_file, config, project_from=None,
                         run_pcb=None):
     """Join the pads still open on the routed board `output_file` by moving
@@ -10735,6 +10770,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                                    repair_cut_pieces as _rcp9)
                     _mov9 = _mc9(pcb_data, results)
                     if _mov9:
+                        _stage_clock('pour cut repair')
                         _cut9 = _rcp9(
                             _orc_file9, _orc['remaining_links'], _mov9, _ocfg,
                             project_from=input_file,
@@ -10742,6 +10778,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                             net_widths_by_name=_wbn9,
                             net_ids_by_name=oracle_net_ids_by_name(
                                 pcb_data.nets))
+                        _stage_clock('pour cut repair done')
                         if _cut9['tried']:
                             summary['pour_cut_exchange'] = {
                                 k: _cut9[k] for k in ('repaired', 'tried',
@@ -11006,6 +11043,39 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         elif output_file and os.path.isfile(output_file):
             _cap_moves_to_file666(output_file, 'plane finalize')
 
+    # The shove before the laps (KICAD_SHOVE_FIRST, --escalation board). Before
+    # the snapshot, so the end-of-run pour prune spares what it lays.
+    _stage_clock('finalize done')
+    _first_ids = set()
+    if (env_knobs.SHOVE_FIRST and final_reconcile and output_file
+            and not return_results and not skip_routing and not _ckpt_stop
+            and not quick):
+        _first_ids = set(_shove_first_stage(output_file, config,
+                                            project_from=input_file,
+                                            run_pcb=pcb_data))
+        if _first_ids:
+            _was = min(failed, _shove_settle(
+                _first_ids, [(failed_single, failed_single_ids),
+                             (open_single, open_single_ids)],
+                failed_multipoint))
+            successful += _was
+            failed -= _was
+            # (its accept read the exact fill: a pour it joined is whole, and
+            # no lap is owed any of these)
+            _shut = {pcb_data.nets[_n].name for _n in _first_ids
+                     if _n in pcb_data.nets}
+            _custody_nets9 = [_n for _n in _custody_nets9 if _n not in _shut]
+            _custody_links9 = [_l for _l in _custody_links9
+                               if _l[0] not in _shut]
+            _oracle_open_links = [_l for _l in _oracle_open_links
+                                  if _l[0] not in _shut]
+            _victim_retry_names = [_n for _n in _victim_retry_names
+                                   if _n not in _shut]
+            _zone_complete9 |= _shut & {
+                pcb_data.nets[_z.net_id].name
+                for _z in pour_zones(pcb_data.zones)
+                if _z.net_id in pcb_data.nets}
+        _stage_clock('shove first done')
     _fin_snapshot('after')
 
     def _gui_write_model(rd):
@@ -11028,7 +11098,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         _zero_pre9 = sorted(
             net.name for nid, net in pcb_data.nets.items()
             if nid in _scope_pre9 and nid not in _copper_pre9
+            and nid not in _first_ids
             and nid not in _zone_pre9 and len(net.pads) >= 2)
+    _stage_clock('reconcile gate')
     _laps = []              # the board before the first lap and after each
     if (final_reconcile and not skip_routing and not _ckpt_stop
             and not quick
@@ -11587,6 +11659,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 for _lap10 in range(5):
                     _lrok, _lrfail, _lrt = batch_route(
                         output_file, output_file, _lap_names, **_rk)
+                    _stage_clock(f'reconcile lap {_lap10 + 1} done, '
+                                 f'recovered {_lrok}, failed {_lrfail}')
                     _rok += _lrok
                     _rfail = _lrfail
                     _rt += _lrt
@@ -11607,6 +11681,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     _rk['grid_step'] = _rung1763['grid']
                     _pok = _pair_unit_lap(output_file, _rk,
                                           _filter_rip_hints103)
+                    _stage_clock(f'pair-unit lap done, joined {_pok}')
                     if _pok:
                         _rok += _pok
                         _rfail = max(0, _rfail - _pok)
@@ -11619,6 +11694,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     _sok = _stranded_pad_lap(output_file, _rk,
                                              _filter_rip_hints103,
                                              project_from=input_file)
+                    _stage_clock(f'stranded-pad lap done, joined {_sok}')
                     if _sok:
                         _rok += _sok
                         _rfail = max(0, _rfail - _sok)
@@ -11775,6 +11851,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             and not skip_routing and not _ckpt_stop and not quick):
         import pair_exchange as _pxs2244
         if _pxs2244.opt_in():
+            _stage_clock('late shove')
             _nsh = set(_shove_escape_stage(output_file, config,
                                            project_from=input_file,
                                            run_pcb=pcb_data))
