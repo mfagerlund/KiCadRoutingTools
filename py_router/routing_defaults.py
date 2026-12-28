@@ -373,11 +373,6 @@ RESCUE_MAX_EDGES_PER_NET = 8      # max gap-closing attempts per rescued net
 RESCUE_EXCHANGE_WINDOW = 1.5      # mm past a failed gap's box: the other nets'
                                   # routes of the run there may move for it
                                   # (net_rescue._exchange_gap)
-# Per-board budgets of the K8 recovery passes (pair_exchange.budget_*), reset
-# at each top-level batch_route (final_reconcile=True) and shared by its
-# sub-runs. A board whose leftovers cannot be moved spends them on searches
-# that keep nothing; these stop that spending, not the kept moves.
-STRANDED_LAP_NOT_KEPT_BUDGET = 3  # stranded-pad unit lap: units not kept, then stop
 SHOVE_NOT_CLOSED_BUDGET = 8       # shove escape: pads with no way found, then stop
 SHOVE_ORDER_ROUNDS = 2            # shove escape: orders tried after a kept result
 SHOVE_ORDER_REPAIRS = 3           # shove escape: times an order is tried again without its blamed joins
@@ -400,15 +395,6 @@ SHOVE_WALK_PARTS = 20             # shove walk: parts of a net joined again in o
 SHOVE_WALK_VISITS = 3             # shove walk: times on each net its tries cut that end the walk of a pad
 SHOVE_WALK_REFUSALS = 3           # shove walk: joins of a pad the checks refuse before it is left open
 SHOVE_WALK_MEND = 6               # shove walk: steps for a pad a kept join would cut off its pour
-EXCHANGE_NOT_KEPT_BUDGET = 8      # rescue exchange: pocket asks not kept, then
-                                  # no more pockets (the whole box is always asked)
-EXCHANGE_MAX_NETS = 8             # rescue exchange: ask pockets only when no end of
-                                  # the gap is boxed by more nets (two track channels;
-                                  # imx8mp K8 needs 8: its last gap end is boxed by 8)
-EXCHANGE_MAX_MOVED = 10           # rescue exchange, --escalation board: a way across
-                                  # more nets' routes than this is not tried (each
-                                  # must join again in free space; none of 1,552
-                                  # exchanges kept over 276 board runs moved more)
 GIVE_WAY_REACH = 2.0              # mm: what gives way to a pad that stands shut
                                   # in, this near it: a differential pair with no
                                   # more than that stretch, every other track there
