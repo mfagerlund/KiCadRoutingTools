@@ -1257,7 +1257,7 @@ def _pair_unit_lap(output_file, rk, filter_names):
             ok = not f1 and not f2
             why = (f"{f1} pair leg(s) failed" if f1 else
                    f"{f2} crosser(s) failed" if f2 else "")
-        except Exception as e:  # the lap is optional; the board stays
+        except (Exception, SystemExit) as e:  # the lap is optional; the board stays
             why = f"{type(e).__name__}: {e}"
         finally:
             env_knobs.TERMINAL_ESCALATION, _ft._ESCALATION = _knobs
@@ -1445,7 +1445,7 @@ def _stranded_pad_lap(output_file, rk, filter_names, project_from=None):
                     why = f"pour pad(s) lost on {', '.join(lost)}"
                 elif _stranded(broken_a) >= _stranded(broken):
                     why = "stranded pads did not fall"
-            except Exception as e:  # the lap is optional; the board stays
+            except (Exception, SystemExit) as e:  # the lap is optional; the board stays
                 why = f"{type(e).__name__}: {e}"
             if not why:
                 shutil.copyfile(tmp, output_file)
@@ -1464,7 +1464,7 @@ def _stranded_pad_lap(output_file, rk, filter_names, project_from=None):
                 print(f"  Stranded-pad lap: {net} not kept ({why}); board "
                       f"unchanged")
             _clean_tmp()
-    except Exception as e:  # the lap is optional; what it kept stays
+    except (Exception, SystemExit) as e:  # the lap is optional; what it kept stays
         print(f"  Stranded-pad lap: stopped ({type(e).__name__}: {e}); "
               f"{closed} net(s) closed before it")
     finally:
@@ -3317,9 +3317,12 @@ def _late_dangling_via_sweep1166(pcb_data, output_file, return_results,
             from kicad_parser import parse_kicad_pcb as _pk1166
             board = _pk1166(output_file)
             # the run's net-filtered keep-outs, which the weld's keep-out
-            # gate reads (#1784); the GUI's copy of pcb_data carries them
+            # gate reads (#1784), and the class clearances its pours are
+            # filled at; the GUI's copy of pcb_data carries both
             if getattr(pcb_data, '_net_keepouts', None):
                 board._net_keepouts = list(pcb_data._net_keepouts)
+            from plane_fill_model import board_net_clearances, set_board_net_clearances
+            set_board_net_clearances(board, board_net_clearances(pcb_data))
         else:
             return 0, 0
         name_of = {nid: n.name for nid, n in board.nets.items()}
@@ -7558,7 +7561,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 [s for s in pcb_data.segments if s.net_id == _rid],
                 [v for v in pcb_data.vias if v.net_id == _rid],
                 pcb_data.pads_by_net.get(_rid, []),
-                [z for z in pcb_data.zones if z.net_id == _rid])
+                [z for z in pcb_data.zones if z.net_id == _rid],
+                pcb_data=pcb_data)
             return bool(_r.get('connected'))
         if not _ckpt_stop:
             from rip_up_reroute import (rip_up_net as _pe_rip,
@@ -7863,7 +7867,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         if len(_pads209) < 2:
             continue
         _r209 = _cnc209(_nid, _pre_s_209.get(_nid, []), _pre_v_209.get(_nid, []),
-                        _pads209, _zbn_209.get(_nid, []), tolerance=0.02)
+                        _pads209, _zbn_209.get(_nid, []), tolerance=0.02,
+                        pcb_data=pcb_data)
         _pre_conn_209[_nid] = (
             bool(_r209.get('connected')),
             len(_r209.get('disconnected_pads') or []),
@@ -8178,7 +8183,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         for _nid, (_was_conn, _was_disc, _pre_segsig, _pre_viasig) in _pre_conn_209.items():
             _pads209 = pcb_data.pads_by_net.get(_nid, [])
             _r209 = _cnc209(_nid, _post_s_209.get(_nid, []), _post_v_209.get(_nid, []),
-                            _pads209, _zbn_209.get(_nid, []), tolerance=0.02)
+                            _pads209, _zbn_209.get(_nid, []), tolerance=0.02,
+                            pcb_data=pcb_data)
             _now_disc = len(_r209.get('disconnected_pads') or [])
             if not ((_was_conn and not _r209.get('connected')) or _now_disc > _was_disc):
                 continue
@@ -11002,7 +11008,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                               f"weld to -- nothing to route")
                 except Exception as _pe678:
                     print(f"  (pour-served ball audit skipped: {_pe678})")
-        except Exception as _e:
+        except (Exception, SystemExit) as _e:
             # The failure must name its blast radius: JSON_SUMMARY was
             # already printed BEFORE the finalize, so a grader reading it
             # sees the pre-finalize tally -- nets the raster model
@@ -11713,7 +11719,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                   "re-grade of the shipped board (JSON_REGRADE, folded into "
                   "JSON_SUMMARY_MIN and --json-out). Never scrape the LAST "
                   "JSON_SUMMARY of a route log.")
-        except Exception as _e:
+        except (Exception, SystemExit) as _e:
             _RECONCILE_RAISED[0] = True
             print(f"{RED}  final reconciliation pass failed: {_e}{RESET}")
 
@@ -11734,7 +11740,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         input file on the CLI."""
         if not _gate_input:
             from improvement_gate import net_connectivity_map
-            from plane_fill_model import CopperView, release_fill_models
+            from plane_fill_model import CopperView
             if return_results:
                 # Each state is read through its OWN CopperView: a zone's
                 # fill model is cached on the board it is built for, from
@@ -11748,8 +11754,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             else:
                 _b = parse_kicad_pcb(input_file)
             _gate_input.extend((_b, net_connectivity_map(_b)))
-            # (the "after" grade brings these models up to its copper)
-            release_fill_models(_b)
         return _gate_input
 
     # The board the reconciliation hands on (reconcile_laps): a lap may leave
@@ -11946,7 +11950,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 results_data['pour_served'] = summary['pour_served']
             except (NameError, UnboundLocalError):
                 pass
-        except Exception as _pe678b:
+        except (Exception, SystemExit) as _pe678b:
             print(f"  (pour-served ball ship audit skipped: {_pe678b})")
 
     if (_reaudit9 is not None and output_file and not return_results
@@ -11993,7 +11997,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 results_data['post_reconcile_oracle'] = _orc10
             except (NameError, UnboundLocalError):
                 pass  # results_data only exists on the GUI path
-        except Exception as _e10:
+        except (Exception, SystemExit) as _e10:
             print(f"  post-reconciliation re-audit failed: {_e10}")
 
     # #984: the oracle legs lay copper after the run's only whole-scope

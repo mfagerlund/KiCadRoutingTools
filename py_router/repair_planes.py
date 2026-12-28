@@ -65,6 +65,7 @@ from plane_blocker_detection import (find_route_blocker_from_frontier,
                                       find_via_position_blocker, via_site_copper)
 from terminal_colors import GREEN, RED, YELLOW, RESET
 import routing_defaults as defaults
+import rules_said
 from pcb_modification import bump_copper_epoch
 import re
 
@@ -1020,6 +1021,7 @@ def apply_net_widths(config, net_track_widths=None, netclass_width_floors=None):
     return config
 
 
+@rules_said.one_run
 def repair_planes(*args, via_span: Optional[List[str]] = None,
                   via_span_type: Optional[str] = None, **kwargs):
     """`_repair_planes_all`, on a via span when one is given (#1842), or when
@@ -1499,7 +1501,7 @@ def _repair_planes_all(
         if not (_segs_293.get(_nid) or _vias_293.get(_nid) or _zones_by_net_293.get(_nid)):
             continue  # unrouted before us; not ours to regress
         _r = _cnc293(_nid, _segs_293.get(_nid, []), _vias_293.get(_nid, []),
-                     _pads, _zones_by_net_293.get(_nid, []))
+                     _pads, _zones_by_net_293.get(_nid, []), pcb_data=pcb_data)
         if not _zones_by_net_293.get(_nid):
             _graded_293[_nid] = _r
         if _r.get('connected'):
@@ -1882,7 +1884,7 @@ def _repair_planes_all(
                     delattr(pcb_data, _PFM_CACHE_O)
             except Exception:
                 pass
-        except Exception as _e:
+        except (Exception, SystemExit) as _e:
             print(f"{RED}    immediate reconnect failed: {_e}{RESET}")
 
     for net_id, (net_name, net_zone_layers) in unique_nets.items():
@@ -2159,6 +2161,20 @@ def _repair_planes_all(
                         print("    (cancelled)")
                         break
                     _tapped_pads.append(pad)
+                    # The queue was built before any tap of this pass; a tap
+                    # since may have joined this pad to the plane through the
+                    # copper it already had (note_tap_committed folds the
+                    # tapped pad's component into main). Tapping it again only
+                    # adds a redundant strap or via. It stays in _tapped_pads:
+                    # its connection rests on that earlier tap's copper, which
+                    # the graze cleanup must protect the same way. An inert
+                    # oracle answers True for every pad, so it never skips.
+                    if not plane_oracle.inert and plane_oracle.pad_on_plane(pad):
+                        total_pads_repaired += 1
+                        print(f"    Pad {pad.component_ref}.{pad.pad_number} "
+                              f"({pad_layer})... already reaches the plane "
+                              f"through an earlier tap (skipped)", flush=True)
+                        continue
                     if progress_callback:
                         progress_callback(_pr_idx + 1, _pr_total,
                                           f"{net_name}: pad repair{_pr_phase} "
@@ -2623,7 +2639,7 @@ def _repair_planes_all(
                 if _fail:
                     print(f"{RED}  {_fail} ripped net(s) could NOT be reconnected"
                           f"{RESET}")
-            except Exception as _e:
+            except (Exception, SystemExit) as _e:
                 print(f"{RED}  ripped-net reconnect pass failed: {_e}{RESET}")
 
             # RESTORE-ON-FAILURE custody (#88 for the repair front): a ripped
@@ -3311,7 +3327,7 @@ def _repair_planes_all(
                     print(f"  {RED}[{_nname}] guaranteed-join gate: "
                           f"{len(_r3b.get('disconnected_pads') or [])} pad(s) "
                           f"still disconnected -- ships incomplete{RESET}")
-            except Exception as _e:
+            except (Exception, SystemExit) as _e:
                 print(f"  {RED}[{_nname}] guaranteed-join gate failed: {_e}{RESET}")
 
 
@@ -3666,7 +3682,7 @@ def _repair_planes_all(
                 continue  # ripped/partial nets are reported for reconnect separately
             _pads = pcb_data.pads_by_net.get(_nid, [])
             _r = _cnc293(_nid, _segs_now.get(_nid, []), _vias_now.get(_nid, []),
-                         _pads, _zones_by_net_293.get(_nid, []))
+                         _pads, _zones_by_net_293.get(_nid, []), pcb_data=pcb_data)
             if not _r.get('connected'):
                 _net = pcb_data.nets.get(_nid)
                 _regressed_293.append(
@@ -3828,8 +3844,8 @@ def _repair_planes_all(
         # new strip channel for the GUI applier.
         _strip_segments = []
         try:
-            from types import SimpleNamespace
             from cleanup_pipeline import run_post_route_cleanup
+            from pcb_modification import plane_cleanup_config
             _scope = set()
             for _nname in net_names:
                 for _nid, _net in pcb_data.nets.items():
@@ -3847,8 +3863,7 @@ def _repair_planes_all(
             _res_wrap = []
             _out = run_post_route_cleanup(
                 _res_wrap, pcb_data, _scope,
-                SimpleNamespace(clearance=clearance, grid_step=grid_step,
-                                board_edge_clearance=_reconnect_edge()),
+                plane_cleanup_config(pcb_data, clearance, grid_step, _reconnect_edge(), config),
                 label='Plane ', phantom=False, via_nudge=False, neck=False,
                 microshift_max_shift=grid_step,
                 # 13 passes that reported nothing: the status bar sat on the

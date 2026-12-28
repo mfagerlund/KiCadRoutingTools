@@ -63,6 +63,8 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
+import rules_said
+
 #: how far past a tight area's edge a run's track is split, beyond its half
 #: width: the piece outside then stops this far short of the area, round cap
 #: included, so KiCad does not read it as in the area
@@ -100,7 +102,7 @@ _QUERY_PREFIXES = ('is_', 'get_', 'blocked_', 'rung_', 'segment_blocked',
                    'open_via', 'populated')
 
 
-_ANNOUNCED = set()
+_ANNOUNCED = set()          # rules_said.once's record of the rules named as skipped
 
 
 class Region:
@@ -115,10 +117,12 @@ class Region:
     relaxing region's is. ``courtyard``: the region is a part's courtyard (a
     rule conditioned on `A.insideCourtyard('REF')`), not a drawn rule area.
     ``rule_min_width``: the minimum behind ``min_width`` as the rules file
-    says it, before the fab floor raised it (`part_rule_width_minimum`)."""
+    says it, before the fab floor raised it (`part_rule_width_minimum`).
+    ``least``: the rule's minimum, raised to the fab floor, whatever the run
+    draws: what no neck inside goes below (`neck_floor_at`)."""
     __slots__ = ('rule', 'area', 'value', 'polygon', 'layers', 'ring', 'width', 'order',
                  'width_order', 'zone', 'bounds', 'min_width', 'courtyard', 'width_ring',
-                 'names', 'parts', 'rule_min_width')
+                 'names', 'parts', 'rule_min_width', 'least')
 
     def __init__(self, rule, area, value, polygon, layers, ring, width=None, order=0,
                  courtyard=False):
@@ -127,6 +131,7 @@ class Region:
         self.width = width
         self.min_width = None
         self.rule_min_width = None
+        self.least = None
         self.width_ring = False
         self.courtyard = courtyard
         self.names = (area,)      # the areas / courtyards it is made of
@@ -1807,6 +1812,7 @@ def _merge_courtyards(regions, rules):
         m.min_width, m.width_ring = first.min_width, first.width_ring
         m.rule_min_width = max((r.rule_min_width for r in run if r.rule_min_width is not None),
                                default=None)
+        m.least = max((r.least for r in run if r.least is not None), default=None)
         m.names = tuple(n for r in run for n in r.names)
         m.parts = tuple(p for r in run for p in r.parts)
         merged.append(m)
@@ -1871,7 +1877,7 @@ def derive(rules, pcb_data, config) -> Optional[AreaClearance]:
                     lo = (r.constraints.get('track_width') or {}).get('min')
                     if lo is not None:
                         asked = float(lo)
-                        lo = max(asked, _fab_floor(copper, kind))
+                        lo = reg.least = max(asked, _fab_floor(copper, kind))
                         if lo > tw_min + 1e-9:
                             later = _later_width_rule(rules, r, lo, 'max')
                             if later:
@@ -2252,6 +2258,28 @@ def track_minimum_at(config, seg) -> float:
     return 0.0 if found is None else float(found.min_width)
 
 
+def neck_floor_at(config, seg, w: float, own: float) -> float:
+    """The width a neck to ``w`` may draw ``seg`` at, a rule area of ``config``
+    or none binding it there; ``own`` is what the net's own rule lets it.
+
+    KiCad grades a track by the last rule in the file that matches it, and a
+    region has a width only where no later rule asks the track for more
+    (`eligible`), so its rule stands in place of the net's for every track
+    that meets the area: the neck goes to the area's minimum, above the net's
+    or below it. A track that reaches out of a tight area is cut at the edge
+    of its split zone, and the piece outside is the net's again."""
+    area, low = config.area_clearance, track_minimum_at(config, seg)
+    i = area.region_of_segment(seg.start_x, seg.start_y, seg.end_x, seg.end_y, seg.layer, w, kind='width')
+    if i is None:
+        return max(own, low)
+    r = area.regions[i]
+    at = max(w, low, r.least or 0.0)
+    if r.tight and r.zone is not None and not r.zone.covers(
+            _line(seg.start_x, seg.start_y, seg.end_x, seg.end_y)):
+        at = max(at, own)
+    return at
+
+
 def run_base_width(config, net_id, layer) -> float:
     """The width the run draws ``net_id`` at on ``layer`` when nothing necks
     it: the net's own, or the layer's reserve width where that is narrower
@@ -2495,8 +2523,6 @@ def _part_regions(pcb_data, footprint, layers, clearance, track_width):
     """[(region, [(area or courtyard, its rule)])]: the rule regions a run at
     ``clearance`` and ``track_width`` reads on ``layers``, each with the
     areas / courtyards of it that ``footprint``'s pad field stands in."""
-    import contextlib
-    import io
     from shapely.geometry import box
     import os
     copper = list(getattr(pcb_data.board_info, 'copper_layers', None) or [])
@@ -2508,7 +2534,7 @@ def _part_regions(pcb_data, footprint, layers, clearance, track_width):
     from routing_config import GridRouteConfig
     from kicad_dru import install_layer_clearances
     cfg = GridRouteConfig(layers=copper, clearance=clearance, track_width=track_width)
-    with contextlib.redirect_stdout(io.StringIO()):
+    with rules_said.quietly():
         install_layer_clearances(cfg, None, None, pcb_data)
     area = getattr(cfg, 'area_clearance', None)
     if area is None:
@@ -2597,8 +2623,7 @@ def install(config, pcb_data) -> None:
               f"routes WITHOUT them")
     if area is not None:
         key = (getattr(pcb_data, 'source_path', '') or '', tuple(area.skipped))
-        if area.skipped and key not in _ANNOUNCED:
-            _ANNOUNCED.add(key)
+        if area.skipped and rules_said.once(_ANNOUNCED, key):
             for name, why in area.skipped:
                 kind, _, why = why.partition(': ')
                 if not kind.startswith('courtyard '):

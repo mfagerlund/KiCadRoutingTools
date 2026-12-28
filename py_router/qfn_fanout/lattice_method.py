@@ -149,6 +149,7 @@ import time
 import types
 
 import eight_ways
+import rules_said
 from mask_openings import pad_asks
 from progress_stages import Stages, upto
 
@@ -170,7 +171,10 @@ LAST_OFF_GRID = None
 #: result_apply.declare_lattice_rungs_live), instead of lowering the board-wide floors. A part whose lanes took more
 #: than one rung has one entry a rung: `ref` the mildest, then `ref`_2, `ref`_3, ...
 LAST_RUNGS = {}
-#: (board path, the rules) the lattice's guard has named this process
+#: What the last lattice run laid its copper at, for its report on the board's rules (fanout_rules.account): 'clearance'
+#: and 'track_width', raised to the rule regions its parts stand in, and 'edge', its one distance from the board's edge
+LAST_STEP = {}
+#: (board path, the rules) the lattice's guard has named (rules_said.once)
 _RULES_SAID = set()
 #: The prefix of a rung's net class.
 RUNG_CLASS = 'lattice_rung'
@@ -497,8 +501,7 @@ class PairRules:
         from routing_config import GridRouteConfig
         cfg = GridRouteConfig(layers=list(pcb_data.board_info.copper_layers), track_width=step['track_width'],
                               clearance=step['clearance'])
-        # (the rules report names the rule regions honoured: the step's sizes are floored at them, _region_floors)
-        install_layer_clearances(cfg, None, None, pcb_data, honour_areas=True)
+        install_layer_clearances(cfg, None, None, pcb_data)
         cfg.set_net_clearances(dict(nc or {}), ())
         v = install_pair_rule_channels(cfg, pcb_data, None)
         kos = []
@@ -1040,10 +1043,10 @@ def _step_context(pcb_data, a, QL, RE, QF, track_floor=0.0):
     rules = PairRules.for_step(pcb_data, step, nc)
     if rules is not None:
         key = (getattr(pcb_data, 'source_path', '') or '', rules.describe())
-        if key not in _RULES_SAID:
-            _RULES_SAID.add(key)
+        if rules_said.once(_RULES_SAID, key):
             print(f"QFN lattice method: .kicad_dru clearance rules held by the lattice's guard: {rules.describe()}",
                   flush=True)
+    LAST_STEP.update(clearance=step['clearance'], track_width=step['track_width'], edge=edge)
     return types.SimpleNamespace(pcb_data=pcb_data, a=a, QL=QL, RE=RE, QF=QF, n_cu=n_cu, step=step, nc=nc, h2h=h2h, edge=edge,
                                  rules=rules, track_floor=float(track_floor or 0.0),
                                  board_rules={'min_hole_to_hole': h2h, 'min_copper_edge_clearance': edge},
@@ -1083,83 +1086,33 @@ def _region_floors(pcb_data, ref, a):
     (area_clearance.part_region_floors): tighten only, at the regions the pads of part `ref` and of its partners
     (partner_group: the lattice lays them in the same step) stand in on any copper layer, each raise said on the
     console. Returns (`a` with its clearance and track raised -- `a` itself where nothing is --, the track no rung of the
-    ladder goes below: the largest track_width minimum such a region sets above the narrowest track a rung would draw,
-    as the rules file says it, and the raised track where the step's was raised; 0.0 without one). A board with no
-    .kicad_dru is not read at all."""
+    ladder goes below: the largest track_width minimum such a region, or a custom rule binding the parts' nets wherever
+    they stand, sets above the narrowest track a rung would draw (design_rules.fanout_track_minimum), and the raised
+    track where the step's was raised; 0.0 without one). A board with no .kicad_dru is not read at all."""
     path = getattr(pcb_data, 'source_path', '') or ''
     if not path or not os.path.isfile(os.path.splitext(path)[0] + '.kicad_dru'):
         return a, 0.0
     import fab_tiers
-    from area_clearance import part_region_floors, part_rule_width_minimum
+    from area_clearance import part_region_floors
+    from design_rules import fanout_track_minimum
     c0, w0 = float(a['clearance']), float(a['track_width'])
     low = min([w0] + [float(r_['track_width']) for r_ in fab_tiers.escalation_rungs(len(pcb_data.board_info.copper_layers))])
     c, w, floor, said = c0, w0, 0.0, []
-    with _reads_unannounced():
-        for r in dict.fromkeys([ref] + list(partner_group(pcb_data, ref))):
-            fp = pcb_data.footprints.get(r)
-            if fp is None:
-                continue
-            c_, w_, lines = part_region_floors(pcb_data, fp, None, c0, w0)
-            c, w = max(c, c_), max(w, w_)
-            said += [ln for ln in lines if ln not in said]
-            m_ = part_rule_width_minimum(pcb_data, fp, None, c0, low)
-            if m_ is not None:
-                floor = max(floor, m_)
+    for r in dict.fromkeys([ref] + list(partner_group(pcb_data, ref))):
+        fp = pcb_data.footprints.get(r)
+        if fp is None:
+            continue
+        c_, w_, lines = part_region_floors(pcb_data, fp, None, c0, w0)
+        c, w = max(c, c_), max(w, w_)
+        said += [ln for ln in lines if ln not in said]
+        floor = max(floor, fanout_track_minimum(pcb_data, fp, w0, c0, low))
     for ln in said:
         print(f"  {ln}", flush=True)
     if w > w0 + 1e-9:
         floor = max(floor, w)
-    # and a custom rule binding the part's nets wherever they stand: no rung
-    # narrows a lane below it (a net whose minimum is above the step's track
-    # is the route step's, design_rules.hold_fanout_nets)
-    floor = max(floor, _part_custom_track_floor(pcb_data, ref, w0))
     if c <= c0 + 1e-9 and w <= w0 + 1e-9:
         return a, floor
     return dict(a, clearance=c, track_width=w), floor
-
-
-def _part_custom_track_floor(pcb_data, ref, width):
-    """The largest track_width minimum a custom rule (the board's .kicad_dru)
-    sets for a net of part `ref`'s pads on a copper layer, at most `width`
-    (a net above it is not laid here), 0.0 without one."""
-    from design_rules import DesignRules
-    fp = pcb_data.footprints.get(ref)
-    copper = list(getattr(pcb_data.board_info, 'copper_layers', None) or ())
-    if fp is None or not copper:
-        return 0.0
-    try:
-        dr = DesignRules.from_project(pcb_data, getattr(pcb_data, 'source_path', '') or None,
-                                      copper_layers=copper)
-    except Exception:                                           # noqa: BLE001
-        return 0.0
-    out = 0.0
-    for nid in {p.net_id for p in fp.pads if p.net_id}:
-        for layer in copper:
-            c = dr.resolve('track_width', dr.item_for_net(nid, 'track', layer), None, layer)
-            v = c.kicad_min if c.fab_bound else c.min
-            if c.min_rule is not None and v and v <= width + 1e-9:
-                out = max(out, float(v))
-    return out
-
-
-@contextlib.contextmanager
-def _reads_unannounced():
-    """_region_floors' reads of the regions install the board's rules quietly; the once-per-process records of what an
-    install printed (the rules report, the per-layer map, the area rules not routed to) are put back as they were after,
-    so the step's own install (PairRules.for_step) still prints them"""
-    import area_clearance
-    import design_rules
-    import kicad_dru
-    sets = [s for s in (getattr(design_rules, '_ANNOUNCED', None), getattr(kicad_dru, '_ANNOUNCED', None),
-                        getattr(kicad_dru, '_SCOPED_ANNOUNCED', None), getattr(kicad_dru, '_TRACK_ANNOUNCED', None),
-                        getattr(area_clearance, '_ANNOUNCED', None)) if isinstance(s, set)]
-    saved = [set(s) for s in sets]
-    try:
-        yield
-    finally:
-        for s, was in zip(sets, saved):
-            s.clear()
-            s.update(was)
 
 
 def _rules_for(ctx, grid):
@@ -1194,7 +1147,7 @@ def _first_lay(ctx, board, ref, partners=None, ends=None, cross=None, plan=True,
             rep, cop = ctx.QL.lay_part(board, ref, rules_at(ctx.step), plan=plan, log=lambda *_a, **_k: None,
                                        partners=partners, ends=ends, cross=cross,
                                        progress=(prog or Stages()).span(0.0, 1.0, 'lattice ').report)
-    except Exception as e:                                          # noqa: BLE001
+    except (Exception, SystemExit) as e:                                          # noqa: BLE001
         return dict(ok=False, fallback='error', why=f'the lattice raised {type(e).__name__}: {e}'[:300])
     if rep.get('audit'):
         return dict(ok=False, fallback='audit', why=f"the lattice's own audit found {rep['audit']} fault(s) in its state")
@@ -1566,7 +1519,7 @@ def _ladder(ctx, board, ref, partners=None, ends=None, cross=None, plan=True, pr
         try:
             rep, cop, at = lay(sizes, prog.span(0.0, FIRST_SHARE, 'lattice ') if rung_name == 'step' else
                                later.creep(f"the whole part at the class clearance {sizes['clearance']:g}: ", share=0.6))
-        except Exception as e:                                      # noqa: BLE001
+        except (Exception, SystemExit) as e:                                      # noqa: BLE001
             lat_secs[0] = round(time.time() - lat_t0, 2)
             return failed('error', f'the lattice raised {type(e).__name__}: {e}'[:300])
         if rep.get('audit'):
@@ -1587,7 +1540,7 @@ def _ladder(ctx, board, ref, partners=None, ends=None, cross=None, plan=True, pr
         if rung_name == 'step':
             try:
                 got = class_relay((rep, cop, at))
-            except Exception as e:                                  # noqa: BLE001
+            except (Exception, SystemExit) as e:                                  # noqa: BLE001
                 lat_secs[0] = round(time.time() - lat_t0, 2)
                 return failed('error', f'the lattice raised {type(e).__name__}: {e}'[:300])
             if got[0] is not None:
@@ -2366,7 +2319,7 @@ def lattice_fanout(footprint, pcb_data, args, kwargs):
                             ('--allow-via-in-pad', a.get('allow_via_in_pad'))) if on) + '); the lattice lays none')
     try:
         QL, RE = _lattice_modules()
-    except Exception as e:                                          # noqa: BLE001
+    except (Exception, SystemExit) as e:                                          # noqa: BLE001
         return stubs('error', f'the lattice could not load: {type(e).__name__}: {e}'[:300])
     if RE.qfn_geometry(footprint) is None:
         return stubs('unmodelled', f'the lattice cannot model this part: {why_not_modelled(footprint)}')

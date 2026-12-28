@@ -1005,10 +1005,9 @@ def _print_relaxed_via_nets(pcb_path, rows):
     if not any(r['kind'] in VIA_SIZE_KINDS for r in rows):
         return
     try:
-        import contextlib
-        import io
+        import rules_said
         from design_rules import DesignRules, relaxed_via_nets
-        with contextlib.redirect_stdout(io.StringIO()):
+        with rules_said.quietly():
             pcb = parse_kicad_pcb(pcb_path)
             nets = relaxed_via_nets(DesignRules.from_project(pcb, pcb_path), pcb, rows)
     except Exception as e:                                     # noqa: BLE001
@@ -1858,8 +1857,16 @@ def main():
         pairs = find_differential_pairs(pcb_data)
         print(f"\nDifferential Pairs ({len(pairs)} found):")
         if pairs:
-            for p, n in pairs:
-                print(f"  {p}  /  {n}")
+            from fast_nets import link_of_nets
+            ids = {net.name: i for i, net in pcb_data.nets.items()}
+            links = [link_of_nets(pcb_data, [ids[p], ids[n]]) for p, n in pairs]
+            for (p, n), link in zip(pairs, links):
+                print(f"  {p}  /  {n}" + (f"    fast: {link}" if link else ''))
+            if any(links):
+                print("  ('fast' by the names of their nets, pins and connectors: "
+                      "match_lengths.py draws the two\n  lines of such a pair "
+                      "equally long at the end; a datasheet's own tolerance goes "
+                      "first,\n  recorded by the skill find-high-speed-nets)")
         else:
             print("  None detected")
         print()

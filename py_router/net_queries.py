@@ -12,7 +12,7 @@ import difflib
 import functools
 import fnmatch
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Iterable, List, Optional, Sequence, Tuple, Dict, Set, Union
 
@@ -2119,18 +2119,36 @@ def _net_track_graph(pcb_data: PCBData, net_id: int, pads,
     _buckets: Dict[Tuple[int, int, str], List[Tuple[float, float, int]]] = {}
     _node_xy: List[Tuple[float, float, str]] = []
 
-    def key(x: float, y: float, layer: str) -> int:
+    def key(x: float, y: float, layer: str, own: bool = False) -> int:
+        """The node of a point: one within `tolerance`. OWN: an end of a piece
+        of a curve (`curved`, below) keeps a node of its own, joined to those
+        within `tolerance` at its distance from them: on one node its two
+        ends would lose the piece, and a point between two nodes would leave
+        them parted."""
         bx, by = int(math.floor(x / q)), int(math.floor(y / q))
+        near = []
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
                 for (ex, ey, nid) in _buckets.get((bx + dx, by + dy, layer), ()):
-                    if math.hypot(ex - x, ey - y) <= tolerance:
-                        return nid
+                    off = math.hypot(ex - x, ey - y)
+                    if off <= tolerance:
+                        if not own:
+                            return nid
+                        near.append((off, nid))
+        near.sort()
+        if near and near[0][0] <= 1e-6:
+            return near[0][1]
         nid = len(_node_xy)
         _node_xy.append((x, y, layer))
         _buckets.setdefault((bx, by, layer), []).append((x, y, nid))
+        for off, other in near:
+            add_edge(nid, other, off)
+            by_it.setdefault(nid, {nid}).add(other)
+            by_it.setdefault(other, {other}).add(nid)
         return nid
 
+    by_it: Dict[int, set] = {}      # (of a curve's nodes: who is within `tolerance`)
+    pieces: Dict[int, set] = {}     # (...and where the tracks at each node go)
     adjacency: Dict[int, List[Tuple[int, float]]] = {}
     edge_infos = {} if detail is not None else None
     hub_joins: Dict[int, List[int]] = {}
@@ -2219,7 +2237,19 @@ def _net_track_graph(pcb_data: PCBData, net_id: int, pads,
             [(s.start_x, s.start_y), (s.end_x, s.end_y)])
     crossings = _segment_crossings(segments)
 
-    for s in segments:
+    # The pieces of a CURVE: an arc is read as sixteen chords or more, and those
+    # of a small one are no longer than `tolerance`, as are the tracks another
+    # program draws a curve with -- one beside the other. A short piece that
+    # stands alone is no curve: the link from a track's end to its pad's centre,
+    # which the clean-up folds away, is one place with them, as ever.
+    short = [s for s in segments if 1e-9 <= segment_length(s) <= tolerance]
+    ends = Counter((x, y, s.layer) for s in short
+                   for x, y in {(s.start_x, s.start_y), (s.end_x, s.end_y)})
+    curved = {id(s) for s in short if ends[s.start_x, s.start_y, s.layer] > 1
+              or ends[s.end_x, s.end_y, s.layer] > 1}
+
+    # (they come last: their ends find those of the others)
+    for s in sorted(segments, key=lambda s: id(s) in curved):
         length = segment_length(s)
         if length < 1e-9:
             continue
@@ -2274,9 +2304,11 @@ def _net_track_graph(pcb_data: PCBData, net_id: int, pads,
         for t1, t2 in zip(cuts, cuts[1:]):
             if t2 - t1 < 1e-9:
                 continue
-            n1 = key(s.start_x + ux * t1, s.start_y + uy * t1, s.layer)
-            n2 = key(s.start_x + ux * t2, s.start_y + uy * t2, s.layer)
+            n1 = key(s.start_x + ux * t1, s.start_y + uy * t1, s.layer, id(s) in curved)
+            n2 = key(s.start_x + ux * t2, s.start_y + uy * t2, s.layer, id(s) in curved)
             add_edge(n1, n2, t2 - t1, ('track', s, t1, t2))
+            pieces.setdefault(n1, set()).add(n2)
+            pieces.setdefault(n2, set()).add(n1)
             for n in (n1, n2):
                 half_w[n] = max(half_w.get(n, 0.0), (s.width or 0.0) / 2)
 
@@ -2321,9 +2353,14 @@ def _net_track_graph(pcb_data: PCBData, net_id: int, pads,
 
     track_nodes = list(adjacency.keys())
     # #2224: a node where a run only goes on -- a joint or a bend -- has two
-    # neighbours on the track copper; a track end has one, a branch more
+    # neighbours on the track copper; a track end has one, a branch more. The
+    # nodes of a curve within `tolerance` of one another are one place here:
+    # what leaves it counts, not what joins them, or a curve in a pad would be
+    # all branches, and the run through it shorter by what lies in the pad
     track_joints = {n for n, nbrs in adjacency.items()
-                    if len({m for m, _w in nbrs}) == 2}
+                    if len({m for m, _w in nbrs} if n not in by_it else
+                           {m for k in by_it[n] for m in pieces.get(k, ())
+                            if m not in by_it[n]}) == 2}
     pad_nodes: Dict[int, List[int]] = {}
     hubs_by_obj: Dict[int, Dict[str, int]] = {}
     _half_inner = _release_key(length_measure_release()) >= (10, 0, 2)
@@ -2556,7 +2593,7 @@ class CopperIndex:
 
 
 def _coupling_blocked(index: 'CopperIndex', layer: str, chk, ends, parent_p,
-                      parent_n) -> bool:
+                      parent_n, hits=None) -> bool:
     """KiCad's "is there anything between the segments suspected to be
     coupled" test (extractDiffPairCoupledItems): does the zero-width segment
     `chk` (nearestN -> nearestP, mm) touch any copper item on `layer` other
@@ -2579,13 +2616,17 @@ def _coupling_blocked(index: 'CopperIndex', layer: str, chk, ends, parent_p,
                 continue
             if segment_to_segment_distance(ax, ay, bx, by, obj.start_x, obj.start_y,
                                            obj.end_x, obj.end_y) < hw:
-                return True
+                if hits is None:
+                    return True
+                hits.append((kind, obj))
         elif kind == 'via':
             r = (obj.size or 0) / 2
             if any(math.hypot(ex - obj.x, ey - obj.y) <= r for ex, ey in ends):
                 continue
             if point_to_segment_distance(obj.x, obj.y, ax, ay, bx, by) < r:
-                return True
+                if hits is None:
+                    return True
+                hits.append((kind, obj))
         else:
             from check_drc import point_to_pad_distance, segment_pad_gap
 
@@ -2598,13 +2639,18 @@ def _coupling_blocked(index: 'CopperIndex', layer: str, chk, ends, parent_p,
             on_copper = (pad_has_copper(obj) and layer in
                          expand_pad_layers(obj.layers, index.copper_layers))
             if on_copper and segment_pad_gap(ax, ay, bx, by, obj) <= 1e-9:
-                return True
+                if hits is None:
+                    return True
+                hits.append((kind, obj))
+                continue
             if (obj.drill or 0) > 0:
                 hx = obj.hole_x if getattr(obj, 'hole_x', None) is not None else obj.global_x
                 hy = obj.hole_y if getattr(obj, 'hole_y', None) is not None else obj.global_y
                 if point_to_segment_distance(hx, hy, ax, ay, bx, by) < obj.drill / 2:
-                    return True
-    return False
+                    if hits is None:
+                        return True
+                    hits.append((kind, obj))
+    return bool(hits)
 
 
 def diff_pair_coupling(pcb_data: PCBData, p_net_id: int, n_net_id: int,
@@ -2613,7 +2659,7 @@ def diff_pair_coupling(pcb_data: PCBData, p_net_id: int, n_net_id: int,
                        epsilon: float = KICAD_DRC_EPSILON_MM,
                        index: Optional['CopperIndex'] = None,
                        p_tracks=None, n_tracks=None,
-                       obstruction: bool = True) -> Dict:
+                       obstruction: bool = True, diagnostics: bool = False) -> Dict:
     """How much of a diff pair's TRACK copper is coupled, as KiCad's DRC
     decides it (drc_test_provider_diff_pair_coupling.cpp, KiCad 10.0.0), in mm.
 
@@ -2635,6 +2681,12 @@ def diff_pair_coupling(pcb_data: PCBData, p_net_id: int, n_net_id: int,
     no pad-to-die. `arc_chords` counts the pair's tracks parsed from an
     `(arc ...)`: the parser linearises those, and KiCad couples arcs on their
     own path, so a nonzero count means the figures are approximate.
+
+    With diagnostics=True, also return obstruction_detail. The ordinary
+    result remains the KiCad-compatible count. Detail separately clips
+    obstacles to the open gap strip. It is advisory and excludes zones,
+    like CopperIndex. Use with obstruction enabled and a complete board.
+    See coupling_detail for the approximation and aggregation rules.
 
     The gap window is the caller's: check_drc passes the binding
     diff_pair_gap constraint (KiCad's), route_diff the gap the pair was routed
@@ -2680,6 +2732,12 @@ def diff_pair_coupling(pcb_data: PCBData, p_net_id: int, n_net_id: int,
         if sq_len(a, b) > 2:
             n_by_layer.setdefault(s.layer, []).append((s, a, b))
 
+    detail = None
+    if diagnostics:
+        if not obstruction or (index is None and pcb_data is None):
+            raise ValueError("coupling diagnostics require obstruction and a board or index")
+        from coupling_detail import CouplingDetail
+        detail = CouplingDetail()
     coupled, by_layer = 0, {}
     for sp in p_tracks:
         pa, pb = _pts(sp)
@@ -2704,7 +2762,12 @@ def diff_pair_coupling(pcb_data: PCBData, p_net_id: int, n_net_id: int,
                 ends = [(q[0] / 1e6, q[1] / 1e6) for q in (da, db, ca, cb)]
                 chk = ((near_n[0] / 1e6, near_n[1] / 1e6),
                        (near_p[0] / 1e6, near_p[1] / 1e6))
-                if _coupling_blocked(index, sp.layer, chk, ends, sp, sn):
+                hits = [] if detail is not None else None
+                blocked = _coupling_blocked(index, sp.layer, chk, ends, sp, sn, hits)
+                if detail is not None:
+                    detail.add(index, sp, sn, ends, chk, hits, gap / 1e6,
+                               norm(db[0] - da[0], db[1] - da[1]) / 1e6)
+                if blocked:
                     continue
             length = norm(db[0] - da[0], db[1] - da[1])
             coupled += length
@@ -2715,7 +2778,8 @@ def diff_pair_coupling(pcb_data: PCBData, p_net_id: int, n_net_id: int,
         if getattr(s, 'uuid', ''):
             uuids[s.uuid] = uuids.get(s.uuid, 0) + 1
     arcs = sum(n for n in uuids.values() if n > 1)
-    return {'coupled_mm': coupled / 1e6,
+    return {**({'obstruction_detail': detail.report()} if detail is not None else {}),
+            'coupled_mm': coupled / 1e6,
             'length_p_mm': len_p / 1e6, 'length_n_mm': len_n / 1e6,
             'uncoupled_mm': (max(len_p, len_n) - coupled) / 1e6,
             'coupled_by_layer': {k: v / 1e6 for k, v in sorted(by_layer.items())},

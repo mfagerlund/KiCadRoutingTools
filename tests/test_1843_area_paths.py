@@ -124,7 +124,7 @@ REGISTRY = {
     'obstacle_map.py:block_track_cells_near_override_pad_holes': ('exempt', 'copper-to-hole'),
     'obstacle_map.py:add_same_net_via_clearance': ('exempt', 'same net: no clearance rule binds it'),
     'obstacle_map.py:add_same_net_pad_drill_via_clearance': ('exempt', 'same net'),
-    'net_rescue.py:_attempt_edge': ('exempt', 'same-net pad via keep-out (#581)'),
+    'net_rescue.py:_attempt_edge_here': ('exempt', 'same-net pad via keep-out (#581)'),
     'plan_together.py:plan_routes.keep_off': ('exempt', "same-net pad via keep-out, and the keep-outs that bind the net (net_keepouts.stamp)"),
     'net_rescue.py:_pristine_rescue_map': ('exempt', 'lifts own-pad rows; the map is build_base_obstacle_map'),
     'pair_floor.py:overlay': ('exempt', 'strips and lifts rows; the map is build_base_obstacle_map, composed'),

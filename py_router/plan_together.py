@@ -3010,7 +3010,7 @@ def _with_the_plan(pcb_data, results, taps=()):
     view = copy.copy(pcb_data)
     view.segments = list(pcb_data.segments) + [s for r in laid for s in r['new_segments']]
     view.vias = list(pcb_data.vias) + [v for r in laid for v in r['new_vias']]
-    view._foreign_seg_arr_cache, view._isolated_fill = None, True
+    view._foreign_seg_arr_cache = None
     setattr(view, _CACHE_ATTR, {})
     return view
 
@@ -3086,7 +3086,6 @@ def tap_nets(pcb, tap_ids, model_of=None, pieces=False):
             self.main = fill.largest_component() if fill is not None else 0
             self.good = np.array(sorted({self.main} | set(also)), dtype=np.int64)
             self.pieces = bool(pieces)
-            self._far = {}                # ({the pieces asked for: the distance of every cell to the nearest of them})
 
         def piece_at(self, x, y, size=0.0):
             """the piece of the fill a point -- a via or a hole of `size` there -- stands in, as the fill model
@@ -3107,18 +3106,15 @@ def tap_nets(pcb, tap_ids, model_of=None, pieces=False):
 
         def gap(self, c, more=()):
             """the least distance (mm) from the fill's piece `c` to its main body, or to one of its pieces `more`"""
-            f = self.fill
-            if f is None or not self.main:
+            if self.fill is None or not self.main:
                 return 0.0
-            to = tuple(sorted({self.main, *more}))
-            if to not in self._far:
-                from scipy import ndimage
-                self._far[to] = ndimage.distance_transform_edt(~np.isin(f.labels, to)) * f.cell
-            m = f.labels == c
-            return float(self._far[to][m].min()) if m.any() else 0.0
+            from plane_fill_model import piece_distance
+            return piece_distance(self.fill, c, sorted({self.main, *more}))
 
         def contains_xy(self, xs, ys):
             xs, ys = np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
+            if self.fill is None:       # (no model of its fill: where it lies nobody knows, so no via is taken for joined)
+                return np.zeros(len(xs), dtype=bool)
             ok = shapely.contains_xy(self.geom, xs, ys)
             if self.fill is not None and self.main:
                 f = self.fill
