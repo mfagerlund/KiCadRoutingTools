@@ -534,6 +534,9 @@ def refresh() -> None:
     # make and the tries of a join (-1 = routing_defaults' SHOVE_AGAIN_*; 0 joins: no second lap).
     g['SHOVE_AGAIN_JOINS'] = _i('KICAD_SHOVE_AGAIN_JOINS', -1)
     g['SHOVE_AGAIN_TRIES'] = _i('KICAD_SHOVE_AGAIN_TRIES', -1)
+    # The shove walk (--escalation board), for the pads both laps left open: its steps on a board
+    # (-1 = routing_defaults.SHOVE_WALK_STEPS; 0: no walk).
+    g['SHOVE_WALK'] = _i('KICAD_SHOVE_WALK', -1)
     # The order of work of --escalation board (pair_exchange.BOARD_ORDER; 0: the order before it). It sets the knobs
     # below that the environment does not name (read through pair_exchange.order). What each is without it: the
     # negotiating shove lap run before the reconciliation laps, which then see only what it leaves open; and the nets

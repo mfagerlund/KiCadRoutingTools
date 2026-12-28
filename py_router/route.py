@@ -1725,6 +1725,23 @@ def _shove_first_stage(output_file, config, project_from=None, run_pcb=None):
     return closed
 
 
+def _shove_walk_stage(output_file, config, project_from=None, run_pcb=None):
+    """The pads the laps of _shove_escape_stage left open, one by one by
+    shove_escape.walk, under the same accept. Returns the ids of the nets
+    closed. --escalation board only; KICAD_SHOVE_WALK=0 or
+    KICAD_SHOVE_ESCAPE=0 disables it."""
+    import pair_exchange as _px
+    steps = env_knobs.SHOVE_WALK
+    steps = defaults.SHOVE_WALK_STEPS if steps < 0 else steps
+    if (not steps or not _px.opt_in()
+            or os.environ.get('KICAD_SHOVE_ESCAPE', '1') == '0'
+            or not output_file.endswith('.kicad_pcb')):
+        return []
+    print("\n  Shove escape: the walk, for what the laps left open")
+    return _shove_lap(output_file, config, project_from, run_pcb,
+                      about={'walk': steps})
+
+
 def _shove_escape_stage(output_file, config, project_from=None,
                         run_pcb=None, negotiated=None):
     """Join the pads still open on the routed board `output_file` by moving
@@ -2433,6 +2450,58 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                   f"{_time.time() - t0:.1f} s")
             return closed
 
+        def _walks(steps):
+            """The open pads by shove_escape.walk, each joined one judged and
+            kept on its own. The pads take turns of a few steps, each turn
+            from the board as it then is with lots of its own, until all are
+            joined or `steps` are spent: a walk that finds a way finds it
+            soon, and what another pad's moved may open one."""
+            nonlocal closed, state
+            _was()
+            bd, won, todo, line, turn = _board(avoid), {}, jobs, None, 0
+            while todo and steps > 0:
+                left = []
+                for job in todo:
+                    i, x, y = job
+                    pad = min((q for q in bd.pads if q.net == i),
+                              default=None,
+                              key=lambda q: (q.x - x) ** 2 + (q.y - y) ** 2)
+                    if pad is None or _sh._joined(bd, i, [pad]):
+                        continue
+                    if steps <= 0:
+                        break
+                    left.append(job)
+                    snap, pours = bd.snapshot(), bd.pours
+                    ok, used = _sh.walk(
+                        bd, i, [pad], min(steps, defaults.SHOVE_WALK_TURN),
+                        turn, lambda n: names.get(n, str(n)))
+                    steps -= used
+                    if not ok:
+                        continue
+                    trial = {**won, job: [i] + bd.moved}
+                    _sh.note(bd, job)
+                    got = _judge(bd, trial)
+                    if got is not None and got[0]:
+                        got = _mend(bd, trial, got)
+                    if got is None:
+                        return closed
+                    if got[0]:
+                        print(f"  Shove escape: {pad.ref} not kept "
+                              f"({'; '.join(got[0][:6])})")
+                        bd.restore(snap)
+                        bd.pours = pours
+                        continue
+                    _keep()
+                    closed, state, line, won = got[3], 'as kept', got[4], trial
+                    left.pop()
+                todo, turn = left, turn + 1
+            print(f"  Shove escape: the walk "
+                  + (f"kept -- {line}" if line else "joined none")
+                  + f", {_time.time() - t0:.1f} s")
+            return closed
+
+        if about.get('walk'):
+            return _walks(about['walk'])
         if again[0]:
             # The orders alone, all of them negotiating: a pad that found no
             # way before may find one now.
@@ -11926,6 +11995,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                            project_from=input_file,
                                            run_pcb=pcb_data,
                                            negotiated=_negotiated))
+            _nsh |= set(_shove_walk_stage(output_file, config,
+                                          project_from=input_file,
+                                          run_pcb=pcb_data))
             _was = min(failed, _shove_settle(
                 _nsh, [(failed_single, failed_single_ids),
                        (open_single, open_single_ids)], failed_multipoint))

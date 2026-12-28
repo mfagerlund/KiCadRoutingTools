@@ -22,6 +22,7 @@ import copy
 import hashlib
 import math
 import os
+import random
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -35,6 +36,7 @@ import rust_alloc  # noqa: F401  (before grid_router loads, #419)
 from grid_router import (ShovePolys, shove_groups, shove_search, shove_stamp,
                          shove_pt_seg as _pt_seg, shove_seg_seg as _seg_seg)
 import par
+import routing_defaults as defaults
 from mask_artwork import routing_keepouts
 from net_keepouts import derive_mating_keepouts
 
@@ -299,6 +301,9 @@ class Board:
         #                           what it laid (0: they may not, MAX_JOINS)
         self.tries = 0            # tries of a join (0: MAX_TRIES)
         self.cuts = None          # net -> times cut, where they may
+        self.base = None          # what the first cut of a net costs (`walk`;
+        #                           None: 1), a function of the net
+        self.parts = 6            # parts of a net joined again in one join
         self.li = {n: i for i, n in enumerate(self.layers)}
         self.pours = pour_islands or {}
         hold = hold or set()
@@ -455,7 +460,8 @@ class Board:
         if o.locked or o.new and self.cuts is None:
             return None
         return 1 if self.cuts is None else \
-            1 + self.cuts.get(o.net, 0) + bool(o.new)
+            (1 if self.base is None else self.base(o.net)) \
+            + self.cuts.get(o.net, 0) + bool(o.new)
 
     def snapshot(self):
         return self.segs.copy(), self.vias.copy()
@@ -1337,7 +1343,7 @@ def _join(bd, net, walls, before=None, pads=None, log=None):
     close (a target); None = every group that `before` (a map pad id -> group
     number) held together. New items, or None when a join has no path."""
     laid = []
-    for _ in range(6):
+    for _ in range(bd.parts):
         gs = bd.groups(net)
         live = [g for g in gs if _useful(g) or g['pour']]
         for g in gs:                 # copper that leads nowhere any more
@@ -1503,12 +1509,7 @@ def _close(bd: Board, net, pads, name, log, max_tries, lead):
                 if bd.cuts is not None:
                     bd.cuts[v] += 1
                 if v not in widths and v != net:       # as wide as what is cut away
-                    cut = [(o.layer, o.w) for _i, o in hits
-                           if isinstance(o, Seg)]
-                    widths[v] = {l: max(w for k, w in cut if k == l)
-                                 for l, _w in cut}
-                    widths[v][None] = max((w for _l, w in cut),
-                                          default=bd.rules.track(v))
+                    widths[v] = _cut_widths(bd, v, hits)
                 for it, _o in hits:
                     x, y = (it.x, it.y) if isinstance(it, Via) else (
                         (it.x1 + it.x2) / 2, (it.y1 + it.y2) / 2)
@@ -1562,6 +1563,174 @@ def _close(bd: Board, net, pads, name, log, max_tries, lead):
                     continue
         walls.append((who, *cut_at[who], 0.4 + 0.2 * attempt))
     return False, order
+
+
+def _walk_try(bd, state, seed, pen):
+    """One try of `walk` from `state` on the board bd, which it changes:
+    (score, why it ended, joins, (state, board) to go on from). Score -1: all
+    is joined. Else the score of the best moment only one net was waiting, by
+    how often the walk has stood on that net (`pen`) and by lot; None: there
+    was no such moment. (Joined: the widths for _widen come last. It changes
+    tracks where they lie, which other tries of the step share.) All it draws comes from `seed`."""
+    rnd = random.Random(f'{seed}')
+    most = defaults.SHOVE_WALK_NOISE
+    base = {}
+
+    def _base(net):
+        # (by the net's own name in the lot: a search answered from memory
+        # asks for no price, and must not shift the prices of the others)
+        if net not in base:
+            base[net] = random.Random(f'{seed}/{net}').uniform(1 / most, most)
+        return base[net]
+    bd.base, bd.cuts, bd.lanes = _base, Counter(), []
+    net, pads = state['target']
+    queue, moved = [state['open']], list(state['moved'])
+    first, widths = dict(state['first']), dict(state['widths'])
+    best = score = None
+    n = 0
+    while queue:
+        if len(queue) > defaults.SHOVE_WALK_WAITING:
+            return score, 'too many nets wait', n, best
+        m, before = queue.pop(rnd.randrange(len(queue)) if rnd.random()
+                              < defaults.SHOVE_WALK_DRAW else 0)
+        n += 1
+        if n > defaults.SHOVE_WALK_JOINS:
+            return score, 'too many nets to move', n, best
+        laid = _join(bd, m, [], before, pads if before is None else None)
+        if not laid and (laid is None or before is None):
+            return score, 'no path', n, best
+        hit_by = defaultdict(list)
+        for it in laid:
+            for o in bd.conflicts(it):
+                if o is None or bd.price(o) is None:
+                    return score, 'meets what may not move', n, best
+                hit_by[o.net].append((it, o))
+        for v, hits in hit_by.items():
+            bf = _family(bd, v)
+            bd.cuts[v] += 1
+            if v not in widths and v != net:
+                widths[v] = _cut_widths(bd, v, hits)
+            for it, _o in hits:
+                _cut(bd, it, [o for o in bd.conflicts(it, True)
+                              if o.net == v])
+            if v not in moved and v != net:
+                moved.append(v)
+                first[v] = bf
+            for i, (q, b) in enumerate(queue):
+                if q == v:            # cut twice before it was joined again
+                    bf = b
+                    queue.pop(i)
+                    break
+            queue.append((v, bf))
+        if len(queue) == 1:
+            s = pen[queue[0][0]] + rnd.random()
+            if score is None or s < score:
+                score, best = s, (dict(
+                    target=state['target'], open=queue[0], moved=list(moved),
+                    first=dict(first), widths=dict(widths)), bd.snapshot())
+    for m in [net] + moved:
+        _prune(bd, m)
+        _weld(bd, m)
+    if not all(_whole(bd, m, first[m]) for m in moved) \
+            or not _joined(bd, net, pads):
+        return score, 'came apart on clean-up', n, best
+    bd.moved = moved
+    return -1, 'closed', n, widths
+
+
+def walk(bd: Board, net, pads, steps, tag=0, name=str, log=print):
+    """Close the open connection of `net` at `pads` where `close` finds no
+    way. Each step makes a batch of tries from the same board, each with other
+    prices and another order of the nets that wait. A try ends as `close`'s
+    do; but where none joins everything, the walk goes on from the board of
+    the one that came down to a single net waiting, with that net to join: the
+    open connection moves over the board until it stands where there is room.
+    Which net it moves to: the one it stood on least so far. Closed = the
+    board holds the change; else it is as it was.
+
+    The lots are drawn from `tag`, the step and the try, so that the same
+    board gives the same copper; the tries of a step do not see each other, so
+    they run side by side. Returns (closed, steps taken)."""
+    start = bd.snapshot()
+    paths, stage, parts = bd.paths, bd.stage, bd.parts
+    state = dict(target=(net, pads), open=(net, None), moved=[], first={},
+                 widths={})
+    pen, done, ends = Counter(), False, Counter()
+
+    def _one(seed):
+        """(score, why, joins, searches) of a try; the board as it was."""
+        snap = bd.snapshot()
+        # (the searches of a try are its own: no other asks for them again)
+        bd.paths, bd.stage = {}, None
+        try:
+            score, why, n, _best = _walk_try(bd, state, seed, pen)
+            return score, why, n, None if score is None else bd.paths
+        finally:
+            bd.restore(snap)
+            bd.paths, bd.stage = paths, stage
+    try:
+        bd.parts = defaults.SHOVE_WALK_PARTS
+        for step in range(steps):
+            here = None if stage is None else par.key_of(
+                'shove walk', stage, net, tag, step, _copper(bd))
+            got = []
+            for k in par.spread(range(defaults.SHOVE_WALK_BATCH)):
+                seed = f'{net}/{tag}/{step}/{k}'
+                got.append((par.leaf(
+                    here and par.key_of(here, k), lambda: _one(seed),
+                    'a shove walk'), seed))
+            ends.update(g[1] for g, _s in got)
+            some = [(g[0], k) for k, (g, _s) in enumerate(got)
+                    if g[0] is not None]
+            stood = state['open'][0]
+            if not some:
+                pen[stood] += 1
+                continue
+            (_score, _why, n, bd.paths), seed = got[min(some)[1]]
+            bd.stage = None
+            score, _why, n, best = _walk_try(bd, state, seed, pen)
+            pen[stood] += 1
+            bd.paths, bd.stage = paths, stage
+            if score == -1:
+                done = True
+                _widen(bd, best)
+                log(f"  Shove escape: {name(net)} closed at "
+                    f"{', '.join(p.ref for p in pads)}, moving "
+                    f"{', '.join(name(v) for v in bd.moved) or 'nothing'} "
+                    f"(walk, step {step + 1})")
+                return True, step + 1
+            state, snap = best
+            bd.restore(snap)
+            log(f"    shove walk {step + 1}: {name(stood)} -> "
+                f"{name(state['open'][0])}, {len(state['moved'])} moved")
+        log(f"  Shove escape: {name(net)} at "
+            f"{', '.join(p.ref for p in pads)}: the walk ends open after "
+            f"{steps} steps ("
+            + ', '.join(f'{v} {k}' for k, v in sorted(ends.items())) + ')')
+        return False, steps
+    finally:
+        bd.base, bd.cuts, bd.lanes, bd.parts = None, None, [], parts
+        bd.paths, bd.stage = paths, stage
+        if not done:
+            bd.restore(start)
+
+
+def _copper(bd):
+    """A digest of the copper on the board bd."""
+    return hashlib.sha1(repr((
+        [(s.net, s.x1, s.y1, s.x2, s.y2, s.w, s.layer, s.new)
+         for s in bd.segs],
+        [(v.net, v.x, v.y, v.size, v.drill, v.new) for v in bd.vias],
+    )).encode()).digest()
+
+
+def _cut_widths(bd, net, hits):
+    """{layer: widest track of `net` in `hits`, None: the widest of all}: as
+    wide as this its new tracks are to be."""
+    cut = [(o.layer, o.w) for _i, o in hits if isinstance(o, Seg)]
+    out = {l: max(w for k, w in cut if k == l) for l, _w in cut}
+    out[None] = max((w for _l, w in cut), default=bd.rules.track(net))
+    return out
 
 
 def _family(bd, net):
