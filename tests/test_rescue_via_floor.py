@@ -188,7 +188,7 @@ def main():
     assert routing_config._RESCUE_DEPTH[0] == 0, routing_config._RESCUE_DEPTH
     import net_rescue
     for f in (net_rescue.rescue_failed_nets, net_rescue.terminal_geometry_escalation,
-              net_rescue._attempt_edge):
+              net_rescue._attempt_edge_here):
         assert hasattr(f, '__wrapped__'), f
     print('   PASS')
 

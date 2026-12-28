@@ -11857,8 +11857,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     if (final_reconcile and output_file and not return_results
             and not skip_routing and not _ckpt_stop and not quick):
         import pair_exchange as _pxs2244
+        _stage_clock('late shove')
         if _pxs2244.opt_in():
-            _stage_clock('late shove')
             _nsh = set(_shove_escape_stage(output_file, config,
                                            project_from=input_file,
                                            run_pcb=pcb_data))
