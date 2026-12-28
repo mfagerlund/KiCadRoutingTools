@@ -560,6 +560,9 @@ def refresh() -> None:
     g['PLAN_BATCH'] = _i('KICAD_PLAN_BATCH', 0)
     # ...and the same of the placing of the routes the rounds left (plan_together.place_).
     g['PLACE_BATCH'] = _i('KICAD_PLACE_BATCH', 0)
+    # ...and the nets of a class with a larger clearance than the run's planned with the others (plan_together.plannable_ids;
+    # 0: left to the search, as before 745bcc825).
+    g['PLAN_WIDE_CLASSES'] = _on_default('KICAD_PLAN_WIDE_CLASSES')
     # Under --escalation board only: a plane tap joins what its pad was already joined to, and a queued pad it
     # joined is not tapped again (on by default; 0: every queued pad gets its own tap, as before 87b01cef0).
     g['JOINED_PADS'] = _on_default('KICAD_JOINED_PADS')

@@ -13,7 +13,7 @@ Setup's hole clearance with it.
      wide net still clears by 0.5 mm, and what its class forbids stays open.
      Under fab the call prices as before;
   2. the saved-copper check (rip_restore._copper_conflicts) takes the pair's
-     own value both ways: under board and in its laps, not under fab or off;
+     own value both ways, in every mode;
   3. the hole minimum is held in a lap's sub-run, once and not also as the via
      clamp; a smaller .kicad_dru value and an ignored check win there too; a
      run at 'off' of its own is as before;
@@ -123,11 +123,10 @@ def saved_copper(td):
         return bool(_copper_conflicts(pcb, cfg, {ids[net]},
                                       [Segment(5, y, 15, y, 0.2, 'F.Cu', ids[net])], []))
     for name in MODES:
-        exact = name in ('board', 'lap')
         with mode(name):
             got = (refused('SIG', 0.19), refused('SIG', 0.21), refused('SIG', 0.51),
                    refused('HV', 0.49), refused('HV', 0.51))
-        ok(got == (True, not exact, False, True, False), f"{name}: {got}")
+        ok(got == (True, False, False, True, False), f"{name}: {got}")
 
 
 def lap_holes(td):

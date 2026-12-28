@@ -398,6 +398,7 @@ SHOVE_WALK_DRAW = 0.3             # shove walk: chance that the next net is draw
 SHOVE_WALK_NOISE = 2.0            # shove walk: a net's first cut costs from 1/this to this
 SHOVE_WALK_PARTS = 20             # shove walk: parts of a net joined again in one join
 SHOVE_WALK_VISITS = 3             # shove walk: times on each net its tries cut that end the walk of a pad
+SHOVE_WALK_REFUSALS = 3           # shove walk: joins of a pad the checks refuse before it is left open
 SHOVE_WALK_MEND = 6               # shove walk: steps for a pad a kept join would cut off its pour
 EXCHANGE_NOT_KEPT_BUDGET = 8      # rescue exchange: pocket asks not kept, then
                                   # no more pockets (the whole box is always asked)
