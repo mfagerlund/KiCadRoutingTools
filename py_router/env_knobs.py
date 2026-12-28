@@ -534,14 +534,19 @@ def refresh() -> None:
     # make and the tries of a join (-1 = routing_defaults' SHOVE_AGAIN_*; 0 joins: no second lap).
     g['SHOVE_AGAIN_JOINS'] = _i('KICAD_SHOVE_AGAIN_JOINS', -1)
     g['SHOVE_AGAIN_TRIES'] = _i('KICAD_SHOVE_AGAIN_TRIES', -1)
-    # The order of work of --escalation board (each off by default, each changes the copper): the negotiating shove
-    # lap run before the reconciliation laps, which then see only what it leaves open; and the nets a plan has no
-    # way for asked in one turn per pass, not in turns of other orders.
+    # The order of work of --escalation board (pair_exchange.BOARD_ORDER; 0: the order before it). It sets the knobs
+    # below that the environment does not name (read through pair_exchange.order). What each is without it: the
+    # negotiating shove lap run before the reconciliation laps, which then see only what it leaves open; and the nets
+    # a plan has no way for asked in one turn per pass, not in turns of other orders.
+    g['BOARD_ORDER'] = _on_default('KICAD_BOARD_ORDER')
+    g['ORDER_NAMED'] = frozenset(k[len('KICAD_'):] for k, v in os.environ.items() if k.startswith('KICAD_') and v)
     g['SHOVE_FIRST'] = _opt_in('KICAD_SHOVE_FIRST')
     # (--escalation board) How many orders of the joins a round of the negotiating shove lap tries, each by a process of
     # its own (0 or 1: one, as before). The same orders and the same choice for any number of cores.
     g['SHOVE_ORDERS'] = _i('KICAD_SHOVE_ORDERS', 0)
     g['BOXED_ONCE'] = _opt_in('KICAD_BOXED_ONCE')
+    # ...and the plane finalize's rips of signal nets that block a plane tap (on by default everywhere).
+    g['FINALIZE_RIP'] = _s('KICAD_FINALIZE_RIP', '1') == '1'
     # ...and the plan asked to give way once more after the rescue (0: not; the shove asks for the same pads later).
     g['LATE_GIVE_WAY'] = _s('KICAD_LATE_GIVE_WAY') != '0'
     # ...and the last ask the net rescue makes of a gap: 0 its own window, 1 the far window, 2 a move, 3 without the

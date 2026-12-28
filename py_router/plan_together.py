@@ -194,6 +194,7 @@ import numpy as np
 import env_knobs
 import par as cores
 from progress_stages import loops, tick, ticking, upto
+from pair_exchange import order as _order
 
 SQ2 = math.sqrt(2.0)
 INF = float('inf')
@@ -2207,7 +2208,7 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
     def negotiate(first, floor=None):
         """`negotiate_`, its routes found a batch at a time by every core where KICAD_PLAN_BATCH asks for that"""
         nonlocal watch
-        most = env_knobs.PLAN_BATCH if fast is not None and cores.wanted() else 0
+        most = _order('PLAN_BATCH') if fast is not None and cores.wanted() else 0
         if most < 1:
             return negotiate_(first, floor)
         team = cores.team(most)

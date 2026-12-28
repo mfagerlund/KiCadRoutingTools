@@ -400,6 +400,7 @@ from route_summary import (SUMMARY_SINK as _SUMMARY_SINK,          # noqa: E402
 _PLANE_FINALIZE_DEPTH = 0
 
 from pair_exchange import scoped_run as _scoped_run             # noqa: E402  (#2244)
+from pair_exchange import order as _order                      # noqa: E402  (its order of work)
 
 
 def _finalize_depth(delta: int) -> None:
@@ -1657,9 +1658,9 @@ def _shove_first_stage(output_file, config, project_from=None, run_pcb=None):
     reconciliation has not seen yet: what it joins, no lap has to. The same
     accept as the late stage; the late stage still runs, on what is open
     then. Returns the ids of the nets closed. --escalation board with
-    KICAD_SHOVE_FIRST=1 only."""
+    order('SHOVE_FIRST') (pair_exchange) only."""
     import pair_exchange as _px
-    if (not env_knobs.SHOVE_FIRST or not _px.opt_in()
+    if (not _px.order('SHOVE_FIRST') or not _px.opt_in()
             or os.environ.get('KICAD_SHOVE_ESCAPE', '1') == '0'
             or not output_file.endswith('.kicad_pcb')):
         return []
@@ -4996,6 +4997,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         # (and opted in to them only under --escalation board, #2244)
         from fab_tiers import get_escalation_policy as _gep2244
         _pxb.opt_in_reset(_gep2244()[0])
+        from kicad_oracle import find_kicad_cli as _fkc2244
+        _pxb.order_reset(output_file and output_file.endswith('.kicad_pcb')
+                         and not (return_results or skip_routing or quick)
+                         and os.environ.get('KICAD_SHOVE_ESCAPE', '1') != '0'
+                         and env_knobs.SHOVE_AGAIN_JOINS != 0
+                         and _fkc2244(warn=False))
         import net_rescue as _nrx
         _nrx.exhausted_reset()
         # #1807: no earlier run's gate record may be persisted as this one's.
@@ -7515,7 +7522,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     _lm_mark1801('the rescue')
     # ...and the nets the rescue leaves open are asked of the plan, those asked above once more: the gaps it joined at its
     # finer grid need no planned route moved, and what is left open is walled in by a planned route alone.
-    if env_knobs.LATE_GIVE_WAY and not (_ckpt_stop or quick):
+    if _order('LATE_GIVE_WAY') and not (_ckpt_stop or quick):
         plan_gives_way(state, single_ended_nets, net_clearances=net_clearances, cancel_check=cancel_check,
                        after_rescue=True)
         _lm_mark1801('the plan giving way after the rescue')
@@ -10372,7 +10379,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     _zpairs = [(n, _l) for n, _l in _zpairs
                                if n in set(_broken9)]
             # --max-ripup 0 rips nothing, here either: the caller's other nets are not this run's to move
-            _finalize_rip9 = os.environ.get('KICAD_FINALIZE_RIP', '1') == '1' and max_rip_up_count > 0
+            _finalize_rip9 = _order('FINALIZE_RIP') and max_rip_up_count > 0
             if _zpairs:
                 _zn = [n for n, _l in _zpairs]
                 _zl = [_l for _n, _l in _zpairs]
@@ -11083,7 +11090,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # the snapshot, so the end-of-run pour prune spares what it lays.
     _stage_clock('finalize done')
     _first_ids = set()
-    if (env_knobs.SHOVE_FIRST and final_reconcile and output_file
+    if (_order('SHOVE_FIRST') and final_reconcile and output_file
             and not return_results and not skip_routing and not _ckpt_stop
             and not quick):
         _first_ids = set(_shove_first_stage(output_file, config,
@@ -11692,7 +11699,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # that leaves the board worse does not end them: the best
                 # board goes on (hand_on_best, below).
                 _rfail, _rt = 0, 0.0
-                for _lap10 in range(env_knobs.RECONCILE_LAPS):
+                for _lap10 in range(_order('RECONCILE_LAPS')):
                     _lrok, _lrfail, _lrt = batch_route(
                         output_file, output_file, _lap_names, **_rk)
                     _stage_clock(f'reconcile lap {_lap10 + 1} done, '

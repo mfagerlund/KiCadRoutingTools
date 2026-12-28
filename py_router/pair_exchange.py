@@ -283,22 +283,35 @@ def budget_spent(kind: str) -> int:
 _OPT_IN = [False]
 _RUN_DEPTH = [0]
 
+# The order of work of a board under `--escalation board`: the shove, which
+# joins an open pad by moving what walls it in, runs as soon as the board is
+# whole, and the passes that ask for the same pads by searching again and again
+# (the rescue's wider asks, the plan giving way a second time, the finalize's
+# rips, the reconciliation laps, a boxed pad's other turns) do not run. On a
+# board of 452 nets they took over half the run and joined what the shove joins
+# too. Only where the shove can run (`order_reset`). KICAD_BOARD_ORDER=0: the
+# order before it; a knob named in the environment has its own value.
+BOARD_ORDER = dict(SHOVE_FIRST=True, BOXED_ONCE=True, LATE_GIVE_WAY=False,
+                   FINALIZE_RIP=False, RESCUE_ASKS=0, RECONCILE_LAPS=0,
+                   PLAN_BATCH=24)
+_ORDER = [False]
+
 
 @contextlib.contextmanager
 def run_scope():
     """One batch_route call. The outermost starts opted out and leaves the
     switch as it found it; a nested one shares its run's."""
-    found = _OPT_IN[0]
+    found = _OPT_IN[0], _ORDER[0]
     outermost = _RUN_DEPTH[0] == 0
     if outermost:
-        _OPT_IN[0] = False
+        _OPT_IN[0] = _ORDER[0] = False
     _RUN_DEPTH[0] += 1
     try:
         yield
     finally:
         _RUN_DEPTH[0] -= 1
         if outermost:
-            _OPT_IN[0] = found
+            _OPT_IN[0], _ORDER[0] = found
 
 
 def scoped_run(fn):
@@ -327,6 +340,21 @@ def opt_in_reset(policy: str) -> None:
 def opt_in() -> bool:
     """True when this board's run asked for the board-rules recovery passes."""
     return _OPT_IN[0]
+
+
+def order_reset(shoves: bool) -> None:
+    """The board's order of work (BOARD_ORDER), where the run opted in and
+    `shoves`: the shove can run on what it writes."""
+    import env_knobs
+    _ORDER[0] = _OPT_IN[0] and bool(shoves) and env_knobs.BOARD_ORDER
+
+
+def order(knob: str):
+    """The value of a knob of BOARD_ORDER in this run, its sub-runs included."""
+    import env_knobs
+    if _ORDER[0] and knob not in env_knobs.ORDER_NAMED:
+        return BOARD_ORDER[knob]
+    return getattr(env_knobs, knob)
 
 
 def board_run() -> bool:

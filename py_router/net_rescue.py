@@ -73,6 +73,7 @@ from routing_config import in_rescue
 from routing_state import record_net_event
 from terminal_colors import RED, GREEN, YELLOW, RESET
 from keep_away import stamp_keep_away   # #1146
+from pair_exchange import order as _order
 from progress_stages import tick, ticking
 
 
@@ -2730,7 +2731,7 @@ def route_boxed_first(pcb_data, config, net_ids, net_clearances=None, keep=None,
                 better = best is None or len(open_) < len(best[1])
                 if better:
                     best = (got, open_, ask)
-                if not open_ or not better or (env_knobs.BOXED_ONCE and _px.opt_in()):
+                if not open_ or not better or (_px.order('BOXED_ONCE') and _px.opt_in()):
                     break
                 ask = open_ + [n for n in ask if n in got]
             cut = _cut_joins(best[0]) if _pass < CUT_PASSES else []
@@ -3606,7 +3607,7 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
     # nets' pads: they are no copper, no net stays open for one, and their room
     # is still free, for every other net keeps off it (mask_openings). The run
     # names the nets that went through one.
-    last_ask = min(env_knobs.RESCUE_ASKS, 3 if mask_openings.bind(pcb_data, config) else 2)
+    last_ask = min(_order('RESCUE_ASKS'), 3 if mask_openings.bind(pcb_data, config) else 2)
 
     print(f"\nPer-net fine-parameter rescue (#331/#371): "
           f"{len(candidates)} candidate net(s)")
