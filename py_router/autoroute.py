@@ -80,6 +80,9 @@ congestion before the router starts:
                    ladder, every later fanout replayed at its accepted rung),
                    then place_fanout_clearance again, keeping the board with
                    fewer shorts, then fewer dropped escapes
+     plane vias    before the pairs, on a board with a plane on an inner layer:
+                   route.py over the poured nets alone, so every pad of theirs
+                   has its via while there is room beside it (plane_via_args)
   5. diff pairs    name-detected pairs routed first with route_diff, but for
                    a pair the bus step handed on routed; a pair net it leaves
                    in a DRC violation is ripped and routed again
@@ -2425,6 +2428,10 @@ def plan_steps(a, finish=False, effort_factor=2.0, keep_placement=False):
                 'once, after the fanouts, when one escaped a ball; a part it leaves '
                 'shorted to a BGA\'s copper re-fans that BGA holding the part',
                 optional=True)
+        if inner_planes(a):
+            row('plane_vias', 'route', f"give the pads of {', '.join(inner_planes(a))} their vias",
+                'before the pairs: a pad between two coupled tracks has no room left for one, '
+                'and no pass moves a routed pair (#562)', optional=True)
         if a['pair_nets']:
             row('diffpairs', 'diff',
                 f"route {len(a['pair_nets']) // 2} differential pair(s) with route_diff",
@@ -3025,6 +3032,51 @@ def refan_served_pairs(ch, a, h, ref, pitch, L, costs, rungs):
     return None
 
 
+def inner_planes(a):
+    """The nets of plan A poured on an inner layer whose pads take their vias before the pairs are laid; none on a
+    board without pairs, where the route step lays them with every other net."""
+    if not a['pair_nets']:
+        return []
+    return list(dict.fromkeys(n for n, l in a['planes'] if l in a['layers'][1:-1]))
+
+
+def plane_via_args(a, nets, L, costs):
+    """route.py's arguments for the plane nets NETS alone, at the sizes of the route step's first pass."""
+    return ['{IN}', '{OUT}', *_exact_args('--nets', nets), '--no-bga-zones', *_rules_args(a),
+            '--track-width', str(a['track']), '--via-size', str(a['via']), '--via-drill', str(a['drill']),
+            '--grid-step', str(a['grid']), *(['--class-track-widths'] if a.get('board_rules') else []),
+            '--power-nets', *[a['globs'][n] for n in nets],
+            '--power-nets-widths', *[f'{rail_width(a, n):g}' for n in nets],
+            '--layers', *L, '--layer-costs', *costs]
+
+
+def plane_via_step(ch, a, L, costs):
+    """THE PLANES' PADS BEFORE THE PAIRS. route_planes pours and lays no via (#562), and the route step came after the
+    pairs: a ground pad between two coupled tracks, or in a fine-pitch row between signals, had no via site left by then,
+    and it shipped open. Laid first, a via costs the pair a small detour. Shove escape stays off: under --escalation board
+    it goes on to every other open net of the board, which is the route step's work, and the pairs' to come. A board on
+    which the step leaves a net in a DRC violation it was not in is not kept."""
+    nets = inner_planes(a)
+    if not nets:
+        return
+    before, start, env = ch.drc_nets(ch.cur), ch.cur, getattr(ch, 'env', None) or {}
+    ch.env = dict(env, KICAD_SHOVE_ESCAPE='0')
+    try:
+        out, _, _ = ch.run('route', plane_via_args(a, nets, L, costs), 'plane_vias')
+    finally:
+        ch.env = env
+    if not out:
+        return
+    after = ch.drc_nets(out)
+    new = sorted(after - before) if None not in (before, after) else []
+    if new:
+        ch.decide('plane_vias', False, f"left {', '.join(new)} in a DRC violation; the pairs start from the board before it",
+                  board=start)
+        return
+    ch.accept(out)
+    ch.decide('plane_vias', True, f"the pads of {', '.join(nets)} have their vias before a pair is laid", board=out)
+
+
 def pair_step_followups(ch, a, pair_in, out, s, before, pairs=None):
     """What the chain does after the pair step OUT (from PAIR_IN; S its
     summary, BEFORE the DRC nets of its input): returns (rip, reroute), the
@@ -3303,7 +3355,10 @@ def run_plan(board, output, a, work, finish=False, effort_factor=2.0, keep_place
              if not {a['pair_nets'][i], a['pair_nets'][i + 1]} & bus_nets]
     if a['pair_nets'] and not pairs:
         ch.skip('diffpairs', 'the bus step handed on every pair routed')
+        if inner_planes(a):
+            ch.skip('plane_vias', 'no pair is left to lay before the route step')
     if pairs:
+        plane_via_step(ch, a, L, costs)
         before = ch.drc_nets(ch.cur)
         out, s, _ = ch.run('diff', [
             '{IN}', '{OUT}', '--nets', *[a['globs'][n] for n in pairs],
@@ -4005,7 +4060,7 @@ def route_passes(ch, a, L, costs, effort_factor=2.0, finish=False, rip=(), rerou
 
 def route_deaths(ch):
     """{tag: the last line of its log} of the route passes of the chain so far where not one of them finished; {} where one did, or none was run"""
-    its, out = [s for s in ch.steps if s['tool'] == 'route'], {}
+    its, out = [s for s in ch.steps if s['tool'] == 'route' and s['tag'] != 'plane_vias'], {}
     if any(s['ok'] for s in its):
         return out
     for s in its:
