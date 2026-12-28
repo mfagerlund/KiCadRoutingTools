@@ -541,9 +541,6 @@ def refresh() -> None:
     g['BOARD_ORDER'] = _on_default('KICAD_BOARD_ORDER')
     g['ORDER_NAMED'] = frozenset(k[len('KICAD_'):] for k, v in os.environ.items() if k.startswith('KICAD_') and v)
     g['SHOVE_FIRST'] = _opt_in('KICAD_SHOVE_FIRST')
-    # (--escalation board) How many orders of the joins a round of the negotiating shove lap tries, each by a process of
-    # its own (0 or 1: one, as before). The same orders and the same choice for any number of cores.
-    g['SHOVE_ORDERS'] = _i('KICAD_SHOVE_ORDERS', 0)
     g['BOXED_ONCE'] = _opt_in('KICAD_BOXED_ONCE')
     # ...and the plane finalize's rips of signal nets that block a plane tap (on by default everywhere).
     g['FINALIZE_RIP'] = _s('KICAD_FINALIZE_RIP', '1') == '1'

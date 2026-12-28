@@ -304,31 +304,6 @@ def aside(fn, check=True):
     return _Aside(fn, _HUB is None and _ME is None and len(_ASIDE) < cores() - 1 and _opt_in(), check)
 
 
-def each(fns):
-    """[fn() for fn in fns], each by a child, as many at once as there are cores; what they print comes in their order.
-    `fns` as `aside` asks of its one."""
-    if _HUB is not None or _ME is not None or cores() < 2 or not _opt_in():
-        return [fn() for fn in fns]
-    calls, ends = [], {}
-    try:
-        for fn in fns:
-            while len(ends) >= cores():
-                for r in select.select(list(ends), [], [])[0]:
-                    del ends[r]
-                    os.close(r)
-            r, w = os.pipe()                        # (its one writer is the child: closed = the child has ended)
-            calls.append(_Aside(fn, True, False))
-            os.close(w)
-            ends[r] = calls[-1]
-        return [c.get() for c in calls]
-    finally:
-        for r in ends:
-            os.close(r)
-        for c in calls:
-            if c.pid:
-                c.drop()
-
-
 class _Child:
     """A child's end: its messages go down one pipe, whole (each is shorter than PIPE_BUF), its answers into a file of its
     own in memory that the parent made before the fork: it never waits for the parent to read them."""
