@@ -1594,7 +1594,8 @@ def _walk_try(bd, state, seed, pen):
         m, before = queue.pop(rnd.randrange(len(queue)) if rnd.random()
                               < defaults.SHOVE_WALK_DRAW else 0)
         n += 1
-        if n > defaults.SHOVE_WALK_JOINS:
+        if n > min(defaults.SHOVE_WALK_JOINS,
+                   defaults.SHOVE_WALK_JOINS_PER_NET * (1 + len(moved))):
             return score, 'too many nets to move', n, best
         laid = _join(bd, m, [], before, pads if before is None else None)
         if not laid and (laid is None or before is None):
@@ -1650,43 +1651,58 @@ def walk(bd: Board, net, pads, steps, tag=0, name=str, log=print):
 
     The lots are drawn from `tag`, the step and the try, so that the same
     board gives the same copper; the tries of a step do not see each other, so
-    they run side by side. Returns (closed, steps taken)."""
+    they run side by side. A step after the first makes no more tries than
+    there are nets its tries have cut. The walk ends early when it has stood
+    SHOVE_WALK_VISITS times on each net its tries have cut: it only goes round,
+    as on a board of few nets.
+    Returns (closed, steps taken, True when it ended so)."""
     start = bd.snapshot()
     paths, stage, parts = bd.paths, bd.stage, bd.parts
     state = dict(target=(net, pads), open=(net, None), moved=[], first={},
                  widths={})
-    pen, done, ends = Counter(), False, Counter()
+    pen, done, ends, met = Counter(), False, Counter(), {net}
 
     def _one(seed):
-        """(score, why, joins, searches) of a try; the board as it was."""
+        """(score, why, joins, searches, nets cut) of a try; the board as it
+        was."""
         snap = bd.snapshot()
         # (the searches of a try are its own: no other asks for them again)
         bd.paths, bd.stage = {}, None
         try:
             score, why, n, _best = _walk_try(bd, state, seed, pen)
-            return score, why, n, None if score is None else bd.paths
+            return (score, why, n, None if score is None else bd.paths,
+                    sorted(bd.cuts))
         finally:
             bd.restore(snap)
             bd.paths, bd.stage = paths, stage
+
+    def _round():
+        return min(pen[v] for v in met) >= defaults.SHOVE_WALK_VISITS
     try:
         bd.parts = defaults.SHOVE_WALK_PARTS
         for step in range(steps):
             here = None if stage is None else par.key_of(
                 'shove walk', stage, net, tag, step, _copper(bd))
             got = []
-            for k in par.spread(range(defaults.SHOVE_WALK_BATCH)):
+            # (few nets to move: few tries that differ)
+            many = min(defaults.SHOVE_WALK_BATCH,
+                       len(met) if step else defaults.SHOVE_WALK_BATCH)
+            for k in par.spread(range(many)):
                 seed = f'{net}/{tag}/{step}/{k}'
                 got.append((par.leaf(
                     here and par.key_of(here, k), lambda: _one(seed),
                     'a shove walk'), seed))
             ends.update(g[1] for g, _s in got)
+            met.update(v for g, _s in got for v in g[4])
             some = [(g[0], k) for k, (g, _s) in enumerate(got)
                     if g[0] is not None]
             stood = state['open'][0]
             if not some:
                 pen[stood] += 1
+                if _round():
+                    break
                 continue
-            (_score, _why, n, bd.paths), seed = got[min(some)[1]]
+            (_score, _why, n, bd.paths, _cut_nets), seed = got[min(some)[1]]
             bd.stage = None
             score, _why, n, best = _walk_try(bd, state, seed, pen)
             pen[stood] += 1
@@ -1698,16 +1714,18 @@ def walk(bd: Board, net, pads, steps, tag=0, name=str, log=print):
                     f"{', '.join(p.ref for p in pads)}, moving "
                     f"{', '.join(name(v) for v in bd.moved) or 'nothing'} "
                     f"(walk, step {step + 1})")
-                return True, step + 1
+                return True, step + 1, False
             state, snap = best
             bd.restore(snap)
             log(f"    shove walk {step + 1}: {name(stood)} -> "
                 f"{name(state['open'][0])}, {len(state['moved'])} moved")
+            if _round():
+                break
         log(f"  Shove escape: {name(net)} at "
             f"{', '.join(p.ref for p in pads)}: the walk ends open after "
-            f"{steps} steps ("
+            f"{step + 1} steps ("
             + ', '.join(f'{v} {k}' for k, v in sorted(ends.items())) + ')')
-        return False, steps
+        return False, step + 1, _round()
     finally:
         bd.base, bd.cuts, bd.lanes, bd.parts = None, None, [], parts
         bd.paths, bd.stage = paths, stage

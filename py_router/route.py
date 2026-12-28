@@ -2179,11 +2179,12 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                 ask()
             return got
 
-        def _mend(bd, won, got):
+        def _mend(bd, won, got, walk=None):
             """What _judge says of bd once the pours its joins cut in two
             hold together again: a pad of each part cut off joined to the
-            main body, like any open pad. bd is as it was where that does not
-            get it past the pour check."""
+            main body, like any open pad; `walk` (net, pad) joins one that
+            has no way so. bd is as it was where that does not get it past the
+            pour check."""
             snap, pours = bd.snapshot(), bd.pours
             tried = set()
             for _round in range(defaults.SHOVE_MEND_ROUNDS):
@@ -2204,7 +2205,8 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                     pad = min((q for q in bd.pads if q.net == i),
                               key=lambda q: (q.x - x) ** 2 + (q.y - y) ** 2)
                     if _sh.close(bd, i, [pad],
-                                 lambda n: names.get(n, str(n))):
+                                 lambda n: names.get(n, str(n))) \
+                            or walk and walk(i, pad):
                         # Tried again when it is off still: the pour is
                         # another one once the nets moved for it lie anew.
                         done = True
@@ -2459,6 +2461,14 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
             nonlocal closed, state
             _was()
             bd, won, todo, line, turn = _board(avoid), {}, jobs, None, 0
+
+            def _go(i, pad, most):
+                nonlocal steps
+                ok, used, round_ = _sh.walk(
+                    bd, i, [pad], min(steps, most), turn,
+                    lambda n: names.get(n, str(n)))
+                steps -= used
+                return ok, round_
             while todo and steps > 0:
                 left = []
                 for job in todo:
@@ -2472,17 +2482,17 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                         break
                     left.append(job)
                     snap, pours = bd.snapshot(), bd.pours
-                    ok, used = _sh.walk(
-                        bd, i, [pad], min(steps, defaults.SHOVE_WALK_TURN),
-                        turn, lambda n: names.get(n, str(n)))
-                    steps -= used
+                    ok, round_ = _go(i, pad, defaults.SHOVE_WALK_TURN)
                     if not ok:
+                        if round_:       # (nor would other lots help it)
+                            left.pop()
                         continue
                     trial = {**won, job: [i] + bd.moved}
                     _sh.note(bd, job)
                     got = _judge(bd, trial)
                     if got is not None and got[0]:
-                        got = _mend(bd, trial, got)
+                        got = _mend(bd, trial, got, lambda n, p: steps > 0
+                                    and _go(n, p, defaults.SHOVE_WALK_MEND)[0])
                     if got is None:
                         return closed
                     if got[0]:

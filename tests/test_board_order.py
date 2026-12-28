@@ -47,7 +47,8 @@ def _gap_board(r):
 
 
 def _run(tmp, tag, text, r, policy='board', **env):
-    """route.py on the board -> (log, copper, path)"""
+    """route.py on the board -> (log, copper, path); the walk after it has a
+    test of its own (test_2244_shove_walk.py)"""
     src, out = (os.path.join(tmp, f'{tag}{s}.kicad_pcb') for s in ('', '-out'))
     with open(src, 'w', encoding='utf-8') as fh:
         fh.write(text)
@@ -56,7 +57,7 @@ def _run(tmp, tag, text, r, policy='board', **env):
             json.dump(base._project(r), fh)
     e = {k: v for k, v in os.environ.items() if not k.startswith(('KICAD_', 'KRT_')) or k == 'KICAD_CLI'}
     p = subprocess.run([sys.executable, '-X', 'utf8', ROUTE, src, out, '--nets', '*', '--escalation', policy],
-                       env=dict(e, KICAD_STAGE_CLOCK='1', **env), capture_output=True, text=True, encoding='utf-8',
+                       env={**e, 'KICAD_STAGE_CLOCK': '1', 'KICAD_SHOVE_WALK': '0', **env}, capture_output=True, text=True, encoding='utf-8',
                        timeout=600)
     log = p.stdout + p.stderr
     if not os.path.exists(out):

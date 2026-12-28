@@ -14,6 +14,8 @@ Rows:
   4. a joined pad whose board is worse is not kept: the file byte-identical.
   5. the pads take turns and share the steps; a closed one takes none more.
   6. a pad with no way at all: the walk ends, the file byte-identical.
+  7. a pad cut off its pour by the joined one, and with no way back: joined by
+     a walk of its own; without that the join is not kept.
 
     python3 tests/test_2244_shove_walk.py [row ...]
 """
@@ -89,7 +91,7 @@ def row3_off(tmp):
     print('3. switched off, and the default path')
     import shove_escape as sh
     real, calls = sh.walk, []
-    sh.walk = lambda *a, **k: calls.append(a) or (False, 1)
+    sh.walk = lambda *a, **k: calls.append(a) or (False, 1, False)
     kw = dict(text=base._row_board(base.FINE))
     try:
         n, _log, same, _p = _walked(tmp, steps=0, **kw)
@@ -141,7 +143,7 @@ def row5_turns(tmp):
         calls.append((name(net), steps, tag))
         if len(calls) == 2:
             return real(bd, net, pads, steps, tag, name, log)
-        return False, steps
+        return False, steps, False
     sh.walk = walk
     try:
         t = defaults.SHOVE_WALK_TURN
@@ -159,15 +161,45 @@ def row5_turns(tmp):
 
 def row6_no_way(tmp):
     print('6. no way at all')
+    import routing_defaults as defaults
     for tag, r in RULES:
-        n, log, same, _p = _walked(tmp, steps=3, r=r, wall_far=True)
-        check(n == 0 and same and 'ends open after' in log
+        n, log, same, _p = _walked(tmp, steps=50, r=r, wall_far=True)
+        check(n == 0 and same and f'ends open after {defaults.SHOVE_WALK_VISITS} steps' in log
               and not base._left(tmp), f'{tag}: open ({n}, {log[-160:]})')
+
+
+def row7_pour(tmp):
+    print('7. a pour cut by the join, joined again by a walk')
+    import shove_escape as sh
+    real = sh.close, sh.walk
+    asked = []
+
+    def walk(bd, net, pads, steps, tag=0, name=str, log=print):
+        asked.append(name(net))
+        if mend or name(net) != 'GND':
+            return real[1](bd, net, pads, steps, tag, name, log)
+        return False, 1, False
+    sh.close, sh.walk = (lambda *a, **k: False), walk
+    try:
+        for tag, r in RULES:
+            for mend in (True, False):
+                del asked[:]
+                n, log, same, path = _walked(tmp, r=r,
+                                             text=base._board(r, gnd=True))
+                said = f'{tag}, {"" if mend else "not "}mended'
+                check('GND' in asked and n == mend and same != mend
+                      and ('GND worse' in log) != mend,
+                      f'{said}: ({n}, {asked}, {log[-200:]})')
+                got = base._referee(path) if mend else None
+                if got is not None:
+                    check(got == (0, []), f'{said}: kicad-cli DRC {got}')
+    finally:
+        sh.close, sh.walk = real
 
 
 def main():
     rows = [row1_closes, row2_same, row3_off, row4_refused, row5_turns,
-            row6_no_way]
+            row6_no_way, row7_pour]
     want = {int(a) for a in sys.argv[1:] if a.isdigit()}
     for i, row in enumerate(rows, 1):
         if not want or i in want:
