@@ -67,12 +67,11 @@ def _conflict_sweep(pcb_data: PCBData, config: GridRouteConfig,
         from net_queries import KICAD_DRC_EPSILON_MM as tol
     clr_of = (config.obstacle_clearance
               if hasattr(config, 'obstacle_clearance') else lambda n: config.clearance)
-
-    # Under `--escalation board` a verdict on two nets takes what those two need:
-    # clr_of is floored at the widest class routed in the call, and one wide pair
-    # refused every planned route laid at the board's own spacing.
-    from pair_exchange import board_run
-    pair_exact = board_run() and hasattr(config, 'pair_clearance')
+    # THE CLEARANCE OF THE TWO NETS THEMSELVES, as check_drc grades the pair (config.pair_clearance, #1136). A stamp's
+    # (obstacle_clearance) is never less than the widest class routed in the run: read at that, two signals a clearance
+    # apart conflicted wherever a supply of a wider class was routed too, and the run threw out 56 of a board's 60
+    # planned routes as each came to be laid.
+    pair_of = getattr(config, 'pair_clearance', None)
 
     def _pair_clr(a_net, b_net, layer=None):
         # KiCad pairwise max of the two nets' resolutions; #498: a .kicad_dru
@@ -80,9 +79,8 @@ def _conflict_sweep(pcb_data: PCBData, config: GridRouteConfig,
         # via-via, where they meet on every layer).
         # #1491: each net's stamp orders its class/type-scoped rule against
         # the layer rule by file position, as the router stamped it.
-        if pair_exact:
-            return config.pair_clearance(a_net, b_net, layer,
-                                         kind='stack' if layer is None else 'layer')
+        if pair_of is not None:
+            return pair_of(a_net, b_net, layer, kind='stack' if layer is None else 'layer')
         v = max(clr_of(a_net), clr_of(b_net))
         if layer is not None and hasattr(config, 'layer_clearance'):
             return max(config.layer_clearance(layer, v, a_net),
@@ -100,8 +98,9 @@ def _conflict_sweep(pcb_data: PCBData, config: GridRouteConfig,
         # OVER-approximation, because that is the map the copper being
         # restored was routed against. Substituting the exact resolver here
         # would price a restore BELOW what the router stamped for it.
-        if pair_exact:
-            return config.pair_clearance(a_net, b_net, layer, kind='track')
+        # (config.pair_clearance reads that same map.)
+        if pair_of is not None:
+            return pair_of(a_net, b_net, layer, kind='track')
         v = _pair_clr(a_net, b_net, layer)
         if hasattr(config, 'track_obstacle_clearance'):
             v = max(config.track_obstacle_clearance(a_net, v),
