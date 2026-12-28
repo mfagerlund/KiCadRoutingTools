@@ -1894,6 +1894,8 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
     # placing asks it of every route near the one just laid, turn after turn, and next to none of them has changed
     row_of = {id(s): k for k, s in enumerate(starts)}
     spans = np.full((4, len(starts)), -1, dtype=np.int64)         # (least x, y, greatest x, y of each route laid last, in cells)
+    grounds = np.full((4, len(starts)), -1, dtype=np.int64)       # (the same of all it marks: `ground_box`)
+    kin_rows = {}                                                 # (net: (how many taps it had then, their rows))
 
     def ground_box(s):
         """the box, in cells, of everything the route `s` marks on the tables `shared` reads"""
@@ -1961,6 +1963,8 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
             s['ground'] = ground_box(s)
             if id(s) in row_of:
                 spans[:, row_of[id(s)]] = s['box']
+                grounds[:, row_of[id(s)]] = s['ground']
+            s['boxed'] = s['path']
         disturbed(s, s.get('ground', (0, 0, -1, -1)))
         if s.get('room') is not None:
             hold_room(s['room'], sign)
@@ -1997,24 +2001,76 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
             print(f"  PAR CHECK: where the route of {s['name']} stands on another's ground was kept and is not so now")
         return was[3][lanes_too]
 
+    def marks_of(s):
+        """what of the route `s` is looked up on the tables, kept while the route is the same: (its cells, its vias, which of
+        them are the floor's, {via: whether its own tracks have it in reach})"""
+        m = s.get('marks')
+        if m is None or m[0] is not s['path'] or m[1] is not s.get('tiny') or m[2] is not s.get('vat') \
+                or m[3] is not s.get('tn') or m[4] is not s.get('tn_s'):
+            line = np.asarray([u for u in (s['path'] or ())[1:] if u is not None], dtype=np.int64)
+            vat, tiny = s.get('vat', ()), s.get('tiny') or ()
+            V = np.fromiter(vat, dtype=np.int64, count=len(vat))
+            small_ = np.fromiter((i in tiny for i in vat), dtype=bool, count=len(vat))
+            own = np.where(small_, among(V, s['tn_s']), among(V, s['tn'])) if len(V) else small_
+            m = s['marks'] = (s['path'], s.get('tiny'), s.get('vat'), s.get('tn'), s.get('tn_s'),
+                              (line, V, small_, dict(zip(V.tolist(), own.tolist()))), own)
+        return m[5]
+
+    def near_kin(s):
+        """of the `siblings` of `s`, those whose marks may have a cell of its way"""
+        its = kin.get(s['nid']) if s.get('tap') and s['path'] else None
+        if not its or 'box' not in s:
+            return siblings(s) if its else []
+        if s.get('boxed') is not s['path']:
+            return siblings(s)
+        was = kin_rows.get(s['nid'])
+        if was is None or was[0] != len(its):
+            rows_ = [row_of.get(id(t)) for t in its]
+            was = kin_rows[s['nid']] = len(its), None if None in rows_ else np.asarray(rows_, dtype=np.int64)
+        if was[1] is None:
+            return siblings(s)
+        g, b_ = grounds[:, was[1]], s['box']
+        if not ((g[0] <= b_[2]) & (g[2] >= b_[0]) & (g[1] <= b_[3]) & (g[3] >= b_[1])).any():
+            return []
+        return [t for t in siblings(s) if t['ground'][0] <= b_[2] and b_[0] <= t['ground'][2]
+                and t['ground'][1] <= b_[3] and b_[1] <= t['ground'][3]]
+
+    def may_share(some):
+        """of each of the routes `some`, all with a way: False where `shared` has nothing to say of it, read at once"""
+        if soft or not some:
+            return [True] * len(some)
+        ms = [marks_of(s) for s in some]
+        k = np.arange(len(some))
+        got = np.zeros(len(some), dtype=bool)
+        got[np.repeat(k, [len(m[0]) for m in ms])[REACH[np.concatenate([m[0] for m in ms])] >= 2]] = True
+        V, small_ = (np.concatenate([m[j] for m in ms]) for j in (1, 2))
+        own = np.concatenate([s['marks'][6] for s in some])
+        v_ = np.where(small_, VNEAR_S[V], VNEAR[V])
+        t_ = np.where(small_, TNEAR_S[V], TNEAR[V]) - own
+        got[np.repeat(k, [len(m[1]) for m in ms])[(v_ >= 2) | (t_ >= 1)]] = True
+        return got.tolist()
+
     def shared_now(s, lanes_too=True):
         """where the net's route stands on another's ground: its cells within a pitch of another route (the copper
         the net has, apart), and its vias within a via's spacing of another's or with another route's track in reach
         -- and, `lanes_too`, the same of a lane's copper (not its own net's)"""
         mine, tiny = s['mine'], s.get('tiny') or ()
-        its = siblings(s) if s['path'] else ()
-        if (s.get('line') or (None,))[0] is not s['path']:
-            s['line'] = s['path'], np.asarray([u for u in (s['path'] or ())[1:] if u is not None], dtype=np.int64)
-        U = s['line'][1]
-        U = U[REACH[U] >= 2]
-        if len(U) and len(its):
-            U = U[REACH[U] - sum(among(U, t['stamp']) for t in its) >= 2]
+        U, _V, _small, own = marks_of(s)
+        U, near = U[REACH[U] >= 2], None
+        if len(U):
+            near = near_kin(s)
+            if near:
+                U = U[REACH[U] - sum(among(U, t['stamp']) for t in near) >= 2]
         out = [u for u in U.tolist() if u not in mine]
         for i in s.get('vat', ()):
             near_v, near_t, kv_, kt_ = (VNEAR_S, TNEAR_S, 'vstamp_s', 'tn_s') if i in tiny else (VNEAR, TNEAR, 'vstamp', 'tn')
-            of = lambda key: sum(bool(among(np.array([i]), t[key])[0]) for t in its)          # noqa: B023,E731
-            t_ = near_t[i] - bool(among(np.array([i]), s[kt_])[0])
-            if near_v[i] >= 2 and near_v[i] - of(kv_) >= 2 or t_ >= 1 and t_ - of(kt_) >= 1:
+            v_, t_ = near_v[i], near_t[i] - own[i]
+            if v_ < 2 and t_ < 1:
+                continue
+            if near is None:
+                near = near_kin(s)
+            of = lambda key: sum(bool(among(np.array([i]), t[key])[0]) for t in near)          # noqa: B023,E731
+            if v_ >= 2 and v_ - of(kv_) >= 2 or t_ >= 1 and t_ - of(kt_) >= 1:
                 out.append(('v', i))
         if soft and lanes_too and s['path']:
             mine_l = lane_of.get(s['nid']) or {}
@@ -2258,14 +2314,15 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
         b, m, tiny = s['box'], kw + kv, s.get('tiny') or ()
         cells = np.asarray([u for u in on if not isinstance(u, tuple)], dtype=np.int64)
         at, at_s = (np.asarray([u[1] for u in on if isinstance(u, tuple) and (u[1] in tiny) == k_], dtype=np.int64) for k_ in (False, True))
+        near = np.flatnonzero((spans[0] <= b[2] + m) & (spans[2] >= b[0] - m) & (spans[1] <= b[3] + m) & (spans[3] >= b[1] - m))
+        near = [o for o in (starts[k] for k in near.tolist()) if o is not s and o['nid'] != s['nid'] and o['path']]
         out = []
-        for o in starts:
-            if o is s or o['nid'] == s['nid'] or not o['path'] or o['box'][0] > b[2] + m or b[0] > o['box'][2] + m \
-                    or o['box'][1] > b[3] + m or b[1] > o['box'][3] + m:
-                continue
-            if among(cells, o['stamp']).any() or any(among(at, o[k_]).any() for k_ in ('vstamp', 'tn')) \
-                    or any(among(at_s, o[k_]).any() for k_ in ('vstamp_s', 'tn_s')) or shared(o):
+        for o, may in zip(near, may_share(near)):
+            if len(cells) and among(cells, o['stamp']).any() or len(at) and any(among(at, o[k_]).any() for k_ in ('vstamp', 'tn')) \
+                    or len(at_s) and any(among(at_s, o[k_]).any() for k_ in ('vstamp_s', 'tn_s')) or may and shared(o):
                 out.append(o)
+            elif env_knobs.PAR_CHECK and not may and shared_now(o):
+                print(f"  PAR CHECK: the route of {o['name']} was read to stand clear and does not")
         return out
 
     def take_up(o):
