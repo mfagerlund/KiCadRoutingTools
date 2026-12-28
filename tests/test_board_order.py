@@ -103,6 +103,7 @@ def row1_switch(tmp):
             env_knobs.ORDER_NAMED = frozenset()
             many = px.PLAN_BATCH_NETS
             check((px.plan_batch(many - 1), px.plan_batch(many)) == (0, B['PLAN_BATCH']), 'batches for a plan of many nets only')
+            check((px.plan_batch(many - 1, 'PLACE_BATCH'), px.plan_batch(many, 'PLACE_BATCH')) == (0, B['PLACE_BATCH']), '   ...and for its placing')
             env_knobs.ORDER_NAMED = frozenset({'PLAN_BATCH'})
             check(px.plan_batch(2) == plain['PLAN_BATCH'], '   ...but as KICAD_PLAN_BATCH says where it is named')
             env_knobs.BOARD_ORDER = False

@@ -552,13 +552,98 @@ def row11_fine_row(tmp):
             check(got == (0, []), f'{tag}: kicad-cli DRC (open, errors) {got}')
 
 
+ART = """\
+  (gr_rect (start 17 13) (end 23 17) (stroke (width 0.1) (type solid))
+    (fill yes) (layer "F.Mask") (uuid "synth-art"))
+"""
+
+
+def row12_opening(tmp):
+    print('12. two nets on one drawn mask opening')
+    import kicad_oracle as ko
+    import route
+    import shove_escape as sh
+    from kicad_parser import parse_kicad_pcb
+    cli = ko.find_kicad_cli(warn=False)
+    if not cli:
+        print('SKIP: no kicad-cli')
+        return
+    for tag, r in (('fine', base.FINE), ('coarse', base.COARSE)):
+        b = RoutingBoard(w=40, h=30)
+        for x, n in ((18.2, 'A'), (21.8, 'B'), (30.0, 'C')):
+            b.pad(f'U{n}1', x, 5.0, n)
+            b.pad(f'U{n}2', x, 25.0, n)
+            b.seg(x, 5.0, x, 25.0, n, w=r['track'])
+        path = os.path.join(tmp, tag + '.kicad_pcb')
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.write(b.text().replace('  (gr_rect', ART + '  (gr_rect', 1))
+        with open(path[:-4] + '_pro', 'w', encoding='utf-8') as fh:
+            json.dump(base._project(r), fh)
+        found, nets, _o, where = route._shove_kicad_drc(path, path, cli)
+        keys = [k for k in found if k[0] == 'solder_mask_bridge']
+        check(len(keys) == 1 and len(keys[0]) == 2
+              and {w[0] for w in where[keys[0]]} == {None}
+              and nets[keys[0]] <= {'A', 'B'},
+              f'{tag}: one finding, the opening\'s own: {keys}')
+        if len(keys) != 1:
+            continue
+        with contextlib.redirect_stdout(io.StringIO()):
+            pcb = parse_kicad_pcb(path)
+        new = [sh.Seg(s.net_id, s.start_x, s.start_y, s.end_x, s.end_y,
+                      s.width, 0) for s in pcb.segments]
+        at = route._shove_on_openings(pcb, new)
+        got = sorted(pcb.nets[o.net].name for o in at)
+        check(got == ['A', 'B'],
+              f'{tag}: both nets on it are at fault, whichever is named: {got}')
+
+
+def row13_artwork(tmp):
+    print('13. off the mask artwork')
+    import route
+    import shove_escape as sh
+    real, board, stage = sh.changes, base._board, route._shove_escape_stage
+    bds = []
+
+    def spy(bd):
+        bds.append(bd)
+        return real(bd)
+    sh.changes = spy
+    base._board = lambda *a: board(*a).replace('  (gr_rect',
+                                               ART + '  (gr_rect', 1)
+    try:
+        for keep in (True, False):
+            def opted(*a, _keep=keep, **k):
+                k['run_pcb'].board_info.mask_keepouts = _keep
+                return stage(*a, **k)
+            route._shove_escape_stage = opted
+            for tag, r, dru in (('fine', base.FINE, None),
+                                ('coarse', base.COARSE, base.DRU)):
+                n, _log, same, path = base._stage(tmp, r=r, dru=dru)
+                tag = f'{tag}, {"on" if keep else "--no-mask-keepouts"}'
+                check(n == 1 and not same, f'{tag}: closed {n}')
+                bd = bds[-1]
+                net = next(i for i, p in bd.pcb.nets.items() if p.name == 'A')
+                hit = [bool(bd.conflicts(sh.Seg(net, 18.0, 15.0, 22.0, 15.0,
+                                                2 * r['track'], l)))
+                       for l in (0, 1)]
+                check(hit == [keep, False],
+                      f'{tag}: a track on it refused, on F.Cu / B.Cu: {hit}')
+                got = base._referee(path)
+                if keep and got is not None:
+                    check(got == (0, []),
+                          f'{tag}: kicad-cli DRC (open, errors) {got}')
+    finally:
+        sh.changes, base._board = real, board
+        route._shove_escape_stage = stage
+
+
 def main():
     # the stand-ins for the DRCs note what they are asked: in this process
     import env_knobs
     env_knobs.CORES = 1
     rows = (row1_corner, row2_weld, row3_tolerance, row4_round_it, row5_mixed,
             row6_near, row7_hole, row8_joint, row9_masked,
-            row10_old_items, row11_fine_row)
+            row10_old_items, row11_fine_row, row12_opening, row13_artwork)
     for n, row in enumerate(rows, 1):
         if not sys.argv[1:] or str(n) in sys.argv[1:]:
             base._in_tmp(row)

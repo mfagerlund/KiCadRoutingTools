@@ -1569,12 +1569,27 @@ def _shove_kicad_drc(path, project_from, cli):
 
     found, nets, opens, where = Counter(), {}, Counter(), {}
     for v in rep.get('violations', ()):
+        items = v.get('items', ())
+        bare = [i for i in items if not _NET_RE.search(i.get('description',
+                                                             ''))]
+        if v.get('type') == 'solder_mask_bridge' and 0 < len(bare) < len(items):
+            # A mask opening drawn as artwork, an item without a net, lets
+            # the first net on it pass and reports each further one. Which
+            # one is first is a race of KiCad's threads: the finding is the
+            # opening's, and so is the place ((None, x, y)).
+            key = (v['type'],) + tuple(sorted(str(i.get('uuid'))
+                                              for i in bare))
+            found[key] += 1
+            nets.setdefault(key, set()).update(_nets(v))
+            where[key] = [(None, i['pos']['x'], i['pos']['y'])
+                          for i in bare if i.get('pos')]
+            continue
         key = (v.get('type'),) + tuple(sorted(
-            str(i.get('uuid')) for i in v.get('items', ())))
+            str(i.get('uuid')) for i in items))
         found[key] += 1
         nets[key] = _nets(v)
         where[key] = [(m.group(1), i['pos']['x'], i['pos']['y'])
-                      for i in v.get('items', ()) if i.get('pos')
+                      for i in items if i.get('pos')
                       for m in [_NET_RE.search(i.get('description', ''))] if m]
     for u in rep.get('unconnected_items', ()):
         opens.update(_nets(u))
@@ -1585,6 +1600,28 @@ def _shove_kicad_drc(path, project_from, cli):
 _PAIR_FINDINGS = frozenset((
     'clearance', 'hole_clearance', 'hole_to_hole', 'copper_edge_clearance',
     'shorting_items', 'tracks_crossing'))
+
+
+def _shove_on_openings(pcb, new):
+    """Those of the `new` pieces (Seg / Via of shove_escape) that lie on the
+    board's mask artwork. KiCad names one net of a bridge there and says
+    nothing of the others, so all of them are at fault."""
+    import shove_escape as _sh
+    from mask_artwork import board_mask_artwork
+    from shapely.geometry import LineString, Point, Polygon
+    names = pcb.board_info.copper_layers
+    areas = [(Polygon(k['polygon'], k['holes']).buffer(0), k['layers'])
+             for k in board_mask_artwork(pcb)]
+    at = []
+    for o in new:
+        if isinstance(o, _sh.Via):
+            g, r, on = Point(o.x, o.y), o.size / 2, set(names)
+        else:
+            g, r = LineString([(o.x1, o.y1), (o.x2, o.y2)]), o.w / 2
+            on = {names[o.layer]}
+        if any(on & ls and a.distance(g) <= r for a, ls in areas):
+            at.append(o)
+    return at
 
 
 def _shove_old_items(path, pcb_after, gone_s, gone_v):
@@ -1653,6 +1690,16 @@ def _stage_clock(what):
               f"{what}", flush=True)
 
 
+def _file_digest(path):
+    """The sha256 of a file, None where it cannot be read."""
+    import hashlib
+    try:
+        with open(path, 'rb') as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
 def _shove_first_stage(output_file, config, project_from=None, run_pcb=None):
     """The negotiating lap of _shove_escape_stage on its own, for a board the
     reconciliation has not seen yet: what it joins, no lap has to. The same
@@ -1679,7 +1726,7 @@ def _shove_first_stage(output_file, config, project_from=None, run_pcb=None):
 
 
 def _shove_escape_stage(output_file, config, project_from=None,
-                        run_pcb=None):
+                        run_pcb=None, negotiated=None):
     """Join the pads still open on the routed board `output_file` by moving
     other nets' tracks (_shove_lap). Where that leaves pads open, once more
     from the board as it was, the pads left open first and the moved nets
@@ -1688,7 +1735,9 @@ def _shove_escape_stage(output_file, config, project_from=None,
     longer, so it runs only then, and its board is taken only when fewer pads
     are open on it. Returns the ids of the nets closed. --escalation board
     only (#2244); KICAD_SHOVE_ESCAPE=0 disables it, KICAD_SHOVE_AGAIN_JOINS=0
-    the second lap."""
+    the second lap. `negotiated`: _file_digest of the board the negotiating
+    lap of _shove_first_stage handed on; that very board gets no second
+    one."""
     import glob as _glob
     import uuid as _uuid
     import pair_exchange as _px
@@ -1699,6 +1748,10 @@ def _shove_escape_stage(output_file, config, project_from=None,
     joins, tries = (d if k < 0 else k for k, d in (
         (env_knobs.SHOVE_AGAIN_JOINS, defaults.SHOVE_AGAIN_JOINS),
         (env_knobs.SHOVE_AGAIN_TRIES, defaults.SHOVE_AGAIN_TRIES)))
+    if negotiated and negotiated == _file_digest(output_file):
+        joins = 0
+        print("\n  Shove escape: one lap, this board has had the "
+              "negotiating one")
     was = (output_file[:-len('.kicad_pcb')]
            + f'.shove-{_uuid.uuid4().hex}.kicad_pcb')
     closed, first, second = [], {}, {}
@@ -1809,6 +1862,8 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
         refill = _ahead(lambda: _kef.refill_for_another(
             path, project_from=project_from))
         pcb = parse_kicad_pcb(path)
+        if run_pcb is not None:             # (--no-mask-keepouts)
+            pcb.board_info.mask_keepouts = run_pcb.board_info.mask_keepouts
         if parsed is not None:
             parsed(pcb)
         pour = {z.net_id for z in pour_zones(pcb.zones)}
@@ -2072,13 +2127,16 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                                     for px, py in (
                                         [(o.x, o.y)] if isinstance(o, _sh.Via)
                                         else [(o.x1, o.y1), (o.x2, o.y2)]))]
-                    off += at
                     ids = {i for i, nm in names.items()
                            if nm in kafter[1][key]}
+                    if any(w[0] is None for w in kafter[3].get(key, ())):
+                        at = _shove_on_openings(pcb_a, new_s + new_v)
+                        ids = {o.net for o in at} or ids
+                    off += at
                     for o in at or [None]:
                         blame |= _of(ids, [o] if o else [])
                     why.append(f"KiCad: {n} new {key[0]} "
-                               f"{sorted(kafter[1][key])}")
+                               f"{sorted(names[i] for i in ids)}")
                 won_n = {names.get(j[0]) for j in won}
                 for nm in set(kafter[2]) | won_n:
                     was = kbefore_[2][nm]
@@ -11059,7 +11117,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # The shove before the laps (KICAD_SHOVE_FIRST, --escalation board). Before
     # the snapshot, so the end-of-run pour prune spares what it lays.
     _stage_clock('finalize done')
-    _first_ids = set()
+    _first_ids, _negotiated = set(), None
     if (_order('SHOVE_FIRST') and final_reconcile and output_file
             and not return_results and not skip_routing and not _ckpt_stop
             and not quick):
@@ -11088,6 +11146,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 pcb_data.nets[_z.net_id].name
                 for _z in pour_zones(pcb_data.zones)
                 if _z.net_id in pcb_data.nets}
+        _negotiated = _file_digest(output_file)
         _stage_clock('shove first done')
     _fin_snapshot('after')
 
@@ -11865,7 +11924,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         if _pxs2244.opt_in():
             _nsh = set(_shove_escape_stage(output_file, config,
                                            project_from=input_file,
-                                           run_pcb=pcb_data))
+                                           run_pcb=pcb_data,
+                                           negotiated=_negotiated))
             _was = min(failed, _shove_settle(
                 _nsh, [(failed_single, failed_single_ids),
                        (open_single, open_single_ids)], failed_multipoint))

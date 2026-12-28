@@ -35,6 +35,7 @@ import rust_alloc  # noqa: F401  (before grid_router loads, #419)
 from grid_router import (ShovePolys, shove_groups, shove_search, shove_stamp,
                          shove_pt_seg as _pt_seg, shove_seg_seg as _seg_seg)
 import par
+from mask_artwork import routing_keepouts
 from net_keepouts import derive_mating_keepouts
 
 EPS = 1e-4                 # mm, slack of every exact comparison (KiCad: 1 nm)
@@ -255,6 +256,30 @@ def _polys(polys):
     return ShovePolys([[(float(x), float(y)) for x, y in p] for p in polys])
 
 
+def _unholed(ring, holes):
+    """The area `ring` less its `holes`, as rings without holes: cut through a
+    hole's middle until none is left. The parts meet, so none lets copper by
+    between them."""
+    holes = [h for h in holes or () if len(h) >= 3]
+    if not holes:
+        return [ring]
+    from shapely.geometry import Polygon, box
+    todo, out = [Polygon(ring, holes).buffer(0)], []
+    while todo:
+        g = todo.pop()
+        if g.geom_type != 'Polygon':
+            todo += list(getattr(g, 'geoms', ()))
+        elif g.interiors:
+            x0, y0, x1, y1 = g.bounds
+            a, _, b, _ = g.interiors[0].bounds
+            m = (a + b) / 2
+            todo += [g.intersection(box(x0 - 1, y0 - 1, m, y1 + 1)),
+                     g.intersection(box(m, y0 - 1, x1 + 1, y1 + 1))]
+        elif not g.is_empty:
+            out.append(list(g.exterior.coords)[:-1])
+    return out
+
+
 class Board:
     """The routed copper as a list that can be cut, added to and rolled back,
     with the fixed items of the board it lies on."""
@@ -351,9 +376,14 @@ class Board:
                       for r in rings + self.cutouts
                       + list(info.board_edge_contours or [])
                       for i in range(len(r))]
-        self.keepouts = [k for k in (info.keepouts or [])
+        # Rule areas and mask artwork, as every other step keeps off them. A
+        # logo's opening bares the copper under it, and with two nets there
+        # KiCad names one of them, now this one and now that.
+        self.keepouts = [dict(k, polygon=part, holes=[])
+                         for k in routing_keepouts(pcb)
                          if not (k.get('tracks_allowed', True)
-                                 and k.get('vias_allowed', True))]
+                                 and k.get('vias_allowed', True))
+                         for part in _unholed(k['polygon'], k.get('holes'))]
         # The contact fingers and finger strips of an edge connector: no rule
         # area of the file, but the router's DRC grades them (#1116, #2022).
         # A finger's exit and via place are preferences, graded by nothing.
@@ -559,7 +589,8 @@ class Board:
             if not any(self.layers[l] in k['layers'] for l in layers) \
                     or not self.binds(k, item.net):
                 continue
-            if self.ring(k['polygon'])[2].seg(s) - hw < -EPS:
+            if self.ring(k['polygon'])[2].seg(s) - hw \
+                    < k.get('clearance', 0.0) - EPS:
                 out.append(None)
         return out
 
@@ -843,16 +874,18 @@ def _fixed_map(bd, net, win, hws, vr, dr, S):
         if not bd.binds(k, net):
             continue
         _, b, cu = bd.ring(k['polygon'])
-        sl = win.slab(b[0] - vr, b[1] - vr, b[2] + vr, b[3] + vr)
+        c = k.get('clearance', 0.0)
+        m = c + max(vr, hw)
+        sl = win.slab(b[0] - m, b[1] - m, b[2] + m, b[3] + m)
         if sl is None:
             continue
         d = win.dist_polys(sl, cu)
         on = [l for l in range(nl) if bd.layers[l] in k['layers']]
         if not k.get('tracks_allowed', True):
             for l in on:
-                T[l][sl][d < hws[l]] = True
+                T[l][sl][d < c + hws[l]] = True
         if on and not k.get('vias_allowed', True):
-            V[sl][d < vr] = True
+            V[sl][d < c + vr] = True
     while len(bd.fixed_maps) >= FIXED_MAPS:
         del bd.fixed_maps[next(iter(bd.fixed_maps))]
     bd.fixed_maps[key] = T, V

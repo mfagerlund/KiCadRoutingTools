@@ -8,6 +8,7 @@ Rows:
      ones; kicad-cli's DRC under the board's own project is clean; no file
      stays behind.
   3. the late stage after it finds nothing left and leaves the board alone.
+  4. the late stage negotiates only on a board the first one did not hand on.
 
     python3 tests/test_shove_first.py [row ...]
 """
@@ -75,9 +76,39 @@ def row3_late_after(tmp):
         check(n == 1 and seen == [([], True)], f'{tag}: nothing left ({seen})')
 
 
+def row4_one_lap(tmp):
+    print('4. no second negotiating lap on the same board')
+    import env_knobs
+    import route
+    path = os.path.join(tmp, 'x.kicad_pcb')
+    real, laps = route._shove_lap, []
+
+    def lap(_out, _cfg, _from=None, _run=None, again=(0, 0), about=None):
+        laps.append(bool(again and again[0]))
+        about.update(open=1, held=0, order=[])
+        return []
+    env_knobs.SHOVE_AGAIN_JOINS = -1
+    route._shove_lap = lap
+    try:
+        for tag, then, want in (('the same board', 'one', [False]),
+                                ('changed since', 'two', [False, True])):
+            with open(path, 'w', encoding='utf-8') as fh:
+                fh.write('one')
+            had = route._file_digest(path)
+            with open(path, 'w', encoding='utf-8') as fh:
+                fh.write(then)
+            del laps[:]
+            base.px.opt_in_reset('board')
+            route._shove_escape_stage(path, None, negotiated=had)
+            check(laps == want, f'{tag}: laps (negotiating?) {laps}')
+    finally:
+        route._shove_lap = real
+
+
 def main():
     want = {int(a) for a in sys.argv[1:] if a.isdigit()}
-    for i, row in enumerate((row1_off, row2_joins, row3_late_after), 1):
+    for i, row in enumerate((row1_off, row2_joins, row3_late_after,
+                             row4_one_lap), 1):
         if not want or i in want:
             base._in_tmp(row)
     print(f'\n{len(base.FAILS)} failure(s)')
