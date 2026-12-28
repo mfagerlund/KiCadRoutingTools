@@ -1629,7 +1629,8 @@ def _walk_try(bd, state, seed, pen):
     return -1, 'closed', n, widths
 
 
-def walk(bd: Board, net, pads, steps, tag=0, name=str, log=print):
+def walk(bd: Board, net, pads, steps, tag=0, name=str, log=print,
+         most=None):
     """Close the open connection of `net` at `pads` where `close` finds no
     way. Each step makes a batch of tries from the same board, each with other
     prices and another order of the nets that wait. A try ends as `close`'s
@@ -1644,13 +1645,16 @@ def walk(bd: Board, net, pads, steps, tag=0, name=str, log=print):
     they run side by side. A step after the first makes no more tries than
     there are nets its tries have cut. The walk ends early when it has stood
     SHOVE_WALK_VISITS times on each net its tries have cut: it only goes round,
-    as on a board of few nets.
-    Returns (closed, steps taken, True when it ended so)."""
+    as on a board of few nets. It ends too after the step in which its tries
+    have made `most` joins: a step costs as many searches as its tries make
+    joins, a hundredfold more where many nets have to move than where few do.
+    Returns (closed, steps taken, True when it only went round, joins made)."""
     start = bd.snapshot()
     paths, parts = bd.paths, bd.parts
     state = dict(target=(net, pads), open=(net, None), moved=[], first={},
                  widths={})
     pen, done, ends, met = Counter(), False, Counter(), {net}
+    made = 0
 
     def _one(seed):
         """(score, why, joins, searches, nets cut) of a try; the board as it
@@ -1679,16 +1683,18 @@ def walk(bd: Board, net, pads, steps, tag=0, name=str, log=print):
                 seed = f'{net}/{tag}/{step}/{k}'
                 got.append((_one(seed), seed))
             ends.update(g[1] for g, _s in got)
+            made += sum(g[2] for g, _s in got)
             met.update(v for g, _s in got for v in g[4])
             some = [(g[0], k) for k, (g, _s) in enumerate(got)
                     if g[0] is not None]
             stood = state['open'][0]
             if not some:
                 pen[stood] += 1
-                if _round():
+                if _round() or most is not None and made >= most:
                     break
                 continue
             (_score, _why, n, bd.paths, _cut_nets), seed = got[min(some)[1]]
+            # (its searches are answered from memory: not counted again)
             score, _why, n, best = _walk_try(bd, state, seed, pen)
             pen[stood] += 1
             bd.paths = paths
@@ -1699,18 +1705,18 @@ def walk(bd: Board, net, pads, steps, tag=0, name=str, log=print):
                     f"{', '.join(p.ref for p in pads)}, moving "
                     f"{', '.join(name(v) for v in bd.moved) or 'nothing'} "
                     f"(walk, step {step + 1})")
-                return True, step + 1, False
+                return True, step + 1, False, made
             state, snap = best
             bd.restore(snap)
             log(f"    shove walk {step + 1}: {name(stood)} -> "
                 f"{name(state['open'][0])}, {len(state['moved'])} moved")
-            if _round():
+            if _round() or most is not None and made >= most:
                 break
         log(f"  Shove escape: {name(net)} at "
             f"{', '.join(p.ref for p in pads)}: the walk ends open after "
-            f"{step + 1} steps ("
+            f"{step + 1} steps, {made} joins ("
             + ', '.join(f'{v} {k}' for k, v in sorted(ends.items())) + ')')
-        return False, step + 1, _round()
+        return False, step + 1, _round(), made
     finally:
         bd.base, bd.cuts, bd.lanes, bd.parts = None, None, [], parts
         bd.paths = paths

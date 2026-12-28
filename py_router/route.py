@@ -2269,9 +2269,11 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
             kept on its own. The pads take turns of a few steps, each turn
             from the board as it then is with lots of its own, until all are
             joined or `steps` are spent: a walk that finds a way finds it
-            soon, and what another pad's moved may open one. A pad whose
-            joins the checks refuse is left open after a few, and at once
-            when the join moved nothing: other lots find that way again.
+            soon, and what another pad's moved may open one. The joins the
+            tries make are bounded too, of a turn and of them all, each pad
+            still to come in the round keeping its share of what is left. A
+            pad whose joins the checks refuse is left open after a few, and at
+            once when the join moved nothing: other lots find that way again.
 
             LAST OF ALL a pad refused for nothing but the mask opening of
             another net's pad is joined through it: the opening is no copper,
@@ -2282,29 +2284,31 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
             through = {}
             _was()
             bd, won, todo, line, turn = _board(avoid), {}, jobs, None, 0
-            refused = Counter()
+            refused, joins = Counter(), defaults.SHOVE_WALK_JOINS_ALL
 
-            def _go(i, pad, most):
-                nonlocal steps
-                ok, used, round_ = _sh.walk(
+            def _go(i, pad, most, share=1):
+                nonlocal steps, joins
+                ok, used, round_, made = _sh.walk(
                     bd, i, [pad], min(steps, most), turn,
-                    lambda n: names.get(n, str(n)))
-                steps -= used
+                    lambda n: names.get(n, str(n)),
+                    most=min(defaults.SHOVE_WALK_JOINS_TURN, joins // share))
+                steps, joins = steps - used, joins - made
                 return ok, round_
-            while todo and steps > 0:
+            while todo and steps > 0 and joins > 0:
                 left = []
-                for job in todo:
+                for at, job in enumerate(todo):
                     i, x, y = job
                     pad = min((q for q in bd.pads if q.net == i),
                               default=None,
                               key=lambda q: (q.x - x) ** 2 + (q.y - y) ** 2)
                     if pad is None or _sh._joined(bd, i, [pad]):
                         continue
-                    if steps <= 0:
+                    if steps <= 0 or joins <= 0:
                         break
                     left.append(job)
                     snap, pours = bd.snapshot(), bd.pours
-                    ok, round_ = _go(i, pad, defaults.SHOVE_WALK_TURN)
+                    ok, round_ = _go(i, pad, defaults.SHOVE_WALK_TURN,
+                                     len(todo) - at)
                     if not ok:
                         if round_:       # (nor would other lots help it)
                             left.pop()
@@ -2313,8 +2317,9 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                     _sh.note(bd, job)
                     got = _judge(bd, trial)
                     if got is not None and got[0]:
-                        got = _mend(bd, trial, got, lambda n, p: steps > 0
-                                    and _go(n, p, defaults.SHOVE_WALK_MEND)[0])
+                        got = _mend(
+                            bd, trial, got, lambda n, p: min(steps, joins) > 0
+                            and _go(n, p, defaults.SHOVE_WALK_MEND)[0])
                     if got is None:
                         return closed
                     if got[0]:
@@ -2342,6 +2347,7 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                     continue
                 snap, pours, steps = bd.snapshot(), bd.pours, max(
                     steps, defaults.SHOVE_WALK_TURN)
+                joins = max(joins, defaults.SHOVE_WALK_JOINS_TURN)
                 if not (_sh.close(bd, i, [pad], lambda n: names.get(n, str(n)))
                         or _go(i, pad, defaults.SHOVE_WALK_TURN)[0]):
                     bd.restore(snap)
@@ -2364,6 +2370,8 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                 closed, state, line, won = got[3], 'as kept', got[4], trial
             print(f"  Shove escape: the walk "
                   + (f"kept -- {line}" if line else "joined none")
+                  + (f", ended by its {defaults.SHOVE_WALK_JOINS_ALL} joins"
+                     if joins <= 0 else '')
                   + f", {_time.time() - t0:.1f} s")
             return closed
 

@@ -16,6 +16,8 @@ Rows:
   6. a pad with no way at all: the walk ends, the file byte-identical.
   7. a pad cut off its pour by the joined one, and with no way back: joined by
      a walk of its own; without that the join is not kept.
+  8. the walk ends by the joins its tries made, a count: the same end on every
+     run, the file byte-identical; a pad joined within them is joined as ever.
 
     python3 tests/test_2244_shove_walk.py [row ...]
 """
@@ -123,11 +125,11 @@ def row5_turns(tmp):
     import shove_escape as sh
     real, calls = sh.walk, []
 
-    def walk(bd, net, pads, steps, tag=0, name=str, log=print):
+    def walk(bd, net, pads, steps, tag=0, name=str, log=print, most=None):
         calls.append((name(net), steps, tag))
         if len(calls) == 2:
-            return real(bd, net, pads, steps, tag, name, log)
-        return False, steps, False
+            return real(bd, net, pads, steps, tag, name, log, most)
+        return False, steps, False, 0
     sh.walk = walk
     try:
         t = defaults.SHOVE_WALK_TURN
@@ -158,11 +160,11 @@ def row7_pour(tmp):
     real = sh.close, sh.walk
     asked = []
 
-    def walk(bd, net, pads, steps, tag=0, name=str, log=print):
+    def walk(bd, net, pads, steps, tag=0, name=str, log=print, most=None):
         asked.append(name(net))
         if mend or name(net) != 'GND':
-            return real[1](bd, net, pads, steps, tag, name, log)
-        return False, 1, False
+            return real[1](bd, net, pads, steps, tag, name, log, most)
+        return False, 1, False, 0
     sh.close, sh.walk = (lambda *a, **k: False), walk
     try:
         for tag, r in RULES:
@@ -181,9 +183,38 @@ def row7_pour(tmp):
         sh.close, sh.walk = real
 
 
+def row8_joins(tmp):
+    print('8. bounded by the joins made')
+    import routing_defaults as defaults
+    was = defaults.SHOVE_WALK_JOINS_ALL
+    try:
+        for tag, r in RULES:
+            logs = []
+            defaults.SHOVE_WALK_JOINS_ALL = 1
+            for _turn in range(2):
+                n, log, same, _p = _walked(tmp, steps=50, r=r, wall_far=True)
+                logs.append([re.sub(r'[0-9.]+ s\b', '', x) for x in
+                             log.splitlines() if 'Shove escape: ' in x])
+                check(n == 0 and same and 'ends open after 1 steps' in log
+                      and 'ended by its 1 joins' in log and not base._left(tmp),
+                      f'{tag}: ended by the joins ({n}, {log[-200:]})')
+            check(logs[0] == logs[1], f'{tag}: one log')
+            got = []
+            for most in (was, 10 ** 9):
+                defaults.SHOVE_WALK_JOINS_ALL = most
+                own = os.path.join(tmp, f'{tag}{most}')
+                os.mkdir(own)
+                n, _log, _same, path = _walked(own, r=r, text=base._row_board(r))
+                got.append((n, base._geometry(path)))
+            check(got[0][0] == 1 and got[0] == got[1],
+                  f'{tag}: joined as without a bound')
+    finally:
+        defaults.SHOVE_WALK_JOINS_ALL = was
+
+
 def main():
     rows = [row1_closes, row2_same, row3_off, row4_refused, row5_turns,
-            row6_no_way, row7_pour]
+            row6_no_way, row7_pour, row8_joins]
     want = {int(a) for a in sys.argv[1:] if a.isdigit()}
     for i, row in enumerate(rows, 1):
         if not want or i in want:
