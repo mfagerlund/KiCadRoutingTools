@@ -1969,6 +1969,17 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
     grounds = np.full((4, len(starts)), -1, dtype=np.int64)       # (the same of all it marks: `ground_box`)
     kin_rows = {}                                                 # (net: (how many taps it had then, their rows))
 
+    def enter(more):
+        """the routes `more`, begun after the first pass (a pour's islands), among `starts`, each with its row in the tables above:
+        without one a route laid beside it was not told that it stands on its ground"""
+        nonlocal spans, grounds
+        row_of.update((id(s), len(starts) + k) for k, s in enumerate(more))
+        starts.extend(more)
+        nowhere = (-1, -1, -1, -1)
+        spans, grounds = (np.hstack([a, np.asarray([s.get(key, nowhere) for s in more], dtype=np.int64).reshape(-1, 4).T])
+                          for a, key in ((spans, 'box'), (grounds, 'ground')))
+        kin_rows.clear()
+
     def ground_box(s):
         """the box, in cells, of everything the route `s` marks on the tables `shared` reads"""
         at = [a for on in {id(on): on for on in s['on']}.values() for a in on.values() if len(a)]
@@ -2941,7 +2952,7 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
                 stamp(s, -1)
             rep['taps']['late'] = [s['name'] for s in new + laid] + [s['name'] for s, _zl in again]
             break
-        starts.extend(laid)
+        enter(laid)
         rep['taps']['asked'] += len(laid)
         rep['taps']['cut'] += [s['name'] for s in laid]
         rep['taps']['passes'].append((n_isl, [s['name'] for s in new + laid], [s['name'] for s, _zl in again]))
@@ -2960,7 +2971,7 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
             ready(s)
             s['again'] = s.get('again', 0) + 1
             rep['taps']['again'] = rep['taps'].get('again', 0) + 1
-        starts.extend(new)
+        enter(new)
         rep['taps']['asked'] += len(new)
         rep['taps']['cut'] += [s['name'] for s in new]
         if in_turn[0]:
