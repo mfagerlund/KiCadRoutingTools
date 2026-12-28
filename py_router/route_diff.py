@@ -948,6 +948,10 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
         pcb_data = parse_kicad_pcb(input_file, keepout_layer=keepout_layer)
     else:
         print("Using provided PCB data...")
+    # (a board read before this run's --escalation was set, as the plugin does: what a mask opening keeps off goes by it)
+    import mask_openings
+    mask_openings.set_reach(pcb_data.footprints, pcb_data.board_info)
+    pcb_data.__dict__.pop('_foreign_pad_arr_cache', None)
     # #1279: the board's `sense:<REF>.<PAD>` groups -- protected, or why not.
     from sense_branch import report as _sense_report
     _sense_report(pcb_data)

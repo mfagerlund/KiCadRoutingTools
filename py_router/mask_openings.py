@@ -40,6 +40,7 @@ def kicad_search(footprints, board_info) -> float:
     from paste_apertures import resolve_mask_margin
     widest = max((resolve_mask_margin(p, fp, board_info) for fp in footprints.values() for p in fp.pads
                   if any(n.endswith(('.Mask', '.Cu')) for n in p.layers or ())), default=0.0)
+    widest = max(widest, getattr(board_info, 'pad_to_mask_clearance', 0.0) or 0.0)   # (what a track expands by)
     return max(2 * max(widest, 0.0) + (getattr(board_info, 'mask_web_width', 0.0) or 0.0),
                getattr(board_info, 'mask_to_copper_clearance', 0.0) or 0.0, getattr(board_info, 'silk_clearance', 0.0) or 0.0)
 
