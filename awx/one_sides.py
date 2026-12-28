@@ -15,6 +15,7 @@ import eight_ways
 import lane_ways
 import lattice_array as RE
 import lattice_ends as FL
+import one_layer
 import one_matched
 import one_search as OS
 import pad_agents as PA
@@ -40,7 +41,7 @@ def read_array(R, layers):
     I, J = np.meshgrid(np.arange(ni), np.arange(nj), indexing='ij')
     dp = np.minimum(np.minimum(I, ni - 1 - I), np.minimum(J, nj - 1 - J))
     inner = dp > 0
-    go = np.full((4, len(lay), ni, nj), OS.SHUT)
+    go, apart = (np.full((4, len(lay), ni, nj), OS.SHUT) for _ in range(2))
     for l, L in enumerate(lay):
         free, cut = lr['free'][L].reshape(ni, nj) != 0, lr['cut'][L].reshape(ni, nj)
         for k, (a, b) in enumerate(OS.WAYS):
@@ -48,11 +49,14 @@ def read_array(R, layers):
             dst = (slice(max(0, a), ni - max(0, -a)), slice(max(0, b), nj - max(0, -b)))
             ok = np.zeros((ni, nj), bool)
             ok[src] = free[dst]
-            ok &= inner & ((cut >> FL.DIR8.index((a, b))) & 1 == 0)
+            ok &= (cut >> FL.DIR8.index((a, b))) & 1 == 0
             # (a step round the ring outside the pads costs the ring's more: a lane leaves straight out)
             along = np.zeros((ni, nj), bool)
             along[src] = (dp[dst] == dp[src]) & (dp[src] <= 2 * m - 1)
-            go[k, l] = np.where(ok, R.step + dear.get(L, 0.0) / m + ring * along, OS.SHUT)
+            step = R.step + dear.get(L, 0.0) / m + ring * along
+            # (no lane runs along the outermost line, its way out; a leg of a pair may, until it stands beside the other: what lies
+            # between the two at the last pads may leave them no room before)
+            go[k, l], apart[k, l] = np.where(ok & inner, step, OS.SHUT), np.where(ok & (inner | along), step, OS.SHUT)
     one = [(0, 0)]
     push = {}
     if R.near is None:
@@ -85,7 +89,7 @@ def read_array(R, layers):
                 ok[s[0] * nj + s[1]] = True
         return ok
     S = OS.Side(R.ref, ni, nj, lambda c: R.xy(divmod(int(c), nj)), lay, rows, go, [i * nj + j for i, j in R.t], cls, tt, tv, vv, place, push)
-    S.R = R
+    S.R, S.go_apart = R, apart
     S.kept = {(S.row[L], i * nj + j) for L, ps in getattr(R, 'kept', {}).items() for i, j in ps}
     S.joins = bool(getattr(R, 'searched', False))
     S.free0 = lr['free'][R.pad_layer] != 0
@@ -817,10 +821,11 @@ def solid_ground(kinds):
 
 
 def planes(x):
-    """{layer: (flat, a mm)} what the lanes' route charges a run on a plane's layer, in vias (route_layers); x.ground: the layers of solid ground; x.short: the same for a net that is no lane (off_planes)"""
+    """{layer: (flat, a mm)} what the lanes' route charges a run on a plane's layer, in vias (route_layers); x.ground: the layers of solid ground, x.poured: those of any plane; x.short: the same for a
+    net that is no lane (off_planes)"""
     if getattr(x, 'plane', None) is None:
         kinds = route_layers.plane_kinds(x.pcb, x.layers)
-        x.ground = solid_ground(kinds)
+        x.ground, x.poured = solid_ground(kinds), frozenset(L for L, k in kinds.items() if k != '-') if '-' in kinds.values() else frozenset()
         one = any(k == '-' for k in kinds.values())             # (every layer a plane's: none to keep the lanes off)
         inner = route_layers.inner_signal(kinds)
         x.plane = {L: (one * (route_layers.gnd_run_vias(inner) if k == 'gnd' else route_layers.pwr_run_vias(inner) if k == 'pwr' else 0.0),
@@ -1536,6 +1541,7 @@ def search_group(xs, told=None, forks=None, brief=False):
         of.update((m, l) for l, m in two.items())
 
     matched = [list(dict.fromkeys(of[l] for l in g)) for x_ in xs for g in one_matched.groups_of(x_)]
+    bytes_ = [list(dict.fromkeys(of[l] for l in g)) for x_ in xs for g in one_layer.bytes_of(x_, x_.ground)]
 
     def begun(order, known=None):
         """the search on all that is read, the lanes taken in `order`; `known`: Search's"""
@@ -1545,6 +1551,8 @@ def search_group(xs, told=None, forks=None, brief=False):
             way_round(x_).begin(search[0])
         if matched:
             search[0].set_matched(matched, one_matched.pace_of(xs[0], planned(x.rules)[0]), FL.STEP_MM)
+        if bytes_:
+            search[0].set_bytes(bytes_, one_layer.price_of(search[0].pace, FL.STEP_MM), DIVE[2], xs[0].poured)
         return search[0]
     known, boths = None, None
     if forks is not None:
@@ -1622,6 +1630,8 @@ def search_group(xs, told=None, forks=None, brief=False):
     late = [a.key[1] for a in hangs if a.at is not None and search[0].way.get(a.key) is not None and search[0].way[a.key][6] == a.later]
     if late:
         print(f'  ONE SEARCH: pads on the lanes\' own nets left to the later steps, round what stands there: {", ".join(late)}', flush=True)
+    x.A.bytes_said = [{'nets': [x.pcb.nets[x.nid[l]].name for l, k in of.items() if k in b], 'layer': L, 'price': round(search[0].off_price, 3), 'cost': cost}
+                      for b, L, cost in search[0].bytes_said()]
     global LAST
     LAST = search[0]
     return ok
@@ -2183,6 +2193,7 @@ def worth(x, nid=None, count=None, lines=None):
         n = collections.Counter(l for e in es for l in e)
         top = min(n, key=lambda l: (-n[l], str(l)))
         es, dive = [e for e in es if top not in e], dive + FL.VIA
-    # (and what the groups that will be drawn out lack of their longest: one_matched)
-    lack = sum(one_matched.lacking([long[l] for l in g if l in long]) for g in together)
-    return bad, float(vias + dive + FL.VIA * FL.STEP_MM * lack), len(out), round(mm, 3)
+    # (and what the groups that will be drawn out lack of their longest, one_matched; and each track of a byte that is not on its layer, one_layer)
+    lack, on = sum(one_matched.lacking([long[l] for l in g if l in long]) for g in together), {p[0]: p[3] for p in L}
+    off = sum(one_layer.tracks_off([(on[l], 1) for l in g if l in on], getattr(x, 'poured', ())) for g in one_layer.bytes_of(x, getattr(x, 'ground', ())))
+    return bad, float(vias + dive + FL.VIA * FL.STEP_MM * lack + (one_layer.price_of(pace, FL.VIA * FL.STEP_MM) * off if off else 0.0)), len(out), round(mm, 3)

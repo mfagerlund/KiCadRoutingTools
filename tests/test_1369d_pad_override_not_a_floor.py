@@ -93,7 +93,8 @@ def record(pcb):
 
 
 def board_floor(pcb, clearance=0.4):
-    args = NS(escalation='board', no_fix_drc_settings=False, clearance=clearance,
+    # (under a ceiling: without one the class is the floor, whatever the minimum says)
+    args = NS(escalation='board', no_fix_drc_settings=False, clearance=clearance, clearance_ceiling=clearance,
               track_width=None, via_size=None, via_drill=None,
               hole_to_hole_clearance=None, board_edge_clearance=None)
     with contextlib.redirect_stdout(io.StringIO()):
@@ -146,17 +147,7 @@ def test_chain():
         proj['board']['design_settings']['rules']['min_clearance'] = 0.1
         with open(pro, 'w', encoding='utf-8') as f:
             json.dump(proj, f)
-        default = next(c for c in proj['net_settings']['classes']
-                       if c['name'] == 'Default')
-        check('a hand-set rule of 0.1 alone: the floor stays at the Default '
-              'class, which KiCad grades',
-              near(board_floor(s1), default['clearance']),
-              (board_floor(s1), default['clearance']))
-        default['clearance'] = 0.1
-        with open(pro, 'w', encoding='utf-8') as f:
-            json.dump(proj, f)
-        check('...with the class at 0.1 too it is the board floor (the record '
-              'no longer matches)',
+        check('a hand-set 0.1 is the board floor (the record no longer matches)',
               near(board_floor(s1), 0.1), board_floor(s1))
 
 

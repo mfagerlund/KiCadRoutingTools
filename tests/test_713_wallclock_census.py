@@ -62,6 +62,12 @@ REGISTRY = {
         'probe of a candidate interpreter. The expiry returns '
         'RefillStatus(timeout), distinct from the four other causes that used '
         'to share one bare None (#713 item 4).'),
+    'py_router/closing_grade.py': (
+        'hang_detector',
+        'ORACLE_DRC_TIMEOUT on the kicad-cli DRC child that says what a routed '
+        'board is by the rules it came with (#2244). Its expiry is named: our '
+        'own check answers instead, and the line says that KiCad gave no '
+        'answer. Asked of the finished board, so no copper depends on it.'),
     'py_tools/kicad_unconnected.py': (
         'hang_detector',
         'kicad-cli DRC child. Expiry returns an explicit error string and the '
@@ -194,8 +200,6 @@ REGISTRY = {
     'py_router/qfn_fanout/lattice_method.py': (
         'reporting', "a part's `secs` and `lattice_secs` on its QFN_FANOUT_PATH line and in "
         "JSON_SUMMARY's fanout_paths; nothing compares them"),
-    'py_router/leg_rip.py': ('reporting', 'per-rip ms print'),
-    'py_router/par.py': ('reporting', "seconds saved, on the report's Cores line"),
     'py_router/net_rescue.py': ('reporting', "per-net timing and summary['time']"),
     'py_router/pour_guard.py': (
         'reporting', "PourSplitCheck's `secs`, the time its pour checks took: "

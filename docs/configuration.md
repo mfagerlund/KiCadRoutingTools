@@ -218,7 +218,7 @@ the Route tab). The defaults (`auto`, `fab`) live in `routing_defaults.py`
 |--------|---------|-------------|
 | `--fab-tier` | `auto` | `auto` (the standard floor, escalating to advanced when a fine-pitch fan-out, plane tap or last-resort via cannot fit; warned and counted), `standard` (no extra fab cost, **hard**) or `advanced` (tighter, "more costly", **hard**) |
 | `--fab-overrides` | - | Path to a file overlaying the tier's floors (only the keys it lists) |
-| `--escalation` | `fab` | How far below a **requested** size a failing net may be retried: `fab` (down to the fab tier floor, below the board's own minimums; completion first, every narrowing disclosed), `board` (down to the board's own Board Setup minimums; an unset key falls back to the fab tier floor; clearance descents stop at what KiCad grades the input project's Default nets at, the Default class floored at `min_clearance`, #1160 / #1262; a `min_clearance` the writeback lowered to a pad clearance override or a `.kicad_dru` clearance rule is not read as the board's own minimum: the value it replaced is recorded in `kicad_routing_tools.pad_override_min_clearance` and read instead while the rule still holds the capped value, #1369 / #2060; with `--no-fix-drc-settings` descents stop at what KiCad grades the unchanged project at: a rule it leaves out at KiCad's factory value, #1287), `off` (never; the net fails and is reported -- except a wide power/impedance net's pad-entry neck of at most 2 mm of path, `routing_defaults.PAD_ENTRY_NECK_MM`) |
+| `--escalation` | `fab` | How far below a **requested** size a failing net may be retried: `fab` (down to the fab tier floor, below the board's own minimums; completion first, every narrowing disclosed), `board` (the board's own rules are kept, and its project is left as it came: [below](#the-boards-own-rules---escalation-board)), `off` (never; the net fails and is reported -- except a wide power/impedance net's pad-entry neck of at most 2 mm of path, `routing_defaults.PAD_ENTRY_NECK_MM`) |
 | `--strict-sizes` | off | Exit 3 when any feature was delivered below its requested size or a fab-tier escalation fired -- on every routing CLI that takes it (`route.py`, `route_diff.py`, `route_planes.py`, `repair_planes.py`, `bga_fanout.py`, `qfn_fanout.py`); an exit code the run already had for its own reason wins. For a net with its own width -- `--power-nets`, an impedance width, a wider net class -- this means copper that SHIPS under width (one `design_rules` row per net), not every narrower routing attempt: a power net on `route.py` is measured over the whole net (#1033); an impedance- or class-width net, `repair_planes.py`'s `--power-nets` taps, and on `route_diff.py` every pair member -- one routed single-ended by the member fallback (a `pair member fallback copper shipped under width` row, #1679) and one routed coupled (a `coupled pair copper shipped under width` row in place of its per-attempt `terminal neck` and `pair partner neck` rows, graded against the layer's width with the connectors the pair router draws at the pair's track width counted as delivered, #1725), and one coupled narrowed to fit where its layer width found no coupled route (a `coupled pair narrowed to fit, both members` row, #1742) -- over the copper the run laid, so a fanout stub an earlier step drew at its own width is not counted. A row is a request not met, not a KiCad DRC flag: KiCad grades a track only against the board's minimum track width and `.kicad_dru` track_width rules, never a net class width |
 
 The tier is a **floor ladder**:
@@ -250,10 +250,32 @@ open, and the step names the rule (`JSON_SUMMARY.design_rules.held_open`). The
 passes that neck a laid track or lay a short connector hold the same minimum,
 on the layer the track is on (#2288): where a track at it does not clear its
 neighbour, the clearance is what the run reports.
-Under `board`, a descent stops at the board's own `rules.min_*` (Board Setup >
-Constraints); a minimum the board leaves unset (KiCad writes 0) falls back to the
-fab tier floor for that key, except `min_clearance`, which falls back to the
-Default class (#1160). Non-Default nets never descend below their own class.
+
+The distance from the board's edge is the last to give way. A neck of the board
+narrower than twice `min_copper_edge_clearance` (0.5 mm in KiCad's stock project) and
+a track has room for no track at all. So a net that no order of routing joins as far
+from the edge as that, and some does nearer, is asked once more at the end of the run:
+no nearer than the tier's floor (0.20) and as far off as such a way is found. It is the
+way of that net alone, so it is written down as a rule of its own in the board's
+`.kicad_dru`, for that net's tracks and vias:
+
+```
+(rule "kicad_routing_tools edge of Net-(AE1-A)"
+	(condition "A.NetName == 'Net-(AE1-A)' && (A.Type == 'Track' || A.Type == 'Via')")
+	(constraint edge_clearance (min 0.427mm)))
+```
+
+`min_copper_edge_clearance` stays as it came, and every other net and every pour with it,
+in KiCad and in the steps after this one, which read the rule. A line of the run
+(`Edge rule: ...`) and `JSON_SUMMARY.design_rules` (kind `board_edge`) say which net, how
+near and where. A later step does not write the rule twice, and takes it out again when
+the net's copper keeps the board's distance. A net that an `edge_clearance` rule of the
+board's own binds is not asked nearer, nor is any with `--no-fix-drc-settings`.
+
+Under `board` the board's own rules are kept, all of them, and its project is
+left as it came ([below](#the-boards-own-rules---escalation-board)): a descent
+stops at the board's own `rules.min_*` (Board Setup > Constraints), and no
+clearance goes below a net's class.
 The annular ring (`min_via_annular_width`) bounds the via rather than a key of
 its own: a rung's diameter is raised to its drill plus that ring each side, as
 the working via is sized (#1349), so no descended via rings below it (#1579;
@@ -268,34 +290,8 @@ policy it keeps its size; when the writeback is off (below), a via laid under a
 Board Setup minimum is named after the step, as a WARNING line and the
 `board_setup_vias` rows of `JSON_SUMMARY` (the fanouts' top level, `route.py` /
 `route_diff.py`'s `design_rules`), because KiCad grades it against that minimum.
-Whether KiCad then accepts the copper depends on the DRC-settings writeback:
-
-- **With it** (the default), a clearance descent below the Default class lowers
-  the OUTPUT project's Default class to the clearance used and says so, so the
-  board is DRC-clean against the project it ships with. It is not clean against
-  the INPUT project when `min_clearance` sits below the Default class: the input
-  still grades Default nets at the class.
-- **Without it** (`--no-fix-drc-settings`, or the GUI's "Fix DRC settings after
-  routing" unticked) the project is left as it was, so every descent stops at
-  what KiCad grades the input project at. A rule the project leaves out is
-  graded at KiCad's factory value, which is what KiCad loads for it (KiCad 10:
-  track 0.2, via 0.5 / drill 0.3, annular 0.1, hole-to-hole 0.25,
-  copper-to-edge 0.5; `fab_tiers.KICAD_FACTORY_RULES`, #1287). A declared 0 is
-  KiCad's "no check" and still falls back to the fab tier floor. Clearance
-  descents stop at the clearance KiCad grades a Default net at: the Default
-  class, floored at `min_clearance` (#1262). A run whose own request is
-  already below one of these floors (an explicit `--clearance`,
-  `--clearance-ceiling` or `--track-width`) keeps the request as that key's
-  floor and descends nothing of that key.
-
-Either way a `.kicad_dru` layer rule or a pad clearance override replaces the
-base clearance where it applies, as KiCad does. A board minimum bounds descents only
-when the run's own request respects it: with the writeback, a request already
-below the declared minimum (the stock 0.5 mm via on a project nobody edited,
-routed with `--via-size 0.3`) marks that minimum as stale for the run, is said
-so on the console, and descents for that key bound at the fab floor instead.
-Without the writeback the request is that key's floor, as above. An explicit
-request is never pinned up to a board minimum, only to the fab floor. Under
+A `.kicad_dru` layer rule or a pad clearance override replaces the
+base clearance where it applies, as KiCad does. Under
 `off` nothing is narrowed and a net that cannot complete at the requested
 geometry fails and is reported, with one bounded exception: a wide (power or
 impedance) net may neck below its width for at most 2 mm of routed path
@@ -314,6 +310,61 @@ the copper-to-edge and via-hole clearances KiCad grades the input at (the
 declared rule, else KiCad's factory 0.5 mm / 0.25 mm), as it does whenever
 `--no-fix-drc-settings` leaves the project unwritten. A power net's under-width copper is recorded like any other
 narrowing (below), so `--strict-sizes` still sees it.
+
+#### The board's own rules (`--escalation board`)
+
+With `--escalation board` (the plugin's **Escalation** choice, `autoroute.py
+--board-rules` for a whole board) a board comes back without an error it did not
+have, as KiCad judges it by the project it came with (but for the three kinds below):
+
+- **Of two values the stricter one holds.** Every size the run is given, or reads
+  from the net class, is raised to what KiCad grades the board at, and the run says
+  so: `--clearance 0.15 is below the 0.16 mm the board's own rules ask; routing at
+  0.16`. For the clearance that is the net class or `min_clearance`, whichever is
+  larger; for track, via, hole, ring, hole to hole and copper to edge it is Board
+  Setup's `rules.min_*`. A rule the project leaves out counts at the value KiCad
+  loads for it (KiCad 10: track 0.2, via 0.5 / drill 0.3, annular 0.1, hole-to-hole
+  0.25, copper-to-hole 0.25, copper-to-edge 0.5; `fab_tiers.KICAD_FACTORY_RULES`,
+  #1287), a board with no project at all of these; a declared 0 is KiCad's "no
+  check".
+- **A net that does not fit is narrowed no further than that**, and at no smaller
+  clearance. If it still does not fit, it stays open and is named with the rule:
+  `The board's own rules held (clearance 0.2 mm of net class Default, via 0.5 mm): no
+  way found within them for 1 open net(s): /CLK_N`, `held_open` in
+  `JSON_SUMMARY.design_rules`. (None was found: another order of the routes, or a part
+  moved, may still have one.)
+- **Copper keeps Board Setup's distance from holes** (`min_hole_clearance`), those of
+  other nets' vias and plated pads included. KiCad measures it from the hole, so
+  round a via with a narrow ring it asks more room than the clearance does. A
+  `.kicad_dru` `hole_clearance` rule replaces it where it applies, as in KiCad.
+  `--escalation off` keeps this distance too; in every other mode only the holes
+  without copper have it.
+- **Nothing is written down.** The output has the input's project, whatever
+  `--no-fix-drc-settings` (the plugin's "Fix DRC settings after routing") says. Only
+  the tools' own records are added to it.
+
+Three kinds of error are still possible, none over a distance the route could have
+kept. Copper in the solder-mask opening of another net's pad, where a net has no other
+way ([a pad's opening](#solder-mask-artwork)): KiCad's `solder_mask_bridge`, which the
+run names. The track to a pin whose pad lies on another net's pad, as the sense pins of
+some shunts do: it has to cross that pad, which KiCad counts as a short or a clearance,
+and the route step names it (`forced_contacts`). And the loose ends of a net that stayed
+open (`track_dangling`, `via_dangling`), where the project makes errors of them.
+
+It costs nets: a board whose net class is wider than its finest part allows does not
+route whole by its own rules. When the class is a wish and not a rule, name what you
+do accept: `--clearance-ceiling X` says that the net classes do not count, and beside
+it `board` only bounds how far a net may be narrowed. A descent stops at the declared
+`rules.min_*`; a minimum the board leaves unset falls back to the fab tier floor for
+that key, except `min_clearance`, which falls back to the Default class (#1160); one
+the run's own request is below is stale for the run, and said to be. The writeback
+runs, and lowers the output's classes and minimums to what was routed; with
+`--no-fix-drc-settings` it does not, and every descent stops at what KiCad grades the
+input project at (#1262, #1287).
+A `min_clearance` that the writeback of an earlier run lowered to a pad clearance
+override or a `.kicad_dru` clearance rule is not read as the board's own minimum there:
+the value it replaced is recorded in `kicad_routing_tools.pad_override_min_clearance`
+and read instead while the rule still holds the capped value (#1369 / #2060).
 
 **Disclosure.** Every descent is recorded and reported three ways: the
 `JSON_SUMMARY` block `design_rules` (policy, tier, the board floors read, every
@@ -363,8 +414,11 @@ override sets one fixed value for every board — override them only if you want
 # may go below the board's own minimums, and every one is disclosed
 python3 py_router/route.py in.kicad_pcb out.kicad_pcb --nets "Net*"
 
-# A hard cheap floor; descents stop at the board's own Board Setup minimums
-python3 py_router/route.py in.kicad_pcb out.kicad_pcb --nets "Net*" --fab-tier standard --escalation board
+# Keep the board's own rules, and leave its project as it is
+python3 py_router/route.py in.kicad_pcb out.kicad_pcb --nets "Net*" --escalation board
+
+# A hard cheap floor, every net class capped at 0.127; descents stop at the board's own Board Setup minimums
+python3 py_router/route.py in.kicad_pcb out.kicad_pcb --nets "Net*" --fab-tier standard --clearance-ceiling 0.127 --escalation board
 
 # Opt the whole board into the tighter, more-costly floor
 python3 py_router/route.py in.kicad_pcb out.kicad_pcb --nets "Net*" --fab-tier advanced
@@ -384,7 +438,8 @@ else the advanced rung: 0.25/0.15 via, track/clearance 0.10/0.10 on 2-layer and
 The selected tier and the board's own minimums bound what the router may descend to
 on its own, never an explicit request: `--via-size 0.3` under the hard `standard` tier
 is routed at 0.3 as asked (no automatic descent below it), exactly as a request below a
-stock Board Setup minimum is. The GUI pins the Route tab's spin control the
+stock Board Setup minimum is. `--escalation board` is the exception: the board's own
+rules are kept, and a request below one is raised to it. The GUI pins the Route tab's spin control the
 same way. When the floor does pin one value of a via pair, the size grows to hold the
 BOARD's `min_via_annular_width` (the drill pinned up from 0.1 to 0.15 on a 0.25 mm via
 grows it to 0.30, not to a 0.05 mm ring the board grades short); a pair that needs no
@@ -396,8 +451,7 @@ boxes checked -- the ring held is `max(fab ring, min(declared ring, (size - dril
 a declared ring above the ring the pair itself asks for is stale for the run, as a request
 below any other Board Setup minimum is (`--via-size 0.25 --via-drill 0.1` on a board
 declaring 0.10 draws 0.30/0.15). A pair filled from the class, or one a step sizes itself,
-holds the declared ring (0.35/0.15 there); the descent floors and the `--escalation board`
-raise of a self-sized via (#1775) are unchanged.
+holds the declared ring (0.35/0.15 there). With `--escalation board` every pair holds it.
 Grade verification (`check_drc.py`)
 grades sizes at the board's own minimums and rules (what KiCad grades) raised to the
 same physical floor.
@@ -450,7 +504,8 @@ no via. What they hold differs from a route step, and between them:
 | `edge_clearance` | one distance, the board's own minimum: a rule that asks more is named | held | one distance, as the BGA escapes |
 | `hole_clearance` | held by the vias; a track that falls short is escaped again, wider | held by the vias | not read |
 | No via for a net (`disallow via`, `via_count (max 0)`) | held | held | held |
-| Any other `disallow`, `via_count`, `hole_to_hole` | not read | not read | not read |
+| `hole_to_hole` | held, one distance for the board | the same | the same |
+| Any other `disallow`, `via_count` | not read | not read | not read |
 
 Whether the copper meets a rule is measured where it can be: the width of the tracks, the size and number of
 the vias, the distance from a hole, from one part's pads and from copper on a layer the fan-out does not
@@ -458,6 +513,8 @@ escape on. A rule that is not read and that no piece happens to break is not nam
 and `hole_to_hole`, which are named where they ask more than the distance kept, and the
 [spacings no step reads](#hole-to-hole-and-physical-spacings-865). A ball or a pin that gets out
 only at the fab floor is laid below a clearance or a width that a rule asks, and the line says how many are.
+A run that keeps the board's own rules (`--escalation board` with no clearance ceiling, and `off`) lays none
+inside a hole distance: such a ball or pin is left to the route step, which takes it from the pad.
 
 #### Tuning profiles (#1936)
 
@@ -894,13 +951,20 @@ counts it in `drc`.
 
 #### Hole-to-hole and physical spacings (#865)
 
-A step keeps the holes of its vias one distance from every other hole
-(`--hole-to-hole-clearance`, else the board's own `min_hole_to_hole`), whatever
-a `(constraint hole_to_hole ...)` rule asks. A rule that asks more of one of its
-vias is named NOT honoured with that distance, and `check_drc.py` grades it; one
-that asks no more, or that binds pads alone, is not named. Where such a rule
-should hold for the whole board, pass its value as `--hole-to-hole-clearance`.
-A `physical_clearance` or `physical_hole_clearance` rule that can bind a track
+A step keeps the holes of its vias one distance from every other hole:
+`--hole-to-hole-clearance`, else the board's own `min_hole_to_hole`, raised to
+the most a `(constraint hole_to_hole ...)` rule asks of any via, whatever its net
+and wherever it stands. (Of a rule of 0.5 mm between two nets and one of 0.45 to
+a drilled pad, 0.5 for all.) Every step that lays a via does so, the fan-outs and
+the bus step included, with no flag and no control. Two vias of one net stand
+nearer where the rules say so: along one net's own route, and where two of its
+vias would be made one. The board's project keeps its own minimum. The last rule
+that binds a pair decides, and KiCad reads no `(layer ...)` clause of these.
+
+A rule that names a net, a class, a part or an area asks it of some vias alone.
+Where that is more than the distance kept, it is named NOT honoured with that
+distance, and `check_drc.py` grades it; to hold it, pass its value as
+`--hole-to-hole-clearance`. A `physical_clearance` or `physical_hole_clearance` rule that can bind a track
 or a via of the board is named too: no step keeps copper off by it, and
 `check_drc.py` does not grade it.
 
@@ -956,12 +1020,19 @@ pad around the hole plus the copper clearance:
   plated pad and unplated pad, on each layer the rule names;
 - a via the step adds keeps its own hole that far from other nets' tracks, vias
   and pads, and its copper that far from their holes;
+- the joins between the pieces of a pour, the repair step's and those KiCad's own
+  fill asks for at the end of a step, are laid on a map of their own that holds the
+  same three (`plane_region_connector.build_base_obstacles`): two pieces no join
+  reaches within the rule stay apart, and the net is named open. The last bit of a wide
+  track at its pad, which is measured again exactly where the map refuses it, keeps
+  its width by the same rule;
 - a via placed off the obstacle map (the rescue's pad escape, a layer-swap or
   stub-switch via) is refused by `check_drc.hole_rule_refusal`, which runs the
   grader over the board near it;
 - the post-route passes that move copper (smoothing, the graze prune and re-bend,
   the micro-shift, the via nudge) measure a track or a via against another net's
-  via with the rule folded in (`single_ended_routing._hole_via_excess`), so they
+  via, and against the hole of another net's pad, with the rule folded in
+  (`single_ended_routing._hole_via_excess`, `_seg_pad_hole_rule_dist`), so they
   cannot move copper back inside the distance the router held.
 
 Every rung of the terminal escalation holds the rule (`net_rescue._escalation_ladder`),
@@ -978,6 +1049,11 @@ nets one by one costs build time: each named net is read on its own (a rule ORin
 200 net names added about half a minute to a 250-net board's map). The step
 prints `.kicad_dru rule 'x': hole_clearance min 0.254 mm: routed tracks and vias
 are kept that far from the holes of other nets' vias and pads`.
+
+Board Setup's own `min_hole_clearance` is held the same way where the run keeps the
+board's rules (`--escalation board` with no clearance ceiling, and `off`): it is the
+lowest of these rules, so any rule of the file replaces it where that one binds, and
+the lines name it `Board Setup's copper-to-hole distance`.
 
 A `hole_clearance` rule whose only unread terms are rule-area predicates
 (`A.insideArea('ROOM')`, `intersectsArea`, `enclosedByArea`, on either item,
@@ -1267,13 +1343,13 @@ See [Power Net Analysis](power-nets.md) for automatic detection, AI-powered anal
 | `--direction-preference-cost` | 250 | Penalty for a move off the layer's preferred direction (layers alternate horizontal / vertical, horizontal on top; 0 = off). `route.py`, `route_diff.py` |
 | `--max-ripup` | 3 | Max blockers to rip up at once during rip-up and retry |
 | `--quick [LEVEL]` | 0 (off) | Route to judge, not to ship. `--quick` (level 1), a placement review's first round: the main pass only, without the net rescue, the terminal escalation, the plane finalize and the reconciliation laps; what stays open and what costs most names what to move (`py_tools/route_review.py`). `--quick 2`, the seed judge: also skips every pass that only polishes copper for shipping (the cleanup's graze, cycle and neck passes, smoothing, the seam re-asks, the plane-fragility field, the late collapse and sweeps, the final re-grade, the improvement gate, the via-protection stamp, the planned power nets drawn at their width), about half the time of level 1. `route_diff.py --quick 2` skips the cleanup polish, the seam re-asks and the plane-fragility field; level 1 changes nothing there. The board is a diagnosis, not one to ship, and `route.py`'s JSON_SUMMARY says so (`quick`: level and skipped stages) |
-| `--defer-audits` | off | `route.py`, for every route step of a chain but the last: skip the end-of-run passes that only report (the final re-grade, the pour-cut, pad-contact and keep-out audits, the tap-via census) and leave them to the next route step run without the flag, which runs them once over the whole board. Copper-changing passes and the improvement gate still run. See [deferred-audits.md](deferred-audits.md) |
+| `--defer-audits` | off | `route.py`, for every route step of a chain but the last: skip the end-of-run passes that only report (the final re-grade, the pour-cut, pad-contact and keep-out audits, the tap-via census) and leave them to the next route step run without the flag, which runs them once over the whole board. The last look at the step's tracks (no stairs, each end in the middle of its pad or via) is left to a later step too. The other copper-changing passes and the improvement gate still run. See [deferred-audits.md](deferred-audits.md) |
 | `--rails-only` | off | `route.py`: the finishing step of a chain. Route nothing; draw the power nets' tracks as wide as they fit where they lie, up to the width their route steps were given. Run it once, after every step that lays copper. See [power-nets.md](power-nets.md#the-finishing-step-power-tracks-as-wide-as-they-fit) |
 | `--ripup-abandon-metric` | `stranded` | `route.py`: keep-retry vs abandon rule for multipoint tap rip-ups (see [rip-up-reroute.md](rip-up-reroute.md#abandon-metrics)) |
 | `--ripup-blocker-select` | `count` | Which blocker the rip-up ladder rips first: `count`, `near-target`, `bidir`, `mincut` or `cost` (see [rip-up-reroute.md](rip-up-reroute.md#blocker-selection-algorithms)). `route.py`, `route_diff.py`, `route_planes.py`, `repair_planes.py` |
 | `--routing-clearance-margin` | 1.0 | Diff pairs only (a pair the run routes or restores): multiplier on the track-to-via distance that sets the P/N via offset and the centerline's via keep-out (1.0 = minimum DRC). Single-ended tracks and vias do not read it |
-| `--hole-to-hole-clearance` | board's `min_hole_to_hole` (else 0.20) | Minimum drill hole edge-to-edge clearance (mm). Omitted → the board's own constraint minimum (#439) |
-| `--board-edge-clearance` | board's `min_copper_edge_clearance` (else 0.0) | Clearance from board edge in mm. Omitted → the board's own constraint minimum (#439) |
+| `--hole-to-hole-clearance` | board's `min_hole_to_hole` (else 0.20) | Minimum drill hole edge-to-edge clearance (mm). Omitted → the board's own constraint minimum (#439). Raised to the board's [`hole_to_hole` rules](#hole-to-hole-and-physical-spacings-865) either way |
+| `--board-edge-clearance` | board's `min_copper_edge_clearance` (else 0.0) | Clearance from board edge in mm. Omitted → the board's own constraint minimum (#439). A net with no way at all that far from it may come nearer ([fab tier and escalation](#fab-tier-options)) |
 | `--proximity-heuristic-factor` | 0.02 | Factor for proximity-aware A* heuristic (higher = faster but may find suboptimal paths, 0 = disabled) |
 | `--ripped-route-avoidance-radius` | 1.0 | Radius around ripped route corridors to apply soft penalty (mm) |
 | `--ripped-route-avoidance-cost` | 0.1 | Cost for other nets routing through a ripped net's former corridor, reserving it for that net's reroute (0 = disabled) |
@@ -1297,7 +1373,7 @@ See [Rip-Up and Reroute](rip-up-reroute.md) for how failed routes trigger rip-up
 | `--swappable-nets` | - | Glob patterns for nets whose targets may be swapped (e.g. `'*DATA_*'`, `'rx1_*'`) |
 | `--crossing-penalty` | 1000.0 | Penalty for crossing assignments in target swap optimization |
 | `--schematic-dir` | - | Directory of `.kicad_sch` files to update with the pad swaps made (default: no schematic update) |
-| `--smoothing` / `--no-smoothing` | on | `route.py`: collapse grid-A* staircase micro-jogs into octolinear shortcuts (#536). A staircase whose shortcut would split another net's pour so that pads it joined fall apart is kept as routed (`pour_guard.PourSplitCheck`, read on KiCad's fill of the run's board). `KICAD_SMOOTH_ROUTE=0/1` overrides either way |
+| `--smoothing` / `--no-smoothing` | on | `route.py`: collapse grid-A* staircase micro-jogs into octolinear shortcuts (#536). A staircase whose shortcut would split another net's pour so that pads it joined fall apart is kept as routed (`pour_guard.PourSplitCheck`, read on KiCad's fill of the run's board). `KICAD_SMOOTH_ROUTE=0/1` overrides either way. At its end the step takes a last look at the tracks it laid: the stairs round a fine-pitch part go as well, and each track ends in the middle of its pad or via ([the autorouter's step 8](utilities.md#deterministic-plan-router-autoroutepy)); not with `--no-smoothing`, nor in a step whose chain has a later one (`--defer-audits`) |
 | `--keep-input-copper` | off | Treat the input file's own copper as read-only in the post-route cleanup: no pass removes or rewrites it, only this run's copper, including stubs of nets this run failed to route. For chains whose earlier steps author copper (fanout stubs, hand routes) a later step must see verbatim. Off: dead input stubs on in-scope nets are swept (#84) |
 
 The options above are on both `route.py` and `route_diff.py` unless marked.
@@ -1316,8 +1392,10 @@ ground free in front of each finger of a mating edge connector, without being to
   supply finger has one, since it reaches its plane by a via alone, and so has every finger that
   faces another net, where the column is at least 0.85 mm wide.
 
-A finger whose net goes nowhere else keeps none of these. They are preferences of the router,
-not rules of the board: `check_drc` does not grade them. `KICAD_FINGER_EXITS=0` turns them off.
+The two nets of a differential pair, routed as one, count as one at their two fingers: neither
+finger's column is closed to them. A finger whose net goes nowhere else keeps none of these.
+They are preferences of the router, not rules of the board: `check_drc` does not grade them.
+`KICAD_FINGER_EXITS=0` turns them off.
 (`net_keepouts.derive_finger_bands`. Over the nine boards of the test corpus that have a card
 edge, the autorouter left two nets fewer open with them, and none more.)
 
@@ -1761,6 +1839,7 @@ class GridRouteConfig:
     max_setback_angle: float = 45.0  # degrees
     routing_clearance_margin: float = 1.0  # diff-pair via spacing only: track-to-via distance multiplier (1.0 = min DRC)
     hole_to_hole_clearance: float = 0.20  # mm - drill-to-drill fab floor
+    hole_to_hole_own_net: float = None    # two vias of one net, where the board's rules say
     board_edge_clearance: float = 0.0    # mm - clearance from board edge (0 = use clearance)
     same_net_pad_clearance: float = -1.0  # mm via to same-net pad (> 0 = no via-in-pad; -1 = allowed)
     proximity_heuristic_factor: float = 0.0  # proximity-aware heuristic (0 = off; the CLIs pass 0.02)

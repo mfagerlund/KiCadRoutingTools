@@ -20,7 +20,7 @@ PAIRS-to-PAIRS 0.11.
   D. check_impedance discloses the declared ohms against the shipped copper:
      B within tolerance; a 0.4 mm floor that ships 56 ohm named off target,
      and the exit code unchanged (disclosure only).
-  E. fab_tiers.rule_fab_floors: under board, writeback on or off, the
+  E. fab_tiers.rule_fab_floors: under board with the writeback off, the
      clearance a rule floors at is the board minimum, while fab_floors keeps
      the Default class for the base.
 
@@ -208,10 +208,9 @@ def main():
                   rule < 0.11 - 1e-9, f'{rule}')
             with contextlib.redirect_stdout(io.StringIO()):
                 fab_tiers.set_policy_from_args(
-                    NS(escalation='board', no_fix_drc_settings=False), board)
-            check('E: with the writeback, the same two floors (#1262)',
-                  abs(fab_tiers.fab_floors(4)['clearance'] - base) < 1e-9
-                  and abs(fab_tiers.rule_fab_floors(4)['clearance'] - rule) < 1e-9)
+                    NS(escalation='board', clearance=0.15, clearance_ceiling=0.15, no_fix_drc_settings=False), board)
+            check('E: with the writeback (under a clearance ceiling), both read the same',
+                  fab_tiers.rule_fab_floors(4) == fab_tiers.fab_floors(4))
         finally:
             fab_tiers.set_escalation_policy(*prev)
     finally:

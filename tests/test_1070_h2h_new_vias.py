@@ -309,11 +309,7 @@ def test_rescue_passes_the_run_h2h():
     print("\n7. net_rescue hands the run's h2h to the fanout engine")
     src = open(os.path.join(ROOT, 'py_router', 'net_rescue.py'), encoding='utf-8').read()
     calls = [n for n in ast.walk(ast.parse(src))
-             if isinstance(n, ast.Call) and (getattr(n.func, 'id', None) == 'generate_bga_fanout'
-                                             or getattr(n.func, 'id', None) == 'dict'
-                                             and any(k.arg == 'plane_drop' for k in n.keywords))
-             and not any(k.arg is None for k in n.keywords)]
-    asks = [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call) and getattr(n.func, 'id', None) == '_fanout_of']
+             if isinstance(n, ast.Call) and getattr(n.func, 'id', None) == 'generate_bga_fanout']
     ok = []
     for n in calls:
         kw = {k.arg: k.value for k in n.keywords}
@@ -323,7 +319,7 @@ def test_rescue_passes_the_run_h2h():
     # Mutation: drop the kwarg from either call -> the escape re-reads the
     # board's min_hole_to_hole and prints "from the board's own".
     check("every generate_bga_fanout call passes config.hole_to_hole_clearance",
-          len(calls) >= 1 and all(ok) and len(asks) >= 2, f"{sum(ok)}/{len(calls)} calls, asked at {len(asks)} places")
+          len(calls) >= 2 and all(ok), f"{sum(ok)}/{len(calls)} calls")
     from net_rescue import _drills_too_close
     a = make_via(0.0, 0.0, drill=0.15)
     b = make_via(0.36, 0.0, drill=0.15)

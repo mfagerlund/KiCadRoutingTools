@@ -54,26 +54,22 @@ Design constraints (#331/#371 review):
 
 import env_knobs
 import contextlib
-import copy
-import hashlib
-import marshal
 import math
-import operator
 import os
 import collections as _c
 import time
-from dataclasses import fields, is_dataclass, replace
+from dataclasses import replace
 from typing import Dict, List, Optional, Tuple
 
+import edge_descent
 import mask_openings
-import par
+import pair_exchange as _px
 import routing_defaults as defaults
 from geometry_utils import UnionFind
-from routing_config import in_rescue
+from routing_config import own_net_hole_spacing
 from routing_state import record_net_event
 from terminal_colors import RED, GREEN, YELLOW, RESET
 from keep_away import stamp_keep_away   # #1146
-from pair_exchange import order as _order
 from progress_stages import tick, ticking
 
 
@@ -243,6 +239,7 @@ def _via_site_clear(pcb_data: "PCBData", x: float, y: float, config,
     vr = (getattr(config, 'via_size', 0.6) or 0.6) / 2.0
     vd = (getattr(config, 'via_drill', 0.3) or 0.3) / 2.0
     h2h = getattr(config, 'hole_to_hole_clearance', 0.2) or 0.2
+    h2h_own = own_net_hole_spacing(config) or 0.2
     clr = config.clearance
     _inert = config.pair_clearance_inert()
     _hr = getattr(config, 'hole_rules', None)
@@ -265,7 +262,7 @@ def _via_site_clear(pcb_data: "PCBData", x: float, y: float, config,
         # same rule in single_ended_routing: "same-net vias may touch copper but
         # not drills". Skipping same-net vias here let a rescue via land inside
         # hole-to-hole of its OWN net's barrel, which KiCad flags.
-        if d < vd + (v.drill or 0.0) / 2.0 + h2h:
+        if d < vd + (v.drill or 0.0) / 2.0 + (h2h_own if v.net_id == net_id else h2h):
             return False
     for fp in pcb_data.footprints.values():
         for p in fp.pads:
@@ -864,7 +861,7 @@ def _pristine_rescue_map(board, parent_pcb, cfg, net_id, net_clearances,
     # rules at a geometry a rung before it built with them
     # (and a rung may reserve a width of its own on each layer)
     key = (net_id, scope_key, epoch, cfg.grid_step, cfg.clearance,
-           cfg.track_width, cfg.via_size, cfg.via_drill,
+           cfg.track_width, cfg.via_size, cfg.via_drill, cfg.board_edge_clearance,
            getattr(cfg, 'hole_rules', None) is not None,
            tuple(sorted(cfg.layer_widths.items())) if cfg.reserve_layer_widths else ())
     entry = cache.get(key)
@@ -1238,185 +1235,60 @@ def _gap_line(k, n, gap, outcome, stats, secs):
     """One retry line per gap attempt (#1806): which gap (its two ends, its
     length), what came of it, and what it cost -- so a long retry pass can
     be told from a hung one. `stats` is the attempt's {'iterations',
-    'searches'} tally."""
+    'searches'} tally, 'before': the questions answered as the last time
+    (_asked_before)."""
     d, ax, ay, bx, by = gap
+    before = f"{stats['before']} time(s) as before, " if stats.get('before') else ''
     return (f"    gap {k}/{n} ({ax:.3f}, {ay:.3f}) -> ({bx:.3f}, {by:.3f}), "
-            f"{d:.2f} mm: {outcome}; {stats.get('searches', 0)} search(es), "
+            f"{d:.2f} mm: {outcome}; {before}{stats.get('searches', 0)} search(es), "
             f"{stats.get('iterations', 0)} iterations, {secs:.1f}s")
 
 
-#: Exhausted rescue searches of this board (`exhausted_reset` at each top-level
-#: batch_route): cheap key -> {exact digest: result} of every search under it
-#: that ran and kept nothing. A later block whose rung would search the same map
-#: from the same seeds in the same window skips it (the search is a pure
-#: function of those inputs, so it would end the same way).
-_EXHAUSTED: Dict[tuple, dict] = {}
-_EXHAUSTED_HITS = [0]
+def _held_against(pcb_data, net_id):
+    """What the searches of a net have noted on the board about its pads: those
+    whose via did not help and are passed over from then on, the vias found
+    for the others, the copper that barred one (single_ended_routing's
+    via-in-pad unblock)."""
+    of = {k: getattr(pcb_data, k, None) or {} for k in ('_via_unblock_failed', '_unblock_via_sizes', '_unblock_via_sites')}
+    blame = (getattr(pcb_data, '_via_unblock_blame', None) or {}).get(net_id)
+    return repr([sorted((k, its[k] if isinstance(its, dict) else None) for k in its if k[0] == net_id)
+                 for its in of.values()] + [sorted(blame or ())])
 
 
-def exhausted_reset() -> None:
-    """A new board: forget the last board's exhausted searches."""
-    _EXHAUSTED.clear()
-    _LARGE.clear()
-    _STATIC.clear()
-    _EXHAUSTED_HITS[0] = 0
-    import par
-    par.leaf_reset()
+def _asked_before(pcb_data, window, net_id, config, net_clearances, how):
+    """ALL THE ANSWER TO A GAP'S QUESTION HANGS ON, as one digest -> (it, what
+    it knows by identity: held, so that nothing else takes its place in
+    memory); None where that cannot be told.
 
-
-#: Dataclass type -> (the fields its repr shows, a getter of them as a tuple).
-_SHOWN: Dict[type, tuple] = {}
-
-
-def _shown(cls):
-    got = _SHOWN.get(cls)
-    if got is None:
-        names = [f.name for f in fields(cls) if f.repr]
-        get = operator.attrgetter(*names) if names else lambda _x: ()
-        got = _SHOWN[cls] = (names, get if len(names) != 1 else
-                             lambda x, _g=get: (_g(x),))
-    return got
-
-
-#: id -> (a large dict or list, the items it had, its `_value_bytes`). A config
-#: carries the board's rules, hundreds of KB on a large board, and every rung
-#: of the rescue makes a key of them.
-_LARGE: Dict[int, tuple] = {}
-_LARGE_BYTES = 4096
-
-
-def _items_of(v) -> list:
-    return [*v, *v.values()] if type(v) is dict else list(v)
-
-
-def _same_items(v, items) -> bool:
-    """Whether `v` holds the very objects of `items`, in their order."""
-    now = _items_of(v)
-    return len(now) == len(items) and all(map(operator.is_, now, items))
-
-
-def _never_changes(x) -> bool:
-    kind = type(x)
-    if kind is tuple or kind is frozenset:
-        return all(map(_never_changes, x))
-    return x is None or kind in (str, int, float, bool, bytes)
-
-
-def _value_bytes(v) -> bytes:
-    """Bytes that are equal only where repr(v) is, for a digest: marshal walks
-    numbers, strings and lists of them about ten times faster than repr writes
-    them out. What marshal cannot take goes in as its repr, and a large dict or
-    list as the hash of its bytes, kept while it holds the same objects. (Equal values can
-    give different bytes, a set in another order: that costs one more search,
-    never a wrong skip.)"""
-    kind = type(v)
-    seen = _LARGE.get(id(v)) if kind is dict or kind is list else None
-    if seen is not None and seen[0] is v and _same_items(v, seen[1]):
-        return seen[2]
-    try:
-        got = b'm' + marshal.dumps(v, 2)
-    except ValueError:
-        pass
-    else:
-        if len(got) < _LARGE_BYTES or (kind is not dict and kind is not list):
-            return got
-        got = b'h' + hashlib.sha256(got).digest()
-        items = _items_of(v)
-        if all(map(_never_changes, items)):
-            while len(_LARGE) >= 32:
-                del _LARGE[next(iter(_LARGE))]
-            _LARGE[id(v)] = (v, items, got)
-        return got
-    if is_dataclass(v) and not isinstance(v, type):
-        names, get = _shown(kind)
-        return b'd' + _joined([kind.__qualname__.encode()]
-                              + [_value_bytes(x) for x in get(v)])
-    return b'r' + repr(v).encode('utf-8', 'surrogatepass')
-
-
-def _joined(parts) -> bytes:
-    """`parts` end to end, each after its length."""
-    return b''.join(x for p in parts for x in (len(p).to_bytes(8, 'little'), p))
-
-
-def _items_bytes(items) -> bytes:
-    """`_value_bytes` of a list of board objects of one dataclass, in one go."""
-    items = list(items or ())
-    if not items:
-        return b''
-    cls = type(items[0])
-    if is_dataclass(cls) and all(type(x) is cls for x in items):
-        try:
-            return b'l' + marshal.dumps(list(map(_shown(cls)[1], items)), 2)
-        except ValueError:
-            pass
-    return b'v' + _joined([_value_bytes(x) for x in items])
-
-
-def _config_digest(cfg) -> bytes:
-    """(a digest, not the bytes: it is kept for the rest of the run, and they run to MBs on a board with many
-    keep-outs)"""
-    return hashlib.sha256(_joined(
-        [x for k, v in sorted(vars(cfg).items(), key=lambda kv: kv[0])
-         for x in (k.encode(), _value_bytes(v))])).digest()
-
-
-def _exhausted_key(net_id, cfg, src, tgt, bounds):
-    """Cheap key of one rung's search: the net, the rung's whole config, its
-    seed rows and its fence. Equal keys only gate the exact digest check."""
-    if src is None or tgt is None:
-        return None
-    import pair_exchange as _px
-    if not _px.opt_in():
-        # (opt-in, #2244: the cache is part of the --escalation board passes)
-        return None
-    try:
-        c = _config_digest(cfg)
-        # the escalation policy steers necks and via shrinks inside the
-        # search; a lap sub-run turns it off, so it belongs in the key
-        import fab_tiers
-        esc = repr((fab_tiers.get_escalation_policy(),
-                    env_knobs.TERMINAL_ESCALATION))
-    except Exception:                                          # noqa: BLE001
-        return None
-    return (net_id, c, esc, tuple(sorted(map(tuple, src))),
-            tuple(sorted(map(tuple, tgt))), bounds)
-
-
-def _net_ban_digest(window, net_id) -> str:
-    """The net-filtered keep-outs and layer bans binding `net_id`, field for
-    field: route_net_with_obstacles stamps them itself, after the map digest."""
+    On a crowded board the same gaps are asked in every pass and lap, and a
+    window round most of them has not changed since: the answer is the one it
+    had. So a question that found no way is kept (_attempt_edge) by the
+    window's copper, its pads, keep-outs and edge as they are, the keep-outs
+    that bind the net alone, the config, HOW it was asked, and what is held
+    against the net's pads: a pad whose via did not help is passed over the
+    next time, and the question may get farther. Only a net's own pours reach
+    past the window; for one that has any, the answer is good until the
+    board's copper changes."""
+    import hashlib
+    import marshal
     from net_keepouts import binds
-    name = getattr((window.nets or {}).get(net_id), 'name', '')
-    return repr([sorted((k, repr(v)) for k, v in ko.items() if k != 'nets')
-                 for ko in getattr(window, '_net_keepouts', None) or ()
-                 if name and binds(ko, name)])
-
-
-def _window_parts(window, net_id) -> list:
-    """What the search reads off the window board, as bytes: its bounds,
-    the keep-outs binding the net, and every track, via, zone and pad in it,
-    field for field."""
-    parts = [repr(window.board_info.board_bounds).encode(),
-             _net_ban_digest(window, net_id).encode('utf-8', 'surrogatepass'),
-             _items_bytes(window.segments), _items_bytes(window.vias),
-             _items_bytes(getattr(window, 'zones', None))]
-    for nid in sorted(window.pads_by_net or {}):
-        parts.append(b'%d' % nid)
-        parts.append(_items_bytes(window.pads_by_net[nid]))
-    return parts
-
-
-def _window_digest(window, net_id) -> int:
-    """Exact digest of `_window_parts`."""
-    return hash(_joined(_window_parts(window, net_id)))
-
-
-def _exact_digest(obstacles, window, net_id):
+    from plane_pad_tap import _config_key, _read_beside, _tap_window_key, inflight_copper_dicts
+    if getattr(config, 'keep_away', None) or any(inflight_copper_dicts(pcb_data)):
+        return None                 # (priced or barred by copper the window does not hold)
+    whole, keep = _tap_window_key(window, pcb_data)
+    poured = any(z.net_id == net_id for z in getattr(pcb_data, 'zones', None) or ())
+    name = getattr(pcb_data.nets.get(net_id), 'name', '')
+    barred = [ko for ko in getattr(pcb_data, '_net_keepouts', None) or () if binds(ko, name)]
     try:
-        return (obstacles.search_digest(), _window_digest(window, net_id))
-    except Exception:                                          # noqa: BLE001
+        what = marshal.dumps((whole, _pads_digest(window.pads_by_net, keep), _pads_digest(pcb_data.pads_by_net.get(net_id), keep),
+                              _value_digest(barred, keep),
+                              _config_key(config), _read_beside(window, config), net_id,
+                              tuple(sorted((net_clearances or {}).items())), how,
+                              _held_against(pcb_data, net_id),
+                              getattr(pcb_data, '_copper_epoch', 0) if poured else None), 2)
+    except ValueError:              # (a value marshal cannot take)
         return None
+    return hashlib.blake2b(what, digest_size=20).digest(), (keep, config)
 
 
 def _tally_search(stats, result):
@@ -1428,265 +1300,7 @@ def _tally_search(stats, result):
                                + int((result or {}).get('iterations') or 0))
 
 
-#: id -> (an object of the board nothing changes in place while a pass runs, its length, its digest).
-_STATIC: Dict[int, tuple] = {}
-
-
-def _static_bytes(v) -> bytes:
-    """`_value_bytes` of a table the parse made, as a digest kept while the object lives and holds as many items."""
-    try:
-        n = len(v)
-    except TypeError:
-        n = None
-    seen = _STATIC.get(id(v))
-    if seen is not None and seen[0] is v and seen[1] == n:
-        return seen[2]
-    got = _value_bytes(v)
-    if len(got) > 64:
-        got = b's' + hashlib.sha256(got).digest()
-    if n is not None:
-        while len(_STATIC) >= 256:
-            del _STATIC[next(iter(_STATIC))]
-        _STATIC[id(v)] = (v, n, got)
-    return got
-
-
-#: What the search writes on the board object, if the board has it already (a window is a shallow copy and shares it; one
-#: made on the window goes with it): ledger -> the net of an entry's key.
-_WRITTEN = {'_unblock_via_sizes': 0, '_unblock_via_sites': 0, '_via_unblock_blame': None, '_via_unblock_failed': 0,
-            '_via_place_fail_memo': 0}
-#: What a window's own search reads beyond its copper, by content.
-_READ_BESIDE = ('_net_keepouts', '_held_ways', '_inflight_copper', '_krt_board_min_clearance', '_isolated_fill')
-
-
-def _written(pcb_data, net_id):
-    """ledger -> the entries of `net_id` in it (None: the board has no such ledger). An entry of the failed-placement memo
-    counts at the present copper epoch only, and without it: the epoch numbers a state, and says nothing of it."""
-    out = {}
-    epoch = getattr(pcb_data, '_copper_epoch', 0)
-    for name in _WRITTEN:
-        led = getattr(pcb_data, name, None)
-        if led is None:
-            out[name] = None
-        elif name == '_via_unblock_blame':
-            out[name] = set(led.get(net_id) or ())
-        elif name == '_via_place_fail_memo':
-            out[name] = {k[:5] + k[6:] for k in led if k[0] == net_id and k[5] == epoch}
-        elif type(led) is dict:
-            out[name] = {k: v for k, v in led.items() if k[0] == net_id}
-        else:
-            out[name] = {k for k in led if k[0] == net_id}
-    return out
-
-
-def _written_since(was, now):
-    """what the call added: ledger -> its new or changed entries"""
-    out = {}
-    for name, a in was.items():
-        b = now[name]
-        if a is None or b is None:
-            continue
-        new = {k: v for k, v in b.items() if k not in a or a[k] != v} if type(b) is dict else b - a
-        if new:
-            out[name] = new
-    return out
-
-
-def _write(pcb_data, net_id, new):
-    epoch = getattr(pcb_data, '_copper_epoch', 0)
-    for name, got in new.items():
-        led = getattr(pcb_data, name)
-        if name == '_via_unblock_blame':
-            led.setdefault(net_id, set()).update(got)
-        elif name == '_via_place_fail_memo':
-            led.update(k[:5] + (epoch,) + k[5:] for k in got)
-        else:
-            led.update(got)
-
-
-def _table_parts(pcb_data, window) -> list:
-    """The rest of what a call in `window` reads off the board, as bytes: the parse's tables and `_READ_BESIDE`."""
-    parts = []
-    whole = vars(pcb_data.board_info)
-    for owner, name, v in ([('b', k, v) for k, v in sorted(vars(window.board_info).items())
-                               if k != 'min_clearance_used']          # one of the run's books: written, never read
-                           + [('w', k, v) for k, v in sorted(vars(window).items())
-                              if k[0] != '_' and k not in ('segments', 'vias', 'pads_by_net', 'board_info', 'zones')]):
-        the_boards = v is (whole if owner == 'b' else vars(pcb_data)).get(name)
-        parts += [owner.encode(), name.encode(), _static_bytes(v) if the_boards else _value_bytes(v)]
-    for name in _READ_BESIDE:
-        parts.append(_value_bytes(getattr(pcb_data, name, None)))
-    return parts
-
-
-def _attempt_key(pcb_data, net_id, gap, config, net_clearances, asked, was):
-    """A key of everything `_attempt_edge_here` reads (par.leaf), or None: this call is always worked out."""
-    try:
-        import fab_tiers
-        import keep_away
-        import par
-        from obstacle_map import resolve_hole_clearance
-        from plane_pad_tap import make_local_window
-        from routing_config import _RESCUE_DEPTH
-        if pcb_data.net_tie_exempt_pad_ids(net_id):
-            return None
-        if getattr(config, 'keep_away_cost', 0) > 0 and keep_away._state(config, pcb_data) is not None:
-            return None
-        cx, cy, half, half_y, _grid = gap_window(gap, config, asked['fit_gap'])
-        window = make_local_window(pcb_data, cx, cy, half, half_y)
-        parts = [b'attempt', _value_bytes(net_id), _value_bytes(tuple(gap)), _value_bytes(sorted(asked.items(), key=lambda kv: kv[0])),
-                 _config_digest(config), _value_bytes(net_clearances),
-                 repr((fab_tiers.get_escalation_policy(), env_knobs.TERMINAL_ESCALATION, _RESCUE_DEPTH[0],
-                       resolve_hole_clearance(window, config), defaults.MASK_KEEPOUTS)).encode()]
-        parts += _window_parts(window, net_id)
-        parts.append(_items_bytes(pcb_data.pads_by_net.get(net_id)))
-        parts += _table_parts(pcb_data, window)
-        for name, led in was.items():
-            if led is None or name == '_via_unblock_blame':        # (the blame is written here, never read)
-                parts.append(b'none' if led is None else b'some')
-            else:
-                parts.append(repr(sorted(led.items() if type(led) is dict else led, key=repr)).encode())
-        return par.key_of(*parts)
-    except Exception:                                          # noqa: BLE001
-        if env_knobs.PAR_CHECK:
-            raise
-        return None
-
-
 def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
-                  strict_endpoints: bool = False, island_points=None,
-                  endpoints=None, stats=None, fit_gap: bool = False,
-                  run_grid: bool = False, lifted=None, run_sizes: bool = False):
-    """`_attempt_edge_here`, or the answer it gave before to the same question on the same copper, in this process or in
-    one that ran ahead of it (par). What the call writes beside its answer goes with it: the tally of its searches,
-    its net's entries in the board's via ledgers and its rows in the run's books (clearance_ledger)."""
-    import clearance_ledger
-    import par
-    asked = dict(strict_endpoints=strict_endpoints, island_points=island_points, endpoints=endpoints, fit_gap=fit_gap,
-                 run_grid=run_grid, lifted=lifted, run_sizes=run_sizes)
-    if not par.wanted():
-        return _attempt_edge_here(pcb_data, net_id, gap, config, net_clearances, stats=stats, **asked)
-    was = _written(pcb_data, net_id)
-    here = [None]
-
-    def _work():
-        tally = {}
-        wrote = clearance_ledger.books_of_call(pcb_data.board_info)
-        try:
-            result, cfg = _attempt_edge_here(pcb_data, net_id, gap, config, net_clearances, stats=tally, **asked)
-        finally:
-            books = wrote()
-        here[0] = (result, cfg)
-        mine = vars(config)
-        moved = None if cfg is None else (
-            {k: v for k, v in vars(cfg).items() if k not in mine or mine[k] is not v}, [k for k in mine if k not in vars(cfg)])
-        return result, moved, tally, _written_since(was, _written(pcb_data, net_id)), books
-
-    result, moved, tally, new, books = par.leaf(_attempt_key(pcb_data, net_id, gap, config, net_clearances, asked, was),
-                                         _work, 'a gap')
-    if here[0] is not None and not env_knobs.PAR_CHECK:
-        result, cfg = here[0]
-    else:
-        if here[0] is None:
-            clearance_ledger.rewrite(pcb_data.board_info, books)
-        _write(pcb_data, net_id, new)
-        cfg = None
-        if moved is not None:
-            cfg = copy.copy(config)
-            vars(cfg).update(moved[0])
-            for k in moved[1]:
-                del vars(cfg)[k]
-    if stats is not None:
-        for k, v in tally.items():
-            stats[k] = stats.get(k, 0) + v
-    return result, cfg
-
-
-#: mm round a part's pads that an escape off one of its balls reads: its grid ends `exit_margin` + 0.5 past the array.
-_FANOUT_REACH = 5.0
-
-
-def _fanout_key(fp, pcb_data, net_id, asked, held):
-    """A key of everything the bare ball's fanout reads (par.leaf), or None."""
-    try:
-        import fab_tiers
-        import par
-        from bga_fanout.geometry import movable_passive
-        from plane_pad_tap import make_local_window
-        if getattr(pcb_data, '_fanout_plane_ways', False):
-            return None
-        xs, ys = [p.global_x for p in fp.pads], [p.global_y for p in fp.pads]
-        half = [(max(v) - min(v)) / 2.0 + _FANOUT_REACH for v in (xs, ys)]
-        window = make_local_window(pcb_data, (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0, *half)
-        # `held` is read only as: which foreign parts would a later step move? With none in reach both askings are one.
-        moves = [] if held else sorted(
-            o.reference for o in pcb_data.footprints.values() if o.reference != fp.reference
-            and movable_passive(o, pcb_data, [p for p in o.pads if any(str(l).endswith('.Cu') for l in p.layers)])
-            and any(min(xs) - _FANOUT_REACH <= p.global_x <= max(xs) + _FANOUT_REACH
-                    and min(ys) - _FANOUT_REACH <= p.global_y <= max(ys) + _FANOUT_REACH for p in o.pads))
-        parts = [b'fanout', fp.reference.encode('utf-8', 'surrogatepass'), _value_bytes(net_id), _value_bytes(moves),
-                 _value_bytes(sorted(asked.items(), key=lambda kv: kv[0])),
-                 repr((fab_tiers.get_escalation_policy(), fab_tiers._DEFAULT_TIER, sorted((fab_tiers._DEFAULT_OVERRIDES or {}).items()),
-                       sorted((fab_tiers._BOARD_FLOORS or {}).items(), key=repr), fab_tiers._BOARD_RULE_CLEARANCE,
-                       fab_tiers._VIA_HOLE_CLEARANCE, fab_tiers._BOARD_THICKNESS, env_knobs.TERMINAL_ESCALATION,
-                       defaults.MASK_KEEPOUTS)).encode()]
-        parts += _window_parts(window, net_id)
-        parts += _table_parts(pcb_data, window)
-        parts += [_items_bytes([x for x in items if x.net_id == net_id]) for items in (pcb_data.segments, pcb_data.vias)]
-        parts.append(_items_bytes(pcb_data.pads_by_net.get(net_id)))
-        return par.key_of(*parts)
-    except Exception:                                          # noqa: BLE001
-        if env_knobs.PAR_CHECK:
-            raise
-        return None
-
-
-def _fanout_of(fp, pcb_data, net_id, net_name, config, track_width, held):
-    """(tracks, vias) of the fanout ladder for one net's bare balls on `fp`; `held`: every foreign part is immovable
-    (`_fanout_all_foreign_immovable`). Under --escalation board an answer is kept (par.leaf), with what the call leaves
-    beside it: the run's via rule floors, its rows in the run's books and the marks on the board."""
-    import clearance_ledger
-    import fab_tiers
-    import par
-    from bga_fanout import generate_bga_fanout
-    asked = dict(net_filter=[net_name], layers=list(config.layers), track_width=track_width, clearance=config.clearance,
-                 via_size=config.via_size, via_drill=config.via_drill, escape_method='dogbone',
-                 layer_costs=getattr(config, 'layer_costs', None), plane_drop='off',
-                 # #1070: THIS run's drill floor, not the board's min_hole_to_hole.
-                 hole_to_hole_clearance=config.hole_to_hole_clearance,
-                 # #1529: the route step's own class map (ceiling-capped), not the file's.
-                 net_clearances=dict(config.net_clearances or {}))
-    here = [False]
-    marks = ('_fanout_immovable_refs', '_fanout_plan_report')
-
-    def _work():
-        here[0] = True
-        wrote = clearance_ledger.books_of_call(pcb_data.board_info)
-        if held:
-            pcb_data._fanout_all_foreign_immovable = True
-        try:
-            tracks, vias, *_ = generate_bga_fanout(fp, pcb_data, **asked)
-        finally:
-            books = wrote()
-            if held:
-                pcb_data._fanout_all_foreign_immovable = False
-        return (tracks, vias, fab_tiers.get_rule_via_floors(), books,
-                {k: getattr(pcb_data, k) for k in marks if hasattr(pcb_data, k)})
-
-    if not par.wanted():
-        return _work()[:2]
-    tracks, vias, floors, books, mark = par.leaf(_fanout_key(fp, pcb_data, net_id, asked, held), _work, 'a fanout')
-    if not here[0]:
-        clearance_ledger.rewrite(pcb_data.board_info, books)
-    if not here[0] or env_knobs.PAR_CHECK:
-        fab_tiers.set_rule_via_floors(floors)
-        for k, v in mark.items():
-            setattr(pcb_data, k, v)
-    return tracks, vias
-
-
-@in_rescue
-def _attempt_edge_here(pcb_data, net_id, gap, config, net_clearances,
                   strict_endpoints: bool = False, island_points=None,
                   endpoints=None, stats=None, fit_gap: bool = False,
                   run_grid: bool = False, lifted=None, run_sizes: bool = False):
@@ -1738,6 +1352,15 @@ def _attempt_edge_here(pcb_data, net_id, gap, config, net_clearances,
     cx, cy, half, half_y, fine_grid = gap_window(gap, config, fit_gap)
     window = make_local_window(pcb_data, cx, cy, half, half_y)
     scope_key = ('win', cx, cy, half) if half_y is None else ('win', cx, cy, half, half_y)
+    in_vain = pcb_data.__dict__.setdefault('_asked_in_vain', {})
+    asked = None if lifted else _asked_before(
+        pcb_data, window, net_id, config, net_clearances,
+        (gap, fit_gap, run_grid, run_sizes, strict_endpoints, sorted(map(repr, island_points or ())), repr(endpoints)))
+    if asked is not None and asked[0] in in_vain:
+        if stats is not None:
+            stats['before'] = stats.get('before', 0) + 1
+        return None, None
+    held = _held_against(pcb_data, net_id)
 
     # BGA exclusion zones are ADVISORY router policy, not DRC geometry -- and
     # the last-resort rescue is exactly where they turn self-defeating: the
@@ -1881,21 +1504,6 @@ def _attempt_edge_here(pcb_data, net_id, gap, config, net_clearances,
                             if src_over is not None and tgt_over is not None else None)
         except Exception:                                      # noqa: BLE001
             blocked_rows = None
-        # An exhausted search seen before (an earlier block of this board):
-        # the same map, seeds, fence and config end the same way -- skip it.
-        _xkey = _exhausted_key(net_id, cfg, src_over, tgt_over, bounds)
-        # (digested before the search: the search stamps its own terminals)
-        _xdig = _exact_digest(obstacles, window, net_id) if _xkey is not None else None
-        if _xdig is not None and _xkey in _EXHAUSTED and not par.CHECKING[0]:
-            if _xdig in _EXHAUSTED[_xkey]:
-                # (the next rung's `_repeats_search` reads it as searched)
-                searched = (cfg, src_over, tgt_over, blocked_rows,
-                            _EXHAUSTED[_xkey][_xdig])
-                _EXHAUSTED_HITS[0] += 1
-                print(f"    rescue rung skipped: the same search ran out "
-                      f"before on this board (net={net_id}, "
-                      f"{_EXHAUSTED_HITS[0]} skip(s))")
-                continue
         # (island_first: only the path is read from a rung's search)
         tick()
         result = route_net_with_obstacles(window, net_id, replace(cfg, island_first=True),
@@ -1904,8 +1512,6 @@ def _attempt_edge_here(pcb_data, net_id, gap, config, net_clearances,
                                           targets_override=tgt_over)
         _tally_search(stats, result)
         searched = (cfg, src_over, tgt_over, blocked_rows, result)
-        if _xdig is not None and (not result or result.get('failed')):
-            _EXHAUSTED.setdefault(_xkey, {})[_xdig] = result
         if result and not result.get('failed'):
             if _result_escapes_window(result, window, cfg):
                 print(f"    rescue rung rejected: route escaped the window "
@@ -1914,6 +1520,37 @@ def _attempt_edge_here(pcb_data, net_id, gap, config, net_clearances,
             if _tie_band_rejects(pcb_data, net_id, cfg, result, 'rescue rung'):
                 continue
             return result, cfg
+    if asked is not None and _held_against(pcb_data, net_id) == held:
+        in_vain[asked[0]] = asked[1]
+    return None, None
+
+
+def _nearer_the_edge(pcb_data, net_id, gap, config, net_clearances, nearest, **kw):
+    """(result, config) of a way for the gap that stands nearer to the board's
+    edge than the run holds copper, down to `nearest`, or (None, None): in its
+    own window, else the far one, and only where the edge reaches the window. Of
+    a few distances between the two the largest that has a way
+    (edge_descent)."""
+    def ask(mm, far):
+        return _attempt_edge(pcb_data, net_id, gap, replace(config, board_edge_clearance=mm), net_clearances,
+                             fit_gap=far, **kw)
+    for far in (False, True):
+        cx, cy, half, half_y, _grid = gap_window(gap, config, far)
+        half_y = half if half_y is None else half_y
+        if not edge_descent.in_reach(pcb_data, (cx - half, cy - half_y, cx + half, cy + half_y),
+                                     config.board_edge_clearance):
+            continue
+        got, lo, hi = ask(nearest, far), nearest, config.board_edge_clearance
+        if got[0] is None:
+            continue
+        for _ in range(3):
+            mid = round((lo + hi) / 2.0, 3)
+            more = ask(mid, far)
+            if more[0] is None:
+                hi = mid
+            else:
+                got, lo = more, mid
+        return got
     return None, None
 
 
@@ -1935,45 +1572,6 @@ def attempt_edge_at_last(pcb_data, net_id, gap, config, net_clearances, **kw):
     return (*got, got[0] is not None)
 
 
-def _ground(runs, shape, margin=0.0, rim=False):
-    """The cells (x, lo..hi) of `runs` (rows x, lo, hi from the window's corner) that a window of `shape` holds, as
-    (x0, y0, their mask from there), or None where it holds none. `margin`: the cells within it of one as well. `rim`:
-    less the cells all of whose eight neighbours are of them (beyond the window's edge counts as of them).
-
-    Worked in the box the cells lie in, not in the whole window: a net's copper is a sliver of it."""
-    import numpy as np
-    x = runs[:, 0]
-    lo, hi = np.maximum(runs[:, 1], 0), np.minimum(runs[:, 2], shape[1] - 1)
-    held = (x >= 0) & (x < shape[0]) & (lo <= hi)
-    if not held.any():
-        return None
-    x, lo, hi = x[held].astype(np.int64), lo[held].astype(np.int64), hi[held].astype(np.int64)
-    far = int(np.ceil(margin)) if margin > 0 else 0
-    x0, y0 = max(int(x.min()) - far, 0), max(int(lo.min()) - far, 0)
-    x1, y1 = min(int(x.max()) + far, shape[0] - 1), min(int(hi.max()) + far, shape[1] - 1)
-    w, h = x1 - x0 + 1, y1 - y0 + 1
-    # each run opens at its first cell and shuts past its last: the cells with more opened than shut
-    at, size = (x - x0) * (h + 1) - y0, w * (h + 1)
-    steps = np.bincount(at + lo, minlength=size) - np.bincount(at + hi + 1, minlength=size)
-    mask = np.cumsum(steps.reshape(w, h + 1), axis=1)[:, :h] > 0
-    if margin > 0:
-        from scipy import ndimage
-        mask = ndimage.distance_transform_edt(~mask) <= margin if not mask.all() else mask
-    if rim:
-        across = mask.copy()
-        across[1:] &= mask[:-1]
-        across[:-1] &= mask[1:]
-        across[0] &= x0 == 0
-        across[-1] &= x1 == shape[0] - 1
-        full = across.copy()
-        full[:, 1:] &= across[:, :-1]
-        full[:, :-1] &= across[:, 1:]
-        full[:, 0] &= y0 == 0
-        full[:, -1] &= y1 == shape[1] - 1
-        mask = mask & ~full
-    return x0, y0, mask
-
-
 def _price_lifted(obstacles, cfg, net_id, lifted, window):
     """THE GROUND OF COPPER TAKEN OFF THE BOARD FOR A SEARCH, PRICED -> the search's config.
 
@@ -1991,6 +1589,7 @@ def _price_lifted(obstacles, cfg, net_id, lifted, window):
     Vias and length decide, so the search is asked without its leaning to a layer's main direction, and at heuristic
     weight 1: a weighted search heads for the target first and takes a crossing where a way round it was cheaper."""
     import numpy as np
+    from scipy import ndimage
     from obstacle_cache import _NetItems, precompute_net_obstacles
     from routing_config import GridCoord
     coord, n_layers = GridCoord(cfg.grid_step), len(cfg.layers)
@@ -2002,25 +1601,25 @@ def _price_lifted(obstacles, cfg, net_id, lifted, window):
     bare = replace(window, pads_by_net={})
     stamp_cfg = replace(cfg, via_size=max(cfg.via_size, cfg.net_via(net_id)[0]))
     margins = cfg.track_margins_for_net(net_id)
-    grounds = [[] for _ in range(n_layers)]         # (each net's rim on the layer)
-    places = []                                     # (each net's closed via places)
+    track = np.zeros((n_layers,) + shape, dtype=np.int64)
+    via = np.zeros(shape, dtype=np.int64)
+    boxes = []
 
-    def _runs(cells, spans):
-        """rows (x, lo, hi) from the window's corner of cells (x, y) and spans (x, lo, hi)"""
-        return np.concatenate([cells[:, [0, 1, 1]], spans[:, :3]]).astype(np.int64) - (gx0, gy0, gy0)
-
-    def _priced(boxes, price):
-        """(x, y, price times the boxes that hold it) of the cells in any of them, on the map's grid"""
-        boxes = [g for g in boxes if g is not None]
-        if not boxes or price <= 0:
-            return ()
-        x0, y0 = min(g[0] for g in boxes), min(g[1] for g in boxes)
-        x1, y1 = (max(g[k] + g[2].shape[k] for g in boxes) for k in (0, 1))
-        times = np.zeros((x1 - x0, y1 - y0), dtype=np.int64)
-        for x, y, mask in boxes:
-            times[x - x0:x - x0 + mask.shape[0], y - y0:y - y0 + mask.shape[1]] += mask
-        x, y = np.nonzero(times)
-        return x + x0 + gx0, y + y0 + gy0, times[x, y] * price
+    def _patch(xs, lo, hi, m=0.0):
+        """the cells (x, lo..hi) the window holds and those within `m` cells of one -> (the box they lie in, a cell more round them where
+        the window has it, their mask there); None where there are none"""
+        xs, lo, hi = xs - gx0, np.maximum(lo - gy0, 0), np.minimum(hi - gy0, shape[1] - 1)
+        held = (xs >= 0) & (xs < shape[0]) & (lo <= hi)
+        if not held.any():
+            return None
+        xs, lo, hi, r = xs[held], lo[held], hi[held], int(math.ceil(m)) + 1
+        i0, i1 = max(int(xs.min()) - r, 0), min(int(xs.max()) + r + 1, shape[0])
+        j0, j1 = max(int(lo.min()) - r, 0), min(int(hi.max()) + r + 1, shape[1])
+        mask = np.zeros((i1 - i0, j1 - j0), dtype=bool)
+        for x, a, b in zip((xs - i0).tolist(), (lo - j0).tolist(), (hi - j0 + 1).tolist()):
+            mask[x, a:b] = True
+        boxes.append((i0, i1, j0, j1))
+        return np.s_[i0:i1, j0:j1], mask if m <= 0 else ndimage.distance_transform_edt(~mask) <= m
 
     for nid, copper in lifted:
         items = _NetItems()
@@ -2028,20 +1627,29 @@ def _price_lifted(obstacles, cfg, net_id, lifted, window):
             (items.vias if hasattr(o, 'drill') else items.segments).append(o)
         data = precompute_net_obstacles(bare, nid, stamp_cfg, _items=items)
         for li in range(n_layers):
-            runs = _runs(data.blocked_cells[data.blocked_cells[:, 2] == li],
-                         data.blocked_cell_spans[data.blocked_cell_spans[:, 3] == li])
-            # (the margin: a net wider than the stamps reserve has its search's own)
-            grounds[li].append(_ground(runs, shape, margins[li] if hasattr(margins, '__len__') else margins, rim=True))
-        places.append(_ground(_runs(data.blocked_vias, data.blocked_via_spans), shape))
-    for li, boxes in enumerate(grounds):
-        got = _priced(boxes, int(round(unit / 2)))
-        if len(got):
-            obstacles.set_layer_region_cost_batch(
-                np.column_stack([np.full(len(got[0]), li), *got]).astype(np.int32))
-    got = _priced(places, int(round(unit / _VIA_TIMES)))
-    if len(got):
-        for x, y, price in zip(*(v.tolist() for v in got)):
-            obstacles.set_stub_proximity(x, y, price)
+            c = data.blocked_cells[data.blocked_cells[:, 2] == li]
+            sp = data.blocked_cell_spans[data.blocked_cell_spans[:, 3] == li]
+            # (a net wider than the stamps reserve: its search's own margin)
+            got = _patch(np.r_[c[:, 0], sp[:, 0]], np.r_[c[:, 1], sp[:, 1]], np.r_[c[:, 1], sp[:, 2]],
+                         margins[li] if hasattr(margins, '__len__') else margins)
+            if got is not None:
+                at, near = got
+                inside = ndimage.binary_erosion(near, np.ones((3, 3), dtype=bool), border_value=1)
+                track[li][at] += (near & ~inside) * int(round(unit / 2))
+        v, sp = data.blocked_vias, data.blocked_via_spans
+        got = _patch(np.r_[v[:, 0], sp[:, 0]], np.r_[v[:, 1], sp[:, 1]], np.r_[v[:, 1], sp[:, 2]])
+        if got is not None:
+            via[got[0]] += got[1] * int(round(unit / _VIA_TIMES))
+    if boxes:
+        i0, i1, j0, j1 = (f(b[k] for b in boxes) for k, f in enumerate((min, max, min, max)))
+        track, via = track[:, i0:i1, j0:j1], via[i0:i1, j0:j1]
+        rows = np.argwhere(track > 0)
+        if len(rows):
+            obstacles.set_layer_region_cost_batch(np.column_stack(
+                [rows[:, 0], rows[:, 1] + i0 + gx0, rows[:, 2] + j0 + gy0, track[tuple(rows.T)]]).astype(np.int32))
+        rows = np.argwhere(via > 0)
+        obstacles.set_stub_proximity_batch(np.column_stack(
+            [rows[:, 0] + i0 + gx0, rows[:, 1] + j0 + gy0, via[tuple(rows.T)]]).astype(np.int32))
     return replace(cfg, heuristic_weight=1.0, direction_preference_cost=0, via_proximity_cost=float(_VIA_TIMES),
                    stub_proximity_cost=0)
 
@@ -2586,11 +2194,9 @@ def route_boxed_first(pcb_data, config, net_ids, net_clearances=None, keep=None,
     are asked again (at most plan_together's CUT_PASSES times). A net every gap of which is joined is returned: the
     loop lays it first with the plan's routes, and no later net of the run rips it. A net left open is the run's
     search's, as before."""
-    import pair_exchange as _px
     keep = dict(keep or {})
     if not net_ids:
         return {}
-    import par
     from plan_together import JOIN_MM, CUT_PASSES
     t0 = time.time()
     held = [x for r in keep.values() for x in r.get('new_segments') or ()], [x for r in keep.values() for x in r.get('new_vias') or ()]
@@ -2663,7 +2269,7 @@ def route_boxed_first(pcb_data, config, net_ids, net_clearances=None, keep=None,
     def _turn(ask):
         """one turn over `ask` on the board as it stands -> (got {net: edges}, open [nets left open]); the board as it was after"""
         got = {}
-        for net_id in par.spread(ticking(ask), lambda: len(got)):
+        for net_id in ticking(ask):
             e = _join(net_id, run_grid=True) or _join(net_id) if net_id in pcb_data.nets else None
             if e:
                 got[net_id] = e
@@ -2696,7 +2302,7 @@ def route_boxed_first(pcb_data, config, net_ids, net_clearances=None, keep=None,
             nets = sorted(nid for nid, ps in pcb_data.pads_by_net.items()
                           if nid and nid not in mine and (scope is None or nid in scope)
                           and len(ps) > 1 and any(_near(p) for p in ps))
-            for nid in par.spread(ticking(nets), lambda: len(cut)):
+            for nid in ticking(nets):
                 num, cp, cpads = _net_component_info(pcb_data, nid)
                 if num <= 1:
                     continue
@@ -2764,11 +2370,7 @@ def route_boxed_first(pcb_data, config, net_ids, net_clearances=None, keep=None,
     out = {}
     for net_id, edges in got.items():
         segs, vias = _copper([edges])
-        for _r, u in edges:
-            if u.clearance < config.clearance - 1e-9:
-                from plane_pad_tap import note_clearance_used
-                note_clearance_used(pcb_data, u.clearance, net_id=net_id, requested=config.clearance,
-                                    site='net routed first at the fine grid')
+        _note_rungs(pcb_data, config, [(net_id, u, r) for r, u in edges], 'net routed first at the fine grid')
         widths = sorted({round(float(x.width), 4) for x in segs})
         print(f"  Routed first at grid {min(u.grid_step for _r, u in edges):g}: {pcb_data.nets[net_id].name} "
               f"({len(segs)} segs, {len(vias)} vias, track {'/'.join(f'{w:g}' for w in widths)})")
@@ -2784,7 +2386,7 @@ def _rejoin_parts(pcb_data, net_id, config, net_clearances, parts_goal, used_out
     """The net's parts joined again by this module's search, each way laid as it is found, until it stands in no more
     than `parts_goal` parts -> its part count after (the ways it laid stay on the board; the caller undoes them). A way
     that leaves the net in no fewer parts is taken back at once. `used_out`: a list each kept way's (net id, rung
-    config) is appended to, for the caller to disclose once it keeps them (_note_rungs)."""
+    config, way) is appended to, for the caller to disclose once it keeps them (_note_rungs)."""
     from pcb_modification import add_route_to_pcb_data, remove_route_from_pcb_data
     num, comp_points, comp_pads = _net_component_info(pcb_data, net_id)
     failed, tries = set(), _gap_tries(num)
@@ -2820,18 +2422,19 @@ def _rejoin_parts(pcb_data, net_id, config, net_clearances, parts_goal, used_out
             continue
         num = n2
         if used_out is not None:
-            used_out.append((net_id, used))
+            used_out.append((net_id, used, result))
     return num
 
 
 def _note_rungs(pcb_data, config, used, site):
-    """the narrowings of the ways a transaction KEPT, each against the sizes its net was asked at (`used`: [(net id,
-    rung config)] from _rejoin_parts): a clearance below the run's (note_clearance_used, which also lowers the
-    board's running minimum), a narrower track, a smaller via (fab_tiers.note_narrowing) -- as the rescue's own joins
-    disclose theirs"""
+    """the narrowings of the ways KEPT, each against the sizes its net was asked at (`used`: [(net id, rung config,
+    way)], as _rejoin_parts gives them; the way may be left out): a clearance below the run's (note_clearance_used,
+    which also lowers the board's running minimum), a narrower track, a smaller via (fab_tiers.note_narrowing) -- as
+    the rescue's own joins disclose theirs. The track is the way's, as drawn: one asked at its net's own width may
+    have a neck in it."""
     from fab_tiers import note_narrowing
     from plane_pad_tap import note_clearance_used
-    for nid, u in used:
+    for nid, u, *way in used:
         if u is None:
             continue
         name = getattr((getattr(pcb_data, 'nets', None) or {}).get(nid), 'name', None)
@@ -2839,8 +2442,10 @@ def _note_rungs(pcb_data, config, used, site):
             note_clearance_used(pcb_data, u.clearance, net_id=nid, requested=config.clearance, site=site)
         try:
             L0 = config.layers[0]
-            note_narrowing(nid, 'track_width', config.get_net_track_width(nid, L0), u.get_net_track_width(nid, L0),
-                           site, net_name=name)
+            tracks = [(config.get_net_track_width(nid, s.layer), s.width) for r in way for s in r['new_segments']]
+            note_narrowing(nid, 'track_width',
+                           *max(tracks or [(config.get_net_track_width(nid, L0), u.get_net_track_width(nid, L0))],
+                                key=lambda w: w[0] - w[1]), site, net_name=name)
             note_narrowing(nid, 'via_diameter', config.net_via(nid)[0], u.net_via(nid)[0], site, net_name=name)
         except Exception:                                       # noqa: BLE001
             pass
@@ -2937,7 +2542,6 @@ def _exchange_boxes(gap):
 def _exchange_windows(gap):
     """The windows the rescue asks a gap's exchange in: _exchange_boxes (the box, then the pockets) under
     `--escalation board` (pair_exchange.opt_in, #2244); otherwise the gap's whole box alone."""
-    import pair_exchange as _px
     wins = _exchange_boxes(gap)
     return wins if _px.opt_in() else wins[:1]
 
@@ -2946,7 +2550,6 @@ def _nets_round_ends(pcb_data, config, gap, owner):
     """How many nets box the gap's more walled end in: the most, over its two ends, of the nets whose routes of
     this run (`owner`: copper id -> net) lie within pair_exchange.stranded_margin of the end -- two track channels of
     the run's own width and clearance, the copper that can wall an escape."""
-    import pair_exchange as _px
     margin = _px.stranded_margin(float(getattr(config, 'track_width', 0.0) or 0.0),
                                  float(getattr(config, 'clearance', 0.0) or 0.0))
     segs = [(owner[id(s)], s.start_x, s.start_y, s.end_x, s.end_y) for s in pcb_data.segments if id(s) in owner]
@@ -2958,7 +2561,6 @@ def _nets_round_ends(pcb_data, config, gap, owner):
 def _spend_exchange():
     """One pockets' exchange kept nothing: spend it from the board's budget (pair_exchange.budget_*), and say so once
     when that was the last."""
-    import pair_exchange as _px
     n = _px.budget_spend('exchange')
     if n == defaults.EXCHANGE_NOT_KEPT_BUDGET:
         print(f"    exchange budget spent ({n} not kept on this board): no further pockets asked")
@@ -2987,7 +2589,6 @@ def _exchange_gap(state, net_id, gap, island_points, net_clearances, boxes=None,
     from kicad_parser import is_immutable_copper
     from protected_nets import exchange_refusal
     from rip_restore import _conflict_sweep
-    import pair_exchange as _px
     k8 = _px.opt_in()     # pockets, budgets and the tap guard: --escalation board only (#2244)
     extra = k8 and boxes is not None and len(boxes) > 1     # the pockets: asked on top of the default path's box
     if extra and not _px.budget_left('exchange', defaults.EXCHANGE_NOT_KEPT_BUDGET):
@@ -3159,15 +2760,16 @@ def _replan(pcb_data, config, nets, net_clearances, taps=()):
         pads = {t['tap'].rpartition(' at ')[2].split(' ')[0].rpartition('.') for t in taps}
         kw = dict(taps=PT.tap_nets(pcb_data, poured, pieces=True),
                   tap_pads={(ref, num) for ref, _dot, num in pads})
-    base = PT.plan_base(pcb_data, config, list(nets) + poured, net_clearances)
-    small, small_ = PT.plan_small(pcb_data, config, list(nets) + poured, net_clearances)
-    routes, rep = PT.plan_routes(pcb_data, config, list(nets), base, rounds=PT.ROUNDS, small=small, net_clearances=net_clearances, **kw)
+    of_plan = PT.at_rule_width(config, list(nets))
+    base = PT.plan_base(pcb_data, of_plan, list(nets) + poured, net_clearances)
+    small, small_ = PT.plan_small(pcb_data, of_plan, list(nets) + poured, net_clearances)
+    routes, rep = PT.plan_routes(pcb_data, of_plan, list(nets), base, rounds=PT.ROUNDS, small=small, net_clearances=net_clearances, **kw)
     small = (*small_, rep['small']) if small_ else None
     asked = {t['tap'] for t in taps}
-    joints = PT._idle_joints(pcb_data, config, small)
-    again = PT.tap_results(config, [t for t in rep.pop('tap_routes', []) if t[1] in asked], small, joints)
-    found = PT.route_results(config, routes, small, joints)
-    PT.draw_wide(pcb_data, config, found, again)
+    joints = PT._idle_joints(pcb_data, of_plan, small)
+    again = PT.tap_results(of_plan, [t for t in rep.pop('tap_routes', []) if t[1] in asked], small, joints)
+    found = PT.route_results(of_plan, routes, small, joints)
+    PT.draw_wide(pcb_data, of_plan, found, again)
     for r in list(found.values()) + again:
         pcb_data.segments.extend(r['new_segments'])
         pcb_data.vias.extend(r['new_vias'])
@@ -3426,7 +3028,7 @@ def plan_gives_way(state, single_ended_nets, net_clearances=None, cancel_check=N
         and not a net this pass gave a way"""
         kept = [n for n, r in routed.items() if r and n in pcb_data.nets and pcb_data.nets[n].name in PT.KEPT
                 and n not in rippers]
-        return sorted(PT.plannable_ids(pcb_data, config, kept, ncl))
+        return sorted(PT.plannable_ids(pcb_data, PT.at_rule_width(config, kept), kept, ncl))
 
     t0 = time.time()
     summary = {'asked': 0, 'recovered': [], 'left': [], 'moved': {}, 'not_asked': {}}
@@ -3584,10 +3186,34 @@ def rescue_candidates(pcb_data, routed_results, single_ended_nets):
     return candidates + restores
 
 
-@in_rescue
+def rescue_by_the_edge(state, single_ended_nets, **kw):
+    """The nets still open for which the board is too narrow at the distance from
+    its edge that its Board Setup asks, once more nearer to it (edge_descent).
+    Asked after every other pass of the run, and only of a net that no order of
+    routing joins as far off and some does nearer. The summary of
+    `rescue_failed_nets`, or None where there is no such net."""
+    pcb_data, config = state.pcb_data, state.config
+    nearest = edge_descent.least(config, pcb_data)
+    if nearest is None or not env_knobs.NET_RESCUE:
+        return None
+    if getattr(config, 'final_reconcile', True):    # (the run itself, not a lap of it)
+        edge_descent.FREE.clear()
+    named = {nid: name for name, nid, _kind in rescue_candidates(pcb_data, state.routed_results, single_ended_nets)
+             if name not in edge_descent.FREE and edge_descent.nameable(name)}
+    held = edge_descent.ruled(pcb_data, config, named)
+    shut = edge_descent.walled_in(pcb_data, config, set(named) - held, nearest)
+    edge_descent.FREE.update(name for nid, name in named.items() if nid not in shut)
+    if not shut:
+        return None
+    with edge_descent.bands_lifted(pcb_data):
+        return rescue_failed_nets(state, [(named[n], n) for n in shut], nearest=nearest, **kw)
+
+
 def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
-                       progress_callback=None, cancel_check=None):
+                       progress_callback=None, cancel_check=None, nearest=None):
     """Scoped fine-parameter rescue for every still-failed/partial net.
+    ``nearest``: the pass of `rescue_by_the_edge`, whose one ask may stand
+    that near to the board's edge.
 
     Returns a summary dict ({'attempted', 'recovered', 'improved',
     'unchanged', 'pads_reconnected', 'widths', 'time'}) or None when there was
@@ -3624,17 +3250,24 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
     # nets' pads: they are no copper, no net stays open for one, and their room
     # is still free, for every other net keeps off it (mask_openings). The run
     # names the nets that went through one.
-    last_ask = min(_order('RESCUE_ASKS'), 3 if mask_openings.bind(pcb_data, config) else 2)
+    # (The pass of rescue_by_the_edge has one ask of its own, 4.)
+    first_ask = 0 if nearest is None else 4
+    from pair_exchange import order as _order
+    last_ask = min(_order('RESCUE_ASKS'),
+                   4 if nearest is not None else 3 if mask_openings.bind(pcb_data, config) else 2)
 
-    print(f"\nPer-net fine-parameter rescue (#331/#371): "
-          f"{len(candidates)} candidate net(s)")
+    if nearest is None:
+        print(f"\nPer-net fine-parameter rescue (#331/#371): "
+              f"{len(candidates)} candidate net(s)")
+    else:
+        print(f"\nToo narrow a board for the {config.board_edge_clearance:g} mm it asks from its edge: "
+              f"{len(candidates)} net(s) asked once more, down to {nearest:g} mm from it")
     summary = {'attempted': 0, 'recovered': [], 'improved': [],
                'unchanged': [], 'pads_reconnected': 0, 'widths': {},
                'time': 0.0}
     pass_start = time.time()
 
-    import par
-    for _cand_idx, (net_name, net_id, kind) in par.spread(enumerate(candidates), par.copper_of(pcb_data)):
+    for _cand_idx, (net_name, net_id, kind) in enumerate(candidates):
         if cancel_check and cancel_check():
             print("  Rescue cancelled")
             break
@@ -3662,7 +3295,7 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
         # #666: post-route it strands moved caps' joints, measured 6->13).
         tap_results = []
         num_start = num0
-        if env_knobs.BARE_PAD_ESCAPE:
+        if env_knobs.BARE_PAD_ESCAPE and nearest is None:
             from plane_pad_tap import tap_pad_with_escalation
             from kicad_parser import Segment as _Seg, Via as _Via
             try:
@@ -3740,11 +3373,36 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                     _capmv666 = []
                     if _fp is not None and len(_fp.pads) >= 12:
                         try:
+                            from bga_fanout import generate_bga_fanout
                             # Post-route: nothing will move a cap off a
                             # rescue via -- every foreign passive is
                             # immovable for via legality (see
                             # immovable_foreign_pads).
-                            _ft, _fv = _fanout_of(_fp, pcb_data, net_id, net_name, config, _fan_tw, True)
+                            pcb_data._fanout_all_foreign_immovable = True
+                            try:
+                                _ft, _fv, *_ = generate_bga_fanout(
+                                    _fp, pcb_data, net_filter=[net_name],
+                                    layers=list(config.layers),
+                                    track_width=_fan_tw,
+                                    clearance=config.clearance,
+                                    via_size=config.via_size,
+                                    via_drill=config.via_drill,
+                                    escape_method='dogbone',
+                                    layer_costs=getattr(config,
+                                                        'layer_costs',
+                                                        None),
+                                    plane_drop='off',
+                                    # #1070: THIS run's drill floor, not
+                                    # the board's min_hole_to_hole.
+                                    hole_to_hole_clearance=(
+                                        config.hole_to_hole_clearance),
+                                    # #1529: the route step's own class
+                                    # map (ceiling-capped), not the file's.
+                                    net_clearances=dict(
+                                        config.net_clearances or {}))
+                            finally:
+                                pcb_data._fanout_all_foreign_immovable = \
+                                    False
                         except (Exception, SystemExit) as _fe:
                             print(f"    (fanout-rescue error for "
                                   f"{_pad.component_ref}.{_pad.pad_number}:"
@@ -3770,7 +3428,21 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                         if not _got_own \
                                 and env_knobs.RESCUE_CAP_MOVE:
                             try:
-                                _ft, _fv = _fanout_of(_fp, pcb_data, net_id, net_name, config, _fan_tw, False)
+                                _ft, _fv, *_ = generate_bga_fanout(
+                                    _fp, pcb_data, net_filter=[net_name],
+                                    layers=list(config.layers),
+                                    track_width=_fan_tw,
+                                    clearance=config.clearance,
+                                    via_size=config.via_size,
+                                    via_drill=config.via_drill,
+                                    escape_method='dogbone',
+                                    layer_costs=getattr(
+                                        config, 'layer_costs', None),
+                                    plane_drop='off',
+                                    hole_to_hole_clearance=(
+                                        config.hole_to_hole_clearance),
+                                    net_clearances=dict(
+                                        config.net_clearances or {}))
                             except (Exception, SystemExit):
                                 _ft, _fv = [], []
                             if _ft or _fv:
@@ -3886,7 +3558,7 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                     # only the board's vias, and this escape's own drills are
                     # not on it yet.
                     if _short666 is None and _drills_too_close(
-                            _gvias, config.hole_to_hole_clearance):
+                            _gvias, own_net_hole_spacing(config)):
                         _short666 = 'via'
                     # ...and against the pour islands this run must not cut
                     # (#1260, #1783): the fanout ladder's maps never get them,
@@ -4025,7 +3697,7 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
         # of the far ways' copper.
         far_mark = None
         far_keys = []       # the gaps a far way joined
-        turn = 0
+        turn = first_ask
         failed_gaps = set()
         attempts = 0
         num = num0
@@ -4076,7 +3748,7 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
             # and a move.
             result = used_cfg = None
             poured, moved = {}, {}
-            ask = seen.get(key, 0)
+            ask = seen.get(key, first_ask)
             while result is None and ask <= turn:
                 if ask and cancel_check and cancel_check():
                     break
@@ -4113,9 +3785,8 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                     # No way in either window: where another net's route of
                     # this run takes the only one, a transaction moves it
                     # (_exchange_gap, which checks the pours itself).
-                    # (the gap's whole box first, then the pockets round
-                    # its ends: _exchange_boxes)
-                    # (opt-in, #2244: the whole box alone otherwise)
+                    # (the gap's whole box first, then, opt-in (#2244), the
+                    # pockets round its ends: _exchange_windows)
                     _asked = []
                     for _boxes in _exchange_windows(gap):
                         exch = _exchange_gap(state, net_id, gap, _isl, net_clearances,
@@ -4123,14 +3794,18 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                         if exch is not None:
                             result, used_cfg, moved = exch
                             break
-                else:
+                elif ask == 3:
                     with mask_openings.lifted(pcb_data):
                         for _far in (False, True):
                             if result is None:
                                 result, used_cfg = _attempt_edge(
                                     pcb_data, net_id, gap, config, net_clearances,
                                     island_points=_isl, stats=_gst, fit_gap=_far)
-                if ask in (1, 3) and result is not None:
+                else:
+                    result, used_cfg = _nearer_the_edge(
+                        pcb_data, net_id, gap, config, net_clearances, nearest,
+                        island_points=_isl, stats=_gst)
+                if ask in (1, 3, 4) and result is not None:
                     poured = {n: _net_component_info(pcb_data, n)[0]
                               for n in _pour_nets_reached(
                                   pcb_data, net_id, result['new_segments'],
@@ -4232,6 +3907,10 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
         for _clearance in notes:
             note_clearance_used(pcb_data, _clearance, net_id=net_id,
                                 requested=config.clearance, site='net rescue')
+        if nearest is not None and edge_results:
+            edge_descent.note(pcb_data, net_id, config.board_edge_clearance,
+                              [s for r in edge_results for s in r['new_segments']],
+                              [v for r in edge_results for v in r.get('new_vias') or []])
 
         if tap_results and num <= 1:
             tap_results = _withdraw_unused_escapes(pcb_data, net_id,
@@ -4808,7 +4487,6 @@ def own_requirement_retry(state, single_ended_nets, net_clearances=None,
     return summary if summary['attempted'] else None
 
 
-@in_rescue
 def terminal_geometry_escalation(state, single_ended_nets, net_clearances=None,
                                  progress_callback=None, cancel_check=None):
     """Post-rescue terminal geometry escalation ("better than shipping

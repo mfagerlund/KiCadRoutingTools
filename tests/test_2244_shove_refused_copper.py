@@ -639,8 +639,6 @@ def row13_artwork(tmp):
 
 def main():
     # the stand-ins for the DRCs note what they are asked: in this process
-    import env_knobs
-    env_knobs.CORES = 1
     rows = (row1_corner, row2_weld, row3_tolerance, row4_round_it, row5_mixed,
             row6_near, row7_hole, row8_joint, row9_masked,
             row10_old_items, row11_fine_row, row12_opening, row13_artwork)

@@ -35,6 +35,13 @@ Checks:
      it, re-escapes those balls at the rule, leaves no ball it had escaped
      bare (the first escape is the last rung), and names in LAST_HOLE_RULES
      exactly the rows its copper still has.
+     In a run that promised the board's rules (`fab_tiers.rules_are_promised`)
+     neither lays an escape inside a rule: it comes off, its net among the
+     failed, left to the route step.
+  G. the ground via beside a differential pair, whose last search asks round
+     its planned site on a window of the board: beside another net's via and
+     beside a plated pad the site it takes keeps the rule, where without the
+     rule it takes a nearer one.
   The gate and the passes read the board's rules through the routing
   chokepoint (`check_drc.board_design_rules`), the table a step's
   `config.rules` holds.
@@ -188,9 +195,21 @@ def own_copper(td):
        "one 0.26 mm from it is allowed")
 
 
+@contextlib.contextmanager
+def promised():
+    """a run that promised the board's rules (--escalation off, or board with no class ceiling)"""
+    import fab_tiers
+    kept, writes = fab_tiers.get_escalation_policy(), fab_tiers.project_writeback()
+    fab_tiers.set_escalation_policy('off')
+    try:
+        yield
+    finally:
+        fab_tiers.set_escalation_policy(*kept, writeback=writes)
+
+
 def passes(td):
     print("F. the call's copper, graded once the engines are done")
-    from fanout_hole_rule import hole_disclose
+    from fanout_hole_rule import hole_disclose, hole_take_off
     from check_drc import board_design_rules, hole_rule_step_grade
     from kicad_parser import parse_kicad_pcb
     pcb = parse_kicad_pcb(stage(os.path.join(td, 'f_track'), 'track_fits'))
@@ -211,12 +230,19 @@ def passes(td):
                f"a track 0.250 mm from the hole is kept and named: {grade}")
         else:
             ok(grade == [] and buf.getvalue() == '', "0.270 mm from it: nothing named")
+        # (a run that promised the board's rules lays no escape inside one)
+        with contextlib.redirect_stdout(buf):
+            any_run = hole_take_off(pcb, pcb.pads_by_net[sig], tracks, [], ['X'])
+            with promised():
+                kept_run = hole_take_off(pcb, pcb.pads_by_net[sig], tracks, [], ['X'])
+        ok(any_run == (tracks, [], ['X']) and kept_run == (([], [], ['X', 'SIG']) if named else any_run),
+           f"a run that promised the rules {'takes it off, its net left to the route step' if named else 'keeps it'}")
 
     import bga_fanout
     import test_fanout_through_via_layers as bgafix
     from bga_fanout import generate_bga_fanout
     got = {}
-    for tag, rule in (('none', None), ('rule', 0.25)):
+    for tag, rule in (('none', None), ('rule', 0.25), ('kept', 0.25)):
         sub = os.path.join(td, 'f_bga_' + tag)
         os.makedirs(sub)
         pcb = bgafix.fixture('F')
@@ -228,7 +254,7 @@ def passes(td):
                 fh.write(f'(version 1)\n(rule "holes"\n  (constraint hole_clearance '
                          f'(min {rule}mm)))\n')
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        with contextlib.redirect_stdout(buf), promised() if tag == 'kept' else contextlib.nullcontext():
             t, v, _rm, failed = generate_bga_fanout(
                 pcb.footprints['U1'], pcb, net_filter=[n.name for n in pcb.nets.values()],
                 layers=list(bgafix.CU), track_width=0.1, clearance=0.1, via_size=0.25,
@@ -245,6 +271,31 @@ def passes(td):
     still = hole_rule_step_grade(pcb, board_design_rules(pcb), t, v)
     ok(disclosed == still, f"LAST_HOLE_RULES names exactly the rows left: {disclosed}")
     ok(got['none'][5] == [], "and nothing with no rule")
+    pcb, t, v, bare, _log, disclosed = got['kept']
+    ok(still and hole_rule_step_grade(pcb, board_design_rules(pcb), t, v) == [] == disclosed and bare > failed and (t or v),
+       f"a run that promised the rules lays no escape inside one: {len(bare - failed)} net(s) more left to the route step")
+
+
+def beside_a_pair(td):
+    print("G. the ground via beside a differential pair")
+    import math
+    from check_drc import board_design_rules
+    from diff_pair_routing import _gnd_via_ring_site
+    from kicad_parser import parse_kicad_pcb
+    from routing_config import GridRouteConfig
+    for what, name in (("another net's via", 'track_fits'), ('a plated pad', 'pth_fits')):
+        kept = []
+        for tag, dru in (('ruled', None), ('none', '(version 1)\n')):
+            with contextlib.redirect_stdout(io.StringIO()):
+                pcb = parse_kicad_pcb(stage(os.path.join(td, f'g_{name}_{tag}'), name, dru=dru))
+            net = next(i for i, n in pcb.nets.items() if n.name == 'SIG')
+            cfg = GridRouteConfig(layers=['F.Cu', 'B.Cu'], clearance=0.0889, via_size=0.4, via_drill=0.2)
+            cfg.rules = board_design_rules(pcb)
+            # planned 0.45 mm beside a hole at (15, 6) with 0.6 mm of copper round it: too near for the clearance
+            site = _gnd_via_ring_site([(15.45, 6.0)], (15.45, 6.0), cfg, net, pcb, (), [], [], [])
+            kept.append(site and math.hypot(site[0] - 15, site[1] - 6) - 0.3 - 0.1)
+        ok(None not in kept and kept[1] < 0.254 <= kept[0] + 1e-6,
+           f"that copper beside {what} stands {kept[0]} mm from its hole ({kept[1]} without the rule)")
 
 
 def main():
@@ -254,6 +305,7 @@ def main():
         tap(td)
         own_copper(td)
         passes(td)
+        beside_a_pair(td)
     asked()
     if FAILS:
         print(f"\nFAILED ({len(FAILS)}):")

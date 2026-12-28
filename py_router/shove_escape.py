@@ -35,7 +35,6 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__),
 import rust_alloc  # noqa: F401  (before grid_router loads, #419)
 from grid_router import (ShovePolys, shove_groups, shove_search, shove_stamp,
                          shove_pt_seg as _pt_seg, shove_seg_seg as _seg_seg)
-import par
 import routing_defaults as defaults
 from mask_artwork import routing_keepouts
 from net_keepouts import derive_mating_keepouts
@@ -406,7 +405,6 @@ class Board:
                         + list(rules.track_min_of.values())
                         + [max(v) for v in rules.via_min_of.values()]) / 2
         self.paths = {}           # what _search found, by all it read
-        self.stage = None         # the stage run, where its searches are kept
         self.nets = {o.net for os in (self.segs, self.vias, self.pads)
                      for o in os}
         self.asked = {}           # net -> what most_asked said
@@ -722,7 +720,7 @@ class _Win:
                           for op in it[5]], float).reshape(-1, 5),
                 [it[4] for it in items]
                 if any(it[4] is not None for it in items) else None,
-                par.threads())
+                1)
 
 
 SHUT, ADD, RAMP = 0, 1, 2         # what an item does to a cell (_Win.stamp)
@@ -989,15 +987,7 @@ def _search(bd, net, src, dst, box, walls, pour=False, at=None):
     of the stage, ask for the same search on the same copper many times."""
     key = _search_key(bd, net, src, dst, box, walls, pour, at)
     if key not in bd.paths:
-        # (`stage` stands for what no search of one stage run sees change; the
-        # pour's islands do, and `key` does not say them)
-        bd.paths[key] = par.leaf(
-            None if bd.stage is None else par.key_of(
-                'shove path', bd.stage, key,
-                [(l, len(p), np.asarray(p, float).tobytes())
-                 for l, p in bd.pours.get(net) or ()] if pour else ''),
-            lambda: _find_path(bd, net, src, dst, box, walls, pour, at),
-            'a shove path')
+        bd.paths[key] = _find_path(bd, net, src, dst, box, walls, pour, at)
     return bd.paths[key]
 
 
@@ -1657,7 +1647,7 @@ def walk(bd: Board, net, pads, steps, tag=0, name=str, log=print):
     as on a board of few nets.
     Returns (closed, steps taken, True when it ended so)."""
     start = bd.snapshot()
-    paths, stage, parts = bd.paths, bd.stage, bd.parts
+    paths, parts = bd.paths, bd.parts
     state = dict(target=(net, pads), open=(net, None), moved=[], first={},
                  widths={})
     pen, done, ends, met = Counter(), False, Counter(), {net}
@@ -1667,31 +1657,27 @@ def walk(bd: Board, net, pads, steps, tag=0, name=str, log=print):
         was."""
         snap = bd.snapshot()
         # (the searches of a try are its own: no other asks for them again)
-        bd.paths, bd.stage = {}, None
+        bd.paths = {}
         try:
             score, why, n, _best = _walk_try(bd, state, seed, pen)
             return (score, why, n, None if score is None else bd.paths,
                     sorted(bd.cuts))
         finally:
             bd.restore(snap)
-            bd.paths, bd.stage = paths, stage
+            bd.paths = paths
 
     def _round():
         return min(pen[v] for v in met) >= defaults.SHOVE_WALK_VISITS
     try:
         bd.parts = defaults.SHOVE_WALK_PARTS
         for step in range(steps):
-            here = None if stage is None else par.key_of(
-                'shove walk', stage, net, tag, step, _copper(bd))
             got = []
             # (few nets to move: few tries that differ)
             many = min(defaults.SHOVE_WALK_BATCH,
                        len(met) if step else defaults.SHOVE_WALK_BATCH)
-            for k in par.spread(range(many)):
+            for k in range(many):
                 seed = f'{net}/{tag}/{step}/{k}'
-                got.append((par.leaf(
-                    here and par.key_of(here, k), lambda: _one(seed),
-                    'a shove walk'), seed))
+                got.append((_one(seed), seed))
             ends.update(g[1] for g, _s in got)
             met.update(v for g, _s in got for v in g[4])
             some = [(g[0], k) for k, (g, _s) in enumerate(got)
@@ -1703,10 +1689,9 @@ def walk(bd: Board, net, pads, steps, tag=0, name=str, log=print):
                     break
                 continue
             (_score, _why, n, bd.paths, _cut_nets), seed = got[min(some)[1]]
-            bd.stage = None
             score, _why, n, best = _walk_try(bd, state, seed, pen)
             pen[stood] += 1
-            bd.paths, bd.stage = paths, stage
+            bd.paths = paths
             if score == -1:
                 done = True
                 _widen(bd, best)
@@ -1728,18 +1713,9 @@ def walk(bd: Board, net, pads, steps, tag=0, name=str, log=print):
         return False, step + 1, _round()
     finally:
         bd.base, bd.cuts, bd.lanes, bd.parts = None, None, [], parts
-        bd.paths, bd.stage = paths, stage
+        bd.paths = paths
         if not done:
             bd.restore(start)
-
-
-def _copper(bd):
-    """A digest of the copper on the board bd."""
-    return hashlib.sha1(repr((
-        [(s.net, s.x1, s.y1, s.x2, s.y2, s.w, s.layer, s.new)
-         for s in bd.segs],
-        [(v.net, v.x, v.y, v.size, v.drill, v.new) for v in bd.vias],
-    )).encode()).digest()
 
 
 def _cut_widths(bd, net, hits):

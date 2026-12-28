@@ -86,6 +86,11 @@ def overlay(pcb_data, config, net_id):
     return got
 
 
+def _via_cells(obstacles, rung):
+    return np.asarray(obstacles.blocked_via_cells_at_rung(rung),
+                      dtype=np.int32).reshape(-1, 2)
+
+
 def add(obstacles, pcb_data, config, net_id):
     """Merge `net_id`'s overlay into `obstacles`. Returns what `remove` takes
     to undo it, or None where nothing was added."""
@@ -97,10 +102,10 @@ def add(obstacles, pcb_data, config, net_id):
     # strip the overlay's, so that the two undo each other exactly.
     for r in populated_via_rungs(over):
         while over.rung_len(r):
-            over.remove_blocked_vias_rung_batch(r, over.blocked_via_cells_at_rung_array(r))
+            over.remove_blocked_vias_rung_batch(r, _via_cells(over, r))
     # The overlay is built at the net's own via, so its one via map is the
     # keep-out for whichever rung the net is searched at.
-    vias = np.asarray(over.blocked_via_cells_at_rung_array(0), dtype=np.int32).reshape(-1, 2)
+    vias = _via_cells(over, 0)
     rungs = populated_via_rungs(obstacles) if len(vias) else []
     obstacles.merge_blocked_from(over)
     for r in rungs:

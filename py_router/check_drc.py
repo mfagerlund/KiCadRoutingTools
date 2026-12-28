@@ -3407,7 +3407,7 @@ class HoleRuleBinder:
             self.walk.append((r, ast, spec.get('min') or 0.0))
         #: the widest value a reporting rule asks, 0.0 with none
         self.reach = max([mn for r, _a, mn in self.walk
-                          if r.severity not in ('ignore', 'exclusion')] or [0.0])
+                          if r.severity != 'ignore'] or [0.0])
         self.ctx = ('hole_clearance', dr._net_name_set()) if self.walk else None
         #: rule name -> why its condition is not read here
         self.unread: Dict[str, str] = {}
@@ -3467,7 +3467,7 @@ class HoleRuleBinder:
                 return 'unknown'
             if got is None:
                 continue
-            if got.severity in ('ignore', 'exclusion'):
+            if got.severity == 'ignore':
                 if best is None:
                     best = (None, got, layer)
                 continue
@@ -3773,13 +3773,18 @@ def hole_rule_grade(pcb_data, dr, board_copper, clearance: float = 0.0,
                 holes.append(('pad', pad, p1, p2, hr, pad.net_id, _pad_ref(pad), all_copper,
                               bare))
 
-    # copper items on a 1 mm grid, by bounding box
+    # copper items on a 1 mm grid, by bounding box, in the cells that a hole
+    # looks into: a gate asks of the few holes at one via site, and each long
+    # track beside it filled some thousand cells, thirty thousand times a step
     cell = 1.0
     grid: Dict[Tuple[int, int], list] = defaultdict(list)
+    lo_x, lo_y, hi_x, hi_y = [
+        end(end(h[2][i], h[3][i]) + sign * (h[4] + reach) for h in holes)
+        for end, sign in ((min, -1), (max, 1)) for i in (0, 1)] if holes else [0.0] * 4
 
     def _put(entry, x0, y0, x1, y1):
-        for gx in range(int(math.floor(x0 / cell)), int(math.floor(x1 / cell)) + 1):
-            for gy in range(int(math.floor(y0 / cell)), int(math.floor(y1 / cell)) + 1):
+        for gx in range(int(math.floor(max(x0, lo_x) / cell)), int(math.floor(min(x1, hi_x) / cell)) + 1):
+            for gy in range(int(math.floor(max(y0, lo_y) / cell)), int(math.floor(min(y1, hi_y) / cell)) + 1):
                 grid[(gx, gy)].append(entry)
 
     for seg in pcb_data.segments:
@@ -4056,7 +4061,7 @@ def _hole_rule_reach(dr) -> float:
         return 0.0
     return max([(r.constraints['hole_clearance'].get('min') or 0.0) for r in dr.rules
                 if 'hole_clearance' in r.constraints
-                and r.severity not in ('ignore', 'exclusion')] or [0.0])
+                and r.severity != 'ignore'] or [0.0])
 
 
 def _hole_gate_verdict(board, pcb_data, dr, segments, vias) -> str:
@@ -4389,9 +4394,8 @@ def hole_rule_step_grade(pcb_data, dr, segments=(), vias=()):
 
 def hole_rule_grade_lines(grade):
     """One console line per rule of `hole_rule_step_grade`."""
-    from design_rules import BOARD_HOLE_RULE
-    return [('' if g['rule'] == BOARD_HOLE_RULE else '.kicad_dru rule ')
-            + f"'{g['rule']}' (hole_clearance min {g['min']:g} mm): "
+    from design_rules import rule_label
+    return [f"{rule_label(g['rule'])} (hole_clearance min {g['min']:g} mm): "
             f"{g['rows']} row(s) of this step's copper stand inside it, the nearest "
             f"{g['worst_mm']:g} mm from a hole; nets {', '.join(g['nets'][:12])}"
             + (f" and {len(g['nets']) - 12} more" if len(g['nets']) > 12 else '')
@@ -4604,8 +4608,12 @@ def laid_copper_edge_clearance(pcb_data, clearance: float) -> float:
         if edge_clearance_severity(src) == 'ignore':
             return clearance
         from list_nets import board_constraint
-        declared = board_constraint(src, 'min_copper_edge_clearance') or 0.0
-    return max(declared if declared > 0 else clearance, fab_edge_floor())
+        from fab_tiers import KICAD_FACTORY_RULES, rules_are_promised
+        declared = board_constraint(src, 'min_copper_edge_clearance')
+        if declared is None and rules_are_promised():
+            # what KiCad grades a board at whose project leaves the rule out
+            declared = KICAD_FACTORY_RULES['min_copper_edge_clearance']
+    return max(declared if declared and declared > 0 else clearance, fab_edge_floor())
 
 
 def new_copper_refusal(segs, vias, pcb_data, config) -> str:
@@ -4674,8 +4682,11 @@ def new_copper_refusal(segs, vias, pcb_data, config) -> str:
     # hole edge on a board whose rule was 0.155, KiCad clean.
     for s in segs:
         for t in b_segs:
-            if t.net_id != s.net_id and t.layer == s.layer \
-                    and check_segment_overlap(s, t, clr(s.net_id, t.net_id, s.layer), 0.0)[0]:
+            # (the overlap test measures from the tracks' ends: of two that cross
+            # in the middle it knows only how far off the ends stand)
+            if t.net_id != s.net_id and t.layer == s.layer and (
+                    segments_cross(s, t, touching=True)[0]
+                    or check_segment_overlap(s, t, clr(s.net_id, t.net_id, s.layer), 0.0)[0]):
                 return f'track {s.layer} grazes net {t.net_id} track'
         for w in b_vias:
             if w.net_id != s.net_id and check_via_segment_overlap(
@@ -5479,8 +5490,7 @@ def _via_count_rule_pass(pcb_file, pcb_data, matching_net_ids, violations, quiet
                     'type': 'via-count-out-of-range',
                     'net1': name or 'net_0',
                     'rule': r.name,
-                    # measured: an exclusion rule reports an error
-                    'severity': 'error' if r.severity == 'exclusion' else r.severity,
+                    'severity': r.severity,
                     'vias': n,
                     'bound': bound,
                     'limit': limit,
@@ -8790,7 +8800,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
         for r in _hole_dr.rules:
             if ('hole_clearance' not in r.constraints or r.unsupported is None
                     or r.name in _hole_by_area
-                    or r.severity in ('warning', 'ignore', 'exclusion')):
+                    or r.severity in ('warning', 'ignore')):
                 continue
             _hole_named.add(r.name)
             _note_not_graded('hole_clearance', r.name, r.unsupported)

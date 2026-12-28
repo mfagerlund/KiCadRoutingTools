@@ -87,6 +87,9 @@ Plan conversion and delivery:
 - `test_plan_finish_step_gui.py` — a plan's `finish` step gives the live board
   the tracks, vias and zones that `autoroute.py --finish --given` gives the same
   routed board on the command line.
+- `test_2138_codex_stand_in_gui.py` — the AI tab starts Codex as it should, shown
+  on a stand-in program that records its arguments, folder, environment and
+  stdin; the real one is never called (#2138).
 - `test_ai_plan_outcome.py` — a refused AI plan reports its outcome through the
   real tab (#1655).
 
@@ -117,6 +120,15 @@ Engine parameters and defaults:
 - `test_1698_typed_ceiling_gui.py` — a clearance ceiling typed into the dialog
   reads as a plan's and `--clearance-ceiling` do, and a value pinned to the fab
   floor is named in the log of the run it concerns (#1698).
+- `test_2244_own_rules_gui.py` — Escalation `board` keeps the board's own rules as
+  `route.py --escalation board` does: every tab's step is told the sizes the command
+  resolves, the floors and the copper-to-hole distance are the live board's, and a
+  plan of one route step lays the command's copper and leaves the project as it came
+  (#2244).
+- `test_edge_descent_gui.py` — a net the board is too narrow for at its own edge
+  distance comes nearer to the edge by a plan as by `route.py`: the same copper after
+  two steps and the same rules file, and a finished result's rule taken over by the
+  Autorouter tab (`py_router/edge_descent.py`).
 - `test_zero_diff_pair_width_gui.py` — a 0 class diff-pair width/gap resolves
   the way `route_diff.py` resolves it.
 - `test_1842_via_span_gui.py`, `test_1842_via_span_diff_pairs_gui.py`,
@@ -130,6 +142,8 @@ Engine parameters and defaults:
 - `test_1936_profile_pair_gui.py` — a pair step through the Differential tab
   takes a differential tuning profile's per-layer width and gap as
   `route_diff.py` does, and the tab's width override sizes the other pairs (#1936).
+- `test_2027_not_paired_by_name_gui.py` — the line under the Differential tab's
+  list names the pairs that their pins tell and their names do not (#2027).
 - `test_1936_profile_width_constraint.py` — KiCad's own answer to "at what width
   would you draw this net on this layer" (`PCB_TRACK.GetWidthConstraint`), for
   tuning profiles, net classes and custom rules together, against

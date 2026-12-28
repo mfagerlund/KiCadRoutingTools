@@ -146,12 +146,6 @@ def refresh() -> None:
     # set CLAMP=200000 as the deliberate speed-over-completion dial.
     g['DYNAMIC_ITERATIONS'] = _s('KICAD_DYNAMIC_ITERATIONS', '1') != '0'
     g['DYNAMIC_ITERATIONS_CLAMP'] = _i('KICAD_DYNAMIC_ITERATIONS_CLAMP', 10_000_000)
-    # How many processes a pass under --escalation board keeps busy (par.py):
-    # 0 = the cores this process may use, 16 at the most; 1 = no fork. The
-    # copper is the same at any number. PAR_CHECK works each kept answer out
-    # again and says where it differs.
-    g['CORES'] = _i('KRT_CORES', 0)
-    g['PAR_CHECK'] = _s('KRT_PAR_CHECK', '') == '1'
 
     # --- opt-in experiments (env turns ON) ----------------------------------
     g['COLLINEAR_VIAS'] = _opt_in('KICAD_COLLINEAR_VIAS')  # #487: on-axis vias
@@ -554,12 +548,6 @@ def refresh() -> None:
     g['RESCUE_ASKS'] = min(3, max(0, _i('KICAD_RESCUE_ASKS', 3)))
     # ...and the most reconciliation laps on the board file (0: none, nor the pair and stranded-pad laps after them).
     g['RECONCILE_LAPS'] = min(5, max(0, _i('KICAD_RECONCILE_LAPS', 5)))
-    # ...and the routes of a plan's round found this many at once, each on the ground as it stands before any of them
-    # moves, by every core there is (plan_together.found_at_once; 0: one after the other, as laid). The batches, and
-    # so the copper, are the same at any number of cores.
-    g['PLAN_BATCH'] = _i('KICAD_PLAN_BATCH', 0)
-    # ...and the same of the placing of the routes the rounds left (plan_together.place_).
-    g['PLACE_BATCH'] = _i('KICAD_PLACE_BATCH', 0)
     # ...and the nets of a class with a larger clearance than the run's planned with the others (plan_together.plannable_ids;
     # 0: left to the search, as before 745bcc825).
     g['PLAN_WIDE_CLASSES'] = _on_default('KICAD_PLAN_WIDE_CLASSES')
@@ -590,6 +578,9 @@ def refresh() -> None:
     # step found on an island of their layer's pour after all its routes -- each given a via by the plan from its
     # first round.
     g['PLAN_TAPS_PADS'] = _s('KICAD_PLAN_TAPS_PADS')
+    # KICAD_CHAIN_STEP=1: a step of the autorouter, which sets it for each it starts and does what is done once at the
+    # end itself, as a step of its own; to a route step of a chain run by hand --defer-audits says the same.
+    g['CHAIN_STEP'] = _opt_in('KICAD_CHAIN_STEP')
     # THE CHAIN'S OWN (autoroute.route_passes, _later_args), each off unless set:
     # - KICAD_AUTOROUTE_LATER_RIP=1: a route pass after a rung's first may rip any copper the passes before it laid
     #   (--rip-existing-nets '*': never a protected net nor locked copper);

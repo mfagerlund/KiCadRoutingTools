@@ -11,7 +11,8 @@ is closed by the line from a via to the middle of a pad. Such a line was clear w
   turn_odd_tracks  the tracks a run laid at any other angle, each given such a way
   contacts         what of another net a track lies on
 
-A line no longer than a grid step is let be: it is the last bit from the grid to a point off it. A way is one of the two elbows, or
+A line no longer than a grid step is let be: it is the last bit from the grid to a point off it, and the last look at the finished
+board leaves none of those either (pull_straight.odd_bits). A way is one of the two elbows, or
 a step aside anywhere along the line. The pass is for what is left at the end of a run and says what it was given: a source that
 feeds it long lines is to be mended itself. A line that lies on another net's copper is a short whatever its angle: it is not
 turned, which would hide where it came from, but left and named."""
@@ -110,7 +111,6 @@ class Room:
 
     def __init__(self, board, config):
         from check_drc import FilledCopperGate, board_edge_geometry, copper_keepout_gate, npth_slot_capsules
-        from kicad_parser import pad_drill_capsule
         from obstacle_map import resolve_hole_clearance
         from routing_defaults import NPTH_TO_TRACK_CLEARANCE
         self.board, self.config = board, config
@@ -119,14 +119,10 @@ class Room:
         self.edge = max(config.clearance, getattr(config, 'board_edge_clearance', 0.0) or 0.0)
         self.rings, self.outer, self.cutouts = board_edge_geometry(board.board_info)
         self.slots = npth_slot_capsules(board)
-        # (the pads' holes, where a rule of the board says how far copper stands off a hole; a via's is read with the vias)
-        self.rules = getattr(config, 'hole_rules', None)
-        self.holes = [(p, *pad_drill_capsule(p)) for f in board.footprints.values() for p in f.pads if p.drill] if self.rules is not None else []
         self.keepouts, self.art = copper_keepout_gate(board), FilledCopperGate(board)
 
     def __call__(self, net_id, x1, y1, x2, y2, layer, width) -> float:
         from check_drc import _point_on_board, _segment_to_rings_distance, segment_to_npth_slots_distance
-        from geometry_utils import segment_to_segment_distance
         from kicad_parser import Segment
         from pcb_modification import _own_net_npth_hole_dist
         from sense_branch import terminal_sense_dist
@@ -141,6 +137,7 @@ class Room:
         if self.rings and not (_point_on_board(x1, y1, self.outer, self.cutouts) and _point_on_board(x2, y2, self.outer, self.cutouts)):
             return -1.0
         rules = dict(net_clearances=self.classes, base_clearance=own, config=c)
+        # (what a rule of the board asks off a hole is measured with the via or the pad whose hole it is)
         copper = min(_seg_foreign_via_dist(b, net_id, *line, layer, **rules),
                      _seg_foreign_pad_dist(b, net_id, *line, layer, need=own + half, **rules),
                      _seg_foreign_seg_dist(b, net_id, *line, layer, need=own + half, exact=True, **rules),
@@ -152,9 +149,7 @@ class Room:
         elif b.board_info.board_bounds:
             bx0, by0, bx1, by1 = b.board_info.board_bounds
             edge = min(edge, *(min(x - bx0, bx1 - x, y - by0, by1 - y) for x, y in ((x1, y1), (x2, y2))))
-        ruled = [segment_to_segment_distance(*line, *p, *q) - r - far for pad, p, q, r in self.holes if pad.net_id != net_id
-                 for far in (self.rules.pad_value(pad, layer),) if far is not None]
-        return min(copper, hole, edge - self.edge, *ruled) - half
+        return min(copper, hole, edge - self.edge) - half
 
 
 def contacts(board, s) -> list:

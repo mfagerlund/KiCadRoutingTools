@@ -326,14 +326,16 @@ def _spelled_names(board_text: bytes) -> Dict[str, str]:
 _CHECKS_AS_FILLED: set = set()
 
 
-def _refilled_drc(cli: str, board: str, out: str, timeout: int):
+def _refilled_drc(cli: str, board: str, out: str, timeout: int, every_track: bool = False):
     """`kicad-cli pcb drc` of BOARD into the report OUT, its pours filled by
-    KiCad first; the finished process. The check fills them itself
+    KiCad first; the finished process. EVERY_TRACK: all the errors of each
+    track, not the first one KiCad comes to, which differs from one run to the
+    next (84 and 102 on one board). The check fills the pours itself
     (--refill-zones) from KiCad 10 on. KiCad 9's refuses the option, and every
     question put to KiCad came back unanswered there: it is given a copy
     that pcbnew has filled."""
     argv = [cli, 'pcb', 'drc', board, '--format', 'json',
-            '-o', out, '--severity-all']
+            '-o', out, '--severity-all'] + ['--all-track-errors'] * every_track
     if cli not in _CHECKS_AS_FILLED:
         r = run_child(argv + ['--refill-zones'], timeout=timeout)
         if 'Unknown argument: --refill-zones' not in \
@@ -2458,23 +2460,21 @@ def oracle_via_rungs(config, pcb_data, net_id):
 def oracle_custom_rules(config, pcb, rules_src) -> bool:
     """Install on ``config`` the custom rules of the .kicad_dru beside
     ``rules_src`` (the board the caller routed) for the board ``pcb`` just
-    parsed, and its hole_clearance rules (hole_rule_routing.install): the
-    floors every descent of the oracle's copper is held at. Without a rules
-    file nothing is installed and ``config`` is unchanged, except under
-    --escalation board, whose own hole clearance needs none
-    (design_rules.hold_board_hole_rule). True when
-    installed. Never raises into the recheck."""
-    from pair_exchange import board_run
-    if not rules_src or not (board_run() or os.path.isfile(
-            os.path.splitext(rules_src)[0] + '.kicad_dru')):
+    parsed, and its hole_clearance rules (hole_rule_routing.install), Board
+    Setup's among them in a run that promised the board's rules
+    (DesignRules._keep_board_holes): the floors every descent of the oracle's
+    copper is held at. Without a rules file and without that promise nothing
+    is installed and ``config`` is unchanged. True when installed. Never
+    raises into the recheck."""
+    from fab_tiers import rules_are_promised
+    if not rules_src or not (rules_are_promised() or os.path.isfile(os.path.splitext(rules_src)[0] + '.kicad_dru')):
         return False
     try:
-        from design_rules import DesignRules, hold_board_hole_rule
+        from design_rules import DesignRules
         from hole_rule_routing import install as install_hole_rules
         config.rules = DesignRules.from_project(
             pcb, rules_src,
             copper_layers=list(getattr(pcb.board_info, 'copper_layers', None) or ()) or None)
-        hold_board_hole_rule(config.rules, pcb, rules_src)
         install_hole_rules(config, pcb)
         return True
     except Exception as e:                                      # noqa: BLE001
@@ -2673,7 +2673,7 @@ def oracle_reconnect(board_file: str, net_names, config,
 
     def _install_net_maps(pcb):
         """Install the by-name maps on the board just parsed, by ITS ids."""
-        nonlocal _net_keepouts
+        nonlocal _net_keepouts, hole_to_hole_clearance
         if _ncl_by_name:
             config.net_clearances = rekey_by_name(_ncl_by_name, pcb.nets)
         from net_keepouts import attach, derive_mating_keepouts, rule_regions
@@ -2692,6 +2692,10 @@ def oracle_reconnect(board_file: str, net_names, config,
         attach(pcb, _net_keepouts)
         if _own_rules:
             oracle_custom_rules(config, pcb, _track_src)
+        if getattr(config, 'rules', None) is not None:
+            from design_rules import install_hole_spacing
+            install_hole_spacing(config, config.rules, pcb)     # (#865: over the caller's number, set above)
+            hole_to_hole_clearance = config.hole_to_hole_clearance
         # #1133: the weld's power-layer discipline and width ladder read
         # these by net id, so they follow the parse too
         for _f, _m in _w_by_name.items():

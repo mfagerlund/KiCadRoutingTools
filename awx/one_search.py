@@ -19,6 +19,7 @@ import ends_kernels
 import one_matched as OM
 from held import Held, trim
 from one_buses import Buses
+from one_layer import Layered
 from one_leaving import Leaving
 from one_pairs import Pairs
 from one_parties import NONE, OUT, SHUT, Hang, On, Out, Pad, Parties, Tie, seg_near  # noqa: F401
@@ -52,7 +53,7 @@ class Side:
     layer its pads stand on)
       ni, nj, xy (c -> mm), edge (the points a lane leaves by)
       lay (the rows a lane runs on, by name), rows (every copper layer: a via stands on them all; `lay` first)
-      go  [way, row of lay, i, j]: the price of the step out of a point, SHUT where there is none
+      go  [way, row of lay, i, j]: the price of the step out of a point, SHUT where there is none; go_apart: the same for one leg of a pair before it meets the other
       whose [row 0's c]: 0 anybody's, else the agent number whose alone the point is
       place(net) -> bool [c]: a via of the net may stand there
       cls [c], tt [row][class], tv [row][class], vv [class]: the offsets (di, dj) at which another's track may not stand off a
@@ -68,6 +69,7 @@ class Side:
         self.lay, self.rows, self.nl, self.na = list(lay), list(rows), len(lay), len(rows)
         self.row = {L: i for i, L in enumerate(self.rows)}
         self.go, self.edge, self.cls, self._place, self._pl, self.back_go = go, np.asarray(edge), cls, place, {}, None
+        self.go_apart = go
         self.into = None            # (a step's price by the point it comes to: one_pairs.Walk)
         self.whose, self.on_edge = np.zeros(self.n, np.int32), np.zeros(self.n, bool)
         self.on_edge[self.edge] = True
@@ -286,16 +288,16 @@ class Side:
         return f.difference(but)
 
     # ---- the search
-    def reach(self, start, T, V, one=False, E=None, rows=None):
+    def reach(self, start, T, V, one=False, E=None, rows=None, go=None):
         """the cheapest way from `start` [(c, price, passed, open)] to every point of every row of `lay`: [row, c] prices. T [row, c]
         what standing on a point costs on top of the step, V [c] what a via there costs (from row 0 to any other), `one` row 0 alone, `rows`
-        those and row 0 (the others SHUT); E = (E [way, row, c], what a step to a point costs more; P [c], what row 0's first point does)"""
+        those and row 0 (the others SHUT); E = (E [way, row, c], what a step to a point costs more; P [c], what row 0's first point does); `go` other steps than its own"""
         ni, nj = self.ni, self.nj
         T = T.reshape(-1, ni, nj)
         d0 = np.full((1, ni, nj), SHUT)
         for c, (x, _before) in self.first(start, T, E).items():
             d0[0, c // nj, c % nj] = min(SHUT, x)
-        d0 = self._relax(d0, T, slice(0, 1), E)
+        d0 = self._relax(d0, T, slice(0, 1), E, go)
         if one:
             return d0.reshape(1, -1)
         v = V.reshape(ni, nj)
@@ -306,7 +308,7 @@ class Side:
         D = np.full((self.nl, ni, nj), SHUT)
         D[0] = d0[0]
         if n:
-            D[at] = self._relax(d1, T, at, E)
+            D[at] = self._relax(d1, T, at, E, go)
         return D.reshape(self.nl, -1)
 
     def first(self, start, T, E=None):
@@ -430,22 +432,22 @@ class Side:
             if not more.all():
                 on, d, up, dn, rt, lf = on[more], d[more], up[more], dn[more], rt[more], lf[more]
 
-    def through(self, seeds, r, T, E):
-        """the cheapest way on row r alone from points `seeds` {c: price} to every point: [c] prices"""
+    def through(self, seeds, r, T, E, go=None):
+        """the cheapest way on row r alone from points `seeds` {c: price} to every point: [c] prices; `go`: reach"""
         d = np.full((1, self.ni, self.nj), SHUT)
         for c, x in seeds.items():
             d[0, c // self.nj, c % self.nj] = min(SHUT, x)
-        return self._relax(d, T.reshape(-1, self.ni, self.nj), slice(r, r + 1), E).reshape(-1)
+        return self._relax(d, T.reshape(-1, self.ni, self.nj), slice(r, r + 1), E, go).reshape(-1)
 
-    def back(self, seeds, D, r, T, E, c):
+    def back(self, seeds, D, r, T, E, c, go=None):
         """the way `through` found to point c: [(row, c)..] from the seed it began at"""
-        T, pts, last = T.reshape(-1, self.n), [c], None
+        T, pts, last, go = T.reshape(-1, self.n), [c], None, self.go if go is None else go
         while not (c in seeds and D[c] >= seeds[c] - 1e-6):
             i, j = divmod(c, self.nj)
             for k in ([last] if last is not None else []) + [k_ for k_ in range(4) if k_ != last]:
                 a, b = i - WAYS[k][0], j - WAYS[k][1]
                 if 0 <= a < self.ni and 0 <= b < self.nj and D[a * self.nj + b] < NONE:
-                    step = self.go[k, r, a, b] + T[r, c] + (E[0][k][r, c] if E is not None else 0.0)
+                    step = go[k, r, a, b] + T[r, c] + (E[0][k][r, c] if E is not None else 0.0)
                     if abs(D[a * self.nj + b] + step - D[c]) < 1e-5:
                         c, last = a * self.nj + b, k
                         break
@@ -454,9 +456,9 @@ class Side:
             pts.append(c)
         return [(r, c) for c in pts[::-1]]
 
-    def trace(self, start, D, T, V, r, c, E=None):
+    def trace(self, start, D, T, V, r, c, E=None, go=None):
         """the way reach found to point c of row r: ([(row, c)..] from the start's first point, the via's place or None)"""
-        ni, nj, go = self.ni, self.nj, self.go
+        ni, nj, go = self.ni, self.nj, self.go if go is None else go
         T = T.reshape(-1, self.n)
         pts, via, last, st = [(r, c)], None, None, self.first(start, T, E)
         for _ in range(4 * (ni + nj) * 2):
@@ -770,10 +772,10 @@ class Gap:
         goes = not np.isnan(self.behind[Lb][b])
         return [(L, (float(self.oa[a]), float(self.behind[Lb][b] if goes else self.ob[Lb][b]), goes)) for L in on]
 
-    def choose_under(self, lane, da, db, standing, maps, asks, best=SHUT, passes=None):
+    def choose_under(self, lane, da, db, standing, maps, asks, best=SHUT, passes=None, owes=None):
         """the best way by one of `thru`, as choose: (price, kind, a, b, a dive's price, (Through, its points, the place in, out)) or None.
         `asks(t, L, o, b)`: what those cost it that stand beside its copper between the two parts, asked where the choice falls. None too where it cannot cost
-        less than `best`"""
+        less than `best`. `owes`: Choice's"""
         A, B, found, extra = self.A, self.B, [], {}
         fa, fb = self.ends(lane)
         for t in self.thru:
@@ -784,7 +786,7 @@ class Gap:
                 if La != Lb or La not in t.run:
                     continue
                 # (the least any way under can cost: straight through, nobody met there)
-                far = t.link[La] + (db[B.row[Lb]][B.edge] + fb[Lb])[None]
+                far = t.link[La] + (db[B.row[Lb]][B.edge] + fb[Lb])[None] + (owes(on) if owes is not None else 0.0)
                 if float((da[A.row[La]][A.edge] + fa[La]).min() + t.run[La].min() + far.min()) + t.least >= best:
                     continue
                 if T is None:
@@ -832,8 +834,8 @@ class Gap:
         c = self.choice(lane, standing, taut, passes, least, drawn)
         return c.least(c.put(da[:, self.edges[0]], db[:, self.edges[1]], cross))
 
-    def choice(self, lane, standing, taut=None, passes=None, least=None, drawn=None):
-        return Choice(self, lane, standing, taut, passes, least, drawn)
+    def choice(self, lane, standing, taut=None, passes=None, least=None, drawn=None, owes=None):
+        return Choice(self, lane, standing, taut, passes, least, drawn, owes)
 
 
 class Choice:
@@ -843,10 +845,11 @@ class Choice:
     `least(layer, free, dive)` [a, b]: what a way there costs AT THE LEAST beyond what the table holds, never more than what it is found to cost once it is asked (`passes`):
     the table is read with it, so that a way that cannot be the cheapest is not asked; what is found is the same. It is made once ASKS ways have been asked by themselves: most
     lanes find theirs among the first few.
-    `drawn` (one_matched.Drawn): what a way owes by its length, where the lane is of a group that will be drawn out to one another"""
+    `drawn` (one_matched.Drawn): what a way owes by its length, where the lane is of a group that will be drawn out to one another
+    `owes(layers)`: what a way owes for the layers it runs on between, where the lane is of a byte (one_layer)"""
     ASKS = 24
 
-    def __init__(self, g, lane, standing, taut=None, passes=None, least=None, drawn=None):
+    def __init__(self, g, lane, standing, taut=None, passes=None, least=None, drawn=None, owes=None):
         self.g, self.lane, self.passes, self.at_least, self.drawn = g, lane, passes, least, drawn
         self.fronts = g.ends(lane)
         # (a pair leaves on one layer and comes in on it, dives with two vias for a lane's one, and is two tracks long)
@@ -871,6 +874,8 @@ class Choice:
                 m = m + g.room.price(lane, (La, Lb))[None, :]
             if drawn is not None:
                 m = m + drawn.low(g.runs(on), kind)
+            if owes is not None:
+                m = m + owes(on)
             self.mid.append(m)
 
     def put(self, da, db, cross=False, mate=None):
@@ -970,7 +975,7 @@ class Choice:
                 more_[f] = 0.0
             least[l, a] = self.row(h, l, a).min()
 
-class Search(Parties, Pairs, Buses, Leaving, OM.Matched):
+class Search(Parties, Pairs, Buses, Leaving, OM.Matched, Layered):
     """the queue. `lanes` [Lane], `gap_of` {lane's key: Gap}, `sides`; prices as lattice_ends' (VIA a lane's via)"""
 
     def __init__(self, sides, lanes, gap_of, order, via=1.0, log=print, pads=(), known=None, inside=False):
@@ -1013,6 +1018,7 @@ class Search(Parties, Pairs, Buses, Leaving, OM.Matched):
         self.lines = collections.defaultdict(dict)      # layer -> {party: (its net, [(a, b)] its lines on no lattice)} as they stand
         self.bar = min((a.cast[0][1][0] for a in pads if isinstance(a, Pad)), default=0.0)        # (mm between two such lines)
         self.set_matched()
+        self.set_bytes()
         self.set_leaving(())
 
     # ---- prices
@@ -1090,13 +1096,16 @@ class Search(Parties, Pairs, Buses, Leaving, OM.Matched):
                 D = s.reach(start, T, V, E=E, rows=rows)
             got.append((s, start, T, V, D, E, by))
             self.asked += 1
-        st, under, drawn = self.standing(k), self.unders(k), self.by_length(k, got)
+        st, under, drawn, owes = self.standing(k), self.unders(k), self.by_length(k, got), self.owes_layer(k)
         while True:
             passes = lambda sh, at, line=None: self.beside(sh, [], k, at, line) + (self.meeting(k, line) if line is not None and self.several else 0.0)          # noqa: E731
-            ch = g.choose(L_, got[0][4], got[1][4], st, under, passes, least=self.at_least(k), drawn=drawn)
+            c = g.choice(L_, st, under, passes, self.at_least(k), drawn, owes)
+            h = c.put(got[0][4][:, g.edges[0]], got[1][4][:, g.edges[1]])
+            self.told_there(k, c, h[:1])
+            ch = c.least(h)
             way = g.choose_under(L_, got[0][4], got[1][4], st, self.maps,
                                  lambda t, L, o, b: self.beside(t.casts(L, o, b), [(L, np.array(t.line(o, b, L), float), None, t.sides[0][1])] if t.sides else [], k),
-                                 SHUT if ch is None else ch[0], passes) if g.thru else None
+                                 SHUT if ch is None else ch[0], passes, owes) if g.thru else None
             if ch is None and way is None:
                 return None
             if way is not None and drawn is not None:
@@ -1336,6 +1345,8 @@ class Search(Parties, Pairs, Buses, Leaving, OM.Matched):
         self.way[k], self._laid, self._through = w, None, None
         if k in self.fellows_of:
             self.length_of[k] = self.long(k, w)
+        if k in self.byte_of:
+            self.on_of[k] = frozenset(w[5]['on'])
         self.cu[k] = (cu, self.p[k])
         for o in self.on_whom(k, w):
             self.leans[o].add(k)
@@ -1386,7 +1397,7 @@ class Search(Parties, Pairs, Buses, Leaving, OM.Matched):
 
     # ---- first: everybody takes the cheapest, sharing priced up round by round
     def rounds(self, n=25, grow=1.3, cap=1000.0):
-        self.pen, self.cu, self.off_grid, self.off_vias = False, {}, {}, {}
+        self.pen, self.seeking, self.cu, self.off_grid, self.off_vias = False, True, {}, {}, {}
         # (EACH WEIGHS WHAT IT STANDS TO LOSE: a pad one part in as many ways as it has. With the full weight the lanes arranged themselves round
         # a hundred pads that had ninety places each; without any the few that have six came too late. The ways on wait for the turns)
         order = [k for k in self.order if self.rank(k) < 2]
@@ -1444,7 +1455,7 @@ class Search(Parties, Pairs, Buses, Leaving, OM.Matched):
         return f'lanes laid {len(ws)}, their vias ' + ' + '.join(str(sum(q[e][1] is not None for w in ws for q in (w[2], w[5].get('leg', (((0, None),) * 2,))[0]))) for e in (0, 1)) \
             + (f' + {n} between' if n else '') + f', out of order on one layer {len(self.crossed())}, '\
             f'{sum(w[5]["thru"] is not None for w in ws)} under a part in front, crossed by the straight way there '\
-            f'{sum(self.crossed_under(k) for k in self.lanes if self.way.get(k) is not None) // 2}' + self.told_beside()
+            f'{sum(self.crossed_under(k) for k in self.lanes if self.way.get(k) is not None) // 2}' + self.told_beside() + self.told_bytes()
 
     def told_beside(self):
         """what the lanes pay for what stands beside their ways (Gap.along), in vias, and how many of them"""
@@ -1471,7 +1482,7 @@ class Search(Parties, Pairs, Buses, Leaving, OM.Matched):
             for k in list(self.order):
                 self.off(k)
         self.p.update((k, 1.0) for k in self.order if self.rank(k))
-        self.pen = True
+        self.pen = self.seeking = True
         q = []
         for k in self.order:
             w = old.get(k)
@@ -1592,7 +1603,7 @@ class Search(Parties, Pairs, Buses, Leaving, OM.Matched):
         w = self.way[k]
         if k in self.lanes:
             L, g = self.lanes[k], self.gap_of[k]
-            x = (w[5]['mid'][2] if w[5].get('mid') is not None else 0.0) + (self.leg_own(k) if L.legs == 2 else 0.0) + self.share(k)
+            x = (w[5]['mid'][2] if w[5].get('mid') is not None else 0.0) + (self.leg_own(k) if L.legs == 2 else 0.0) + self.share(k) + self.off_layer(k)
             for (s, start, more), (pts, v) in zip(L.ends, w[2]):
                 x += self.walked(s, pts, start) + (self.VIA + float(more[v]) if v is not None and self.pays_via(k, s, v, L.net) else 0.0)
             (La, Lb), (a, b) = w[1], w[4]
@@ -1650,12 +1661,12 @@ class Search(Parties, Pairs, Buses, Leaving, OM.Matched):
             if r == r2:
                 i, j = divmod(c, s.nj)
                 d = (c2 // s.nj - i, c2 % s.nj - j)
-                x += float(s.go[WAYS.index(d), r, i, j])
+                x += float(s.go_apart[WAYS.index(d), r, i, j])          # (the same as `go` where that leads)
         return x
 
     def total(self):
         """what the whole state costs: every agent's way by itself, and each two lanes out of order once"""
-        x = sum(self.own(k) for k in self.way if self.way[k] is not None) - self.lacked()
+        x = sum(self.own(k) for k in self.way if self.way[k] is not None) - self.lacked() - self.off_twice()
         got = [(k, self.stands(k, w)) for k, w in self.way.items() if w is not None and (k in self.lanes or w[5] is not None)]
         g = next(iter(self.gap_of.values()))
         x += g.under * sum(self.crossed_under(k) for k in self.lanes if self.way.get(k) is not None) / 2
@@ -1975,6 +1986,7 @@ class Search(Parties, Pairs, Buses, Leaving, OM.Matched):
 
     def made_cheaper(self, ok, only=None):
         """the whole, once everybody has a way (`ok`) -- or every lane has: nobody is put off for good in it, so who still waits loses nothing. `ok`"""
+        self.seeking = False
         if ok or all(self.way.get(k) is not None for k in self.lanes):
             self.settle()
             self.again()

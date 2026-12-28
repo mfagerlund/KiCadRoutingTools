@@ -82,43 +82,6 @@ def undo_from_here(board_info):
     return undo
 
 
-def _record_both(board_info, used, on_board) -> None:
-    """The run's smallest clearance lowered to USED and BOARD_INFO's to ON_BOARD (None = nothing used)."""
-    record(used)
-    there = board_info.min_clearance_used
-    if on_board is not None and (there is None or on_board < there):
-        board_info.min_clearance_used = on_board
-
-
-def books_of_call(board_info):
-    """Open the run's books for one call. -> a function that closes them and gives what the call wrote there, for `rewrite`: the
-    smallest clearance it used, BOARD_INFO's, and its rows of narrowings and fab escalations. For an answer that is kept
-    (par.leaf): a call answered from the store, or worked out in another process, wrote nothing here itself."""
-    global _min_clearance
-    import fab_tiers
-    here, there = _min_clearance, getattr(board_info, 'min_clearance_used', None)
-    _min_clearance = board_info.min_clearance_used = None
-    rows = {k: len(fab_tiers._LEDGER[k]) for k in ('narrowed', 'fab_tier')}
-
-    def wrote():
-        global _min_clearance
-        used, _min_clearance = _min_clearance, here
-        on_board, board_info.min_clearance_used = board_info.min_clearance_used, there
-        _record_both(board_info, used, on_board)
-        return used, on_board, {k: fab_tiers._LEDGER[k][n:] for k, n in rows.items()}
-    return wrote
-
-
-def rewrite(board_info, wrote) -> None:
-    """Write to the run's books what a call wrote there (`books_of_call`)."""
-    import fab_tiers
-    used, on_board, rows = wrote
-    _record_both(board_info, used, on_board)
-    for k, new in rows.items():
-        fab_tiers._LEDGER[k].extend(new)
-    fab_tiers._escalation_warned.update(rows['fab_tier'])
-
-
 @contextmanager
 def fresh_run():
     """Scope one independent routing operation in a long-lived process (#382 E10).

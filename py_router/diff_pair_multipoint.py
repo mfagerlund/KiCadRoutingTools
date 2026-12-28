@@ -32,7 +32,7 @@ from routing_config import GridRouteConfig, GridCoord, DiffPairNet
 from diff_pair_routing import (
     route_diff_pair_with_obstacles, get_pair_end_direction, _pn_tracks_cross,
     _DRC_CLEARANCE_MARGIN, _routing_copper_layers, _seg_to_seglist_min_edge,
-    _route_direct_coupled_middle
+    _route_direct_coupled_middle, pads_reach
 )
 from layer_swap_fallback import add_own_stubs_as_obstacles_for_diff_pair, rank_fallback_layers
 from stub_layer_switching import apply_bare_pad_target_via, bare_pad_stubs_refusal
@@ -828,9 +828,11 @@ def _terminal_base_dir(pcb_data: PCBData, pair: DiffPairNet, terminal: Tuple[Pad
 def _leg_capsules(leg_ends, config: GridRouteConfig) -> List[Tuple[float, float, float, float, float]]:
     """Build connector-corridor exemption capsules for a leg.
 
-    leg_ends: list of (center, base_dir, both_sides) - both_sides is True for
+    leg_ends: list of (center, base_dir, both_sides, reach) - both_sides is True for
     fresh terminals (either side may be used), False for chain continuations
-    (the direction is forced, only that side needs a corridor).
+    (the direction is forced, only that side needs a corridor); reach is how
+    far the end of the terminal's pads is towards base_dir and the other way,
+    from where the pair sets out (`pads_reach`).
     """
     spacing_mm = (config.track_width + config.diff_pair_gap) / 2
     if config.diff_pair_centerline_setback is not None:
@@ -841,12 +843,12 @@ def _leg_capsules(leg_ends, config: GridRouteConfig) -> List[Tuple[float, float,
     extent = setback + radius + 3 * config.grid_step
 
     capsules = []
-    for (cx, cy), (dx, dy), both_sides in leg_ends:
+    for (cx, cy), (dx, dy), both_sides, reach in leg_ends:
         if abs(dx) < 1e-6 and abs(dy) < 1e-6:
             continue
         signs = (1, -1) if both_sides else (1,)
-        for sign in signs:
-            capsules.append((cx, cy, cx + dx * sign * extent, cy + dy * sign * extent, radius))
+        for sign, to_end in zip(signs, reach):
+            capsules.append((cx, cy, cx + dx * sign * (to_end + extent), cy + dy * sign * (to_end + extent), radius))
     return capsules
 
 
@@ -1190,8 +1192,12 @@ def _route_chain_attempt(state, pair: DiffPairNet, pair_name: str,
             src_dir, src_both = _terminal_base_dir(
                 pcb_data, pair, term_a, config, other_center=centers[i + 1]), True
         tgt_dir = _terminal_base_dir(pcb_data, pair, term_b, config, other_center=centers[i])
+
+        def reach(term, d):
+            return tuple(pads_reach(pcb_data, [p.net_id for p in term], [(p.global_x, p.global_y) for p in term],
+                                    (s * d[0], s * d[1]), config) for s in (1, -1))
         capsules = _leg_capsules(
-            [(centers[i], src_dir, src_both), (centers[i + 1], tgt_dir, True)], config)
+            [(centers[i], src_dir, src_both, reach(term_a, src_dir)), (centers[i + 1], tgt_dir, True, reach(term_b, tgt_dir))], config)
         corridor_cells = _capsule_cells(capsules, config)
 
         # Only this leg's own terminal pads may be opened by its corridors; a
@@ -1220,14 +1226,22 @@ def _route_chain_attempt(state, pair: DiffPairNet, pair_name: str,
                 ripped_route_layer_costs=state.ripped_route_layer_costs,
                 ripped_route_via_positions=state.ripped_route_via_positions)
 
-        def lay_leg():
-            """(the leg's coupled route on a map built now, why it is none, that map)"""
+        # The next leg leaves a part in the middle of the chain on the side this one does not arrive on. Arriving on the
+        # side that faces the next part, this leg would send it round the part: so it is asked for the other side first,
+        # and where P and N come the wrong way round there, from the other side of its own pads as well
+        sides = [{}]
+        if (i + 2 < len(chain) and not leg_electrically_short(term_b, _oriented(chain[i + 2], pair), config)
+                and tgt_dir[0] * (centers[i + 2][0] - centers[i + 1][0]) + tgt_dir[1] * (centers[i + 2][1] - centers[i + 1][1]) > 0):
+            sides = [dict(flip_target=True)] + ([dict(flip_source=True, flip_target=True)] if forced_dir_next is None else []) + sides
+
+        def lay_leg(side):
+            """(the leg's coupled route on a map built now, why it is none, that map), its ends turned as SIDE says"""
             obstacles, unrouted_stubs = leg_map()
             result = route_diff_pair_with_obstacles(
                 pcb_data, pair, config, obstacles, state.base_obstacles,
                 unrouted_stubs, endpoints=endpoints,
                 forced_source_dir=forced_dir_next,
-                swap_allowed_ends=swap_ends)
+                swap_allowed_ends=swap_ends, **side)
 
             failed_reason = None
             if not result or result.get('failed') or result.get('probe_blocked'):
@@ -1249,7 +1263,10 @@ def _route_chain_attempt(state, pair: DiffPairNet, pair_name: str,
                 failed_reason = "missing target direction"
             return result, failed_reason, obstacles
 
-        result, failed_reason, obstacles = lay_leg()
+        for side in sides:
+            result, failed_reason, obstacles = lay_leg(side)
+            if not failed_reason:
+                break
 
         if failed_reason:
             # Before giving up, route THIS leg as a 2-terminal HYBRID: a clean
@@ -1299,7 +1316,7 @@ def _route_chain_attempt(state, pair: DiffPairNet, pair_name: str,
 
         # (a leg that takes the last way on of a net still to be routed: ways_on)
         result = leave_ways_on(state, pair, config, result,
-                               lambda: next(r if why is None else None for r, why, _map in (lay_leg(),)))
+                               lambda: next(r if why is None else None for r, why, _map in (lay_leg(side),)))
 
         # Apply a polarity pad swap decided by this leg BEFORE committing the
         # route: the appendix cleanup must see the swapped pad nets

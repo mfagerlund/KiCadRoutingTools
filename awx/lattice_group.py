@@ -36,6 +36,7 @@ import held  # noqa: E402
 import lattice_array as RE  # noqa: E402
 import lattice_ends as FL  # noqa: E402
 import one_buses  # noqa: E402
+import one_layer  # noqa: E402
 import part_rows as PT  # noqa: E402
 from lattice_ends import ORTH  # noqa: E402
 
@@ -285,13 +286,14 @@ def takes(pcb, ref, pads):
     return on_lattice((PT.split(pcb, two) if two else pcb).footprints[ref])
 
 
-def solve(cap_dir, board, out, below=False, own=(), copies=False):
+def solve(cap_dir, board, out, below=False, own=(), copies=False, after=None):
     """the group's ends on the lattice: CAP_DIR's captures (DEST.ends.pkl, each bus as its own run read it),
     BOARD the board the group's step prepared; written to
     OUT/shared_field.kicad_pcb and OUT/group.json. Returns 0, or group_ends.NO_ROOM (handed_on). `own` ['REF.PAD']: balls and pins of the parts that a lay before this one let
     out on their own layer and shut in with its lanes (route_bus._lay_taught): once no other lesson is left, that is on the field that lay had, each gets a via of its own and the
     search goes on from there: so the field stays the one the lanes are known to go through, but for them. (Given from the start it was another field, dearer pours cut in it.)
     `copies` (may_fork): the starts searched by copies of this process, the board read once for them all (Forks), and not each by a process of its own; they end alike.
+    `after`: the directory of a lay before this one of the same buses on the same board at the same sizes: nothing is searched, the best of its starts that it did not lay is laid (starts_left).
 
     A LANE THE FIELD GIVES NO END AT THESE SIZES -- a bus net with no end at one of its arrays, named in group.json
     (a bus's 'without') -- is the group's escalation's to answer where it has a rung below these sizes (`below`: the
@@ -381,8 +383,15 @@ def solve(cap_dir, board, out, below=False, own=(), copies=False):
         return True
     for rnd in range(last + 1):
         seen, laid = None, None
-        forks = Forks(out) if copies and full and STARTS > 1 and STARTS_AT_ONCE > 1 else None
-        if forks is None and full and STARTS > 1 and STARTS_AT_ONCE > 1:
+        if after and full and not n_full:
+            seen = starts_left(after)
+            chosen = best_of(seen)
+            laid = kept_state(after, chosen)
+            print(f'  START {chosen} ({START_NAMES[chosen]}), the best of those that the lay before this one searched and did not lay: (what must not be, vias + 2 x dips, crossings) '
+                  f'{tuple(seen[chosen][:3])}', flush=True)
+        search = full and seen is None and STARTS > 1 and STARTS_AT_ONCE > 1
+        forks = Forks(out) if copies and search else None
+        if forks is None and search:
             # (THE STARTS, SIDE BY SIDE: each searched in a process of its own; each process keeps the state of its
             # best, and the best of them all is laid here FROM THAT STATE -- put on the arrays as this process prepares
             # them and measured again, nothing searched twice)
@@ -499,6 +508,9 @@ def solve(cap_dir, board, out, below=False, own=(), copies=False):
               + f', {len(best["walled"])} pad(s) walled in: {", ".join(sorted(best["walled"])) or "none"}'
               + (f', cut: {", ".join(sorted(best["apart"]))}' if best['apart'] else '') + ') -- laid as it stood', flush=True)
         rc = _solve(cap_dir, board, out, best['ban'], starts=[best['start']], laid=best['fin'], far=best['far'])[0]
+    os.makedirs(os.path.join(out, 'starts'), exist_ok=True)
+    with open(os.path.join(out, 'starts', 'laid.json'), 'w', encoding='utf-8') as f:
+        json.dump(sorted({c_['start'] for c_ in rounds}), f)
     if best['walled'] and best is cur:
         print(f'  walled in all the same: {", ".join(sorted(best["walled"]))}', flush=True)
     if best['lost']:
@@ -539,6 +551,27 @@ def may_fork(one_thread):
 def best_of(seen):
     """the start worth the most of those searched, `seen` {start: its worth}"""
     return min(seen, key=lambda s_: (tuple(seen[s_]), s_))
+
+
+def starts_left(group):
+    """{start: its worth} of the starts that the lay of the group's ends in the directory `group` searched and did not lay, those out that leave more that must not be than one it laid: each as its
+    own process or copy wrote it there (_measure_starts, Forks.done), and which were laid (solve). None where it says of none"""
+    def read(name):
+        try:
+            with open(os.path.join(group, 'starts', name), encoding='utf-8') as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+    seen = {i: w[str(i)] for i in range(STARTS) for w in [read(f'{i}.json')] if str(i) in w}
+    laid = [i for i in read('laid.json') if i in seen]
+    return {i: w for i, w in seen.items() if laid and i not in laid and w[0] <= max(seen[k][0] for k in laid)}
+
+
+def kept_state(group, start):
+    """the state of a start as its own process or copy left it in the directory `group` of the group's ends"""
+    with open(os.path.join(group, 'starts', f'{start}.pkl'), 'rb') as f:
+        got = pickle.load(f)
+    return got['state'] if isinstance(got, dict) else got[1]
 
 
 def batches(seen, again):
@@ -1067,6 +1100,8 @@ def _solve(cap_dir, board, out, ban, starts=None, measure_only=False, laid=None,
         p_, q_ = tuple(a_[0]), tuple(b_[0] if b_ is not None else on_[-1])
         tracks += eight_ways.tracks([p_, min(eight_ways.turn_of(p_, q_), key=lambda v_: math.dist(v_, on_[0])), q_], trk, a_[1], nid2[k])
     out_g = {'buses': {}, 'arrays': {}, 'status': 'the lattice\'s ends'}
+    if getattr(arrays[sref], 'bytes_said', ()):
+        out_g['bytes'] = arrays[sref].bytes_said
     for bus, cap in caps.items():
         st = cap['st']
         plan = {'ends': {}, 'tooth_layer': {}, 'dest_layer': {}, 'tooth_dir': {}, 'stub_dir': {}, 'chi': int(st['chi']),
@@ -1128,6 +1163,9 @@ def _solve(cap_dir, board, out, ban, starts=None, measure_only=False, laid=None,
                 near_ = lambda nm, ref: min(PT.parts([ref], part_rows), key=lambda r_: min(math.dist(plan['ends'][nm][1], (p_.global_x, p_.global_y))       # noqa: E731
                                                                                           for p_ in fpcb.footprints[r_].pads))
                 plan['ends_at'] = {nm: near_(nm, ends_at[(bus, nm)]) for nm in plan['nets'] if (bus, nm) in ends_at}
+        stay_ = one_layer.stay(plan, {nm: st['byname'][nm][1].name for nm in plan['nets'] if nm in st['byname']}, out_g.get('bytes', ()))
+        if stay_:
+            plan['stay'] = stay_
         # (the bus's own frame, which two of the source's pads place)
         fr = {p.pad_number: list(to_frame(bus, (p.global_x, p.global_y))) for p in frame_pads(Bp.footprints[src_of[bus]])}
         # (the bus's crossings and its lanes with ends on two layers, as these ends count them: the group's

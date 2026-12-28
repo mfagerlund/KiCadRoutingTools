@@ -409,6 +409,10 @@ EXCHANGE_MAX_MOVED = 10           # rescue exchange, --escalation board: a way a
                                   # more nets' routes than this is not tried (each
                                   # must join again in free space; none of 1,552
                                   # exchanges kept over 276 board runs moved more)
+GIVE_WAY_REACH = 2.0              # mm: what gives way to a pad that stands shut
+                                  # in, this near it: a differential pair with no
+                                  # more than that stretch, every other track there
+                                  # at once (geometry_utils.stretch, ways_on)
 RESCUE_MAX_ITERATIONS = 1_000_000  # per-rung A* backstop. Deliberately generous:
                                    # hopeless rungs exhaust the small fenced window
                                    # in far fewer iterations no matter the budget

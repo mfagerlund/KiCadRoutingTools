@@ -9,12 +9,13 @@ import contextvars as _contextvars
 import env_knobs
 import math
 from contextlib import contextmanager as _contextmanager
+from dataclasses import replace as _replace
 import numpy as np
 from typing import List, Optional, Tuple, Dict
 
 from kicad_parser import PCBData, Segment, Via
 from routing_config import GridRouteConfig, GridCoord, DiffPairNet, REFERENCE_GRID_STEP
-from routing_utils import segment_length, build_layer_map, pos_key
+from routing_utils import segment_blocked_cells_array, segment_length, build_layer_map, pos_key
 from connectivity import (
     find_connected_groups, find_stub_free_ends, get_stub_direction, get_net_endpoints,
     get_stub_segments, get_stub_vias, calculate_stub_via_barrel_length
@@ -279,6 +280,22 @@ def _endpoint_launch_layer_indices(pcb_data, net_id, x, y, config, tol=None):
     return spanned
 
 
+def _on_its_barrel(pcb_data, net_id, point, end, config):
+    """Where a launch from POINT stands on a layer the pad there has no copper on: POINT itself where that lies on the net's
+    via or plated hole, else the middle of the nearest one that belongs to the terminal, whose middle is END
+    (`_launch_assoc_tol`). From the end of a longer pad, which is where the pair leaves it on its own layer, a leg on another
+    layer joined nothing."""
+    from kicad_parser import pad_is_plated_through
+    tol = _launch_assoc_tol(config)
+    at = [(math.dist(b[:2], point), *b) for b in
+          [(v.x, v.y, v.size / 2) for v in pcb_data.vias if v.net_id == net_id]
+          + [(p.global_x, p.global_y, min(p.size_x, p.size_y) / 2) for p in pcb_data.pads_by_net.get(net_id, []) if pad_is_plated_through(p)]
+          if any(max(abs(b[0] - q[0]), abs(b[1] - q[1])) <= tol for q in (point, end))]
+    if not at or min(at)[0] <= min(at)[3]:
+        return point
+    return min(at)[1:3]
+
+
 def _via_routable_layer_indices(via, layer_names, config):
     """Indices into `layer_names` of the ROUTABLE layers a via's copper
     reaches -- where a leg may arrive on it.
@@ -370,8 +387,9 @@ def _make_offset_connector_check(p_term, n_term, escape_vias, spacing_mm, config
                 return True
         return False
 
-    def check(lx, ly, dx, dy, layer=None):
-        # (the pair sets out at the multiple of 45 degrees nearest to that)
+    def legs_from(lx, ly, dx, dy):
+        """((P's point, where its leg ends), (N's, ..)) for the start (lx, ly) towards (dx, dy), and the way the pair sets
+        out from there: at the multiple of 45 degrees nearest to that"""
         turn = round(math.atan2(dy, dx) / (math.pi / 4)) * (math.pi / 4)
         dx, dy = math.cos(turn), math.sin(turn)
         px, py = -dy, dx  # perpendicular
@@ -384,9 +402,15 @@ def _make_offset_connector_check(p_term, n_term, escape_vias, spacing_mm, config
         def d2(a, b):
             return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
         if d2(p_term, off_a) + d2(n_term, off_b) <= d2(p_term, off_b) + d2(n_term, off_a):
-            legs = ((p_term, off_a), (n_term, off_b))
-        else:
-            legs = ((p_term, off_b), (n_term, off_a))
+            return ((p_term, off_a), (n_term, off_b)), (dx, dy)
+        return ((p_term, off_b), (n_term, off_a)), (dx, dy)
+
+    def legs_clear(lx, ly, dx, dy, clear):
+        """Has each leg a way there whose pieces are all CLEAR(from, to)?"""
+        return all(any(all(clear(a, b) for a, b in zip(w, w[1:])) for w in eight_ways.ways(*leg)) for leg in legs_from(lx, ly, dx, dy)[0])
+
+    def check(lx, ly, dx, dy, layer=None):
+        legs, (dx, dy) = legs_from(lx, ly, dx, dy)
         if _leg_grazes(*legs[0], p_net_id, layer) or _leg_grazes(*legs[1], n_net_id, layer):
             return False
         if not _nets:
@@ -403,7 +427,7 @@ def _make_offset_connector_check(p_term, n_term, escape_vias, spacing_mm, config
             check.turned_away = True
             return False
         return True
-    check.turned_away = False
+    check.turned_away, check.legs_clear = False, legs_clear
     return check
 
 
@@ -411,9 +435,11 @@ def _find_open_positions_multilayer(center_x, center_y, dir_x, dir_y, layer_idx,
                                     alt_layers, setback, pad_gap_half, label,
                                     layer_names, spacing_mm, config, obstacles,
                                     connector_obstacles, coord, neighbor_stubs,
-                                    offset_check=None, quiet=False, launch_shift=0.0):
+                                    offset_check=None, quiet=False, launch_shift=0.0, behind=0.0,
+                                    alt_from=None):
     """_find_open_positions_laddered, but free to launch on an alternate routing
-    layer reachable through the endpoint's via/THT barrel (issue #195).
+    layer reachable through the endpoint's via/THT barrel (issue #195), from
+    ALT_FROM there: (x, y, setback, launch_shift, behind, offset_check).
 
     Tries the stub layer first and keeps it when it yields a clean (non-rotated)
     launch -- unchanged behaviour. Only when the stub layer is fully blocked or
@@ -425,11 +451,13 @@ def _find_open_positions_multilayer(center_x, center_y, dir_x, dir_y, layer_idx,
         center_x, center_y, dir_x, dir_y, layer_idx, setback, pad_gap_half,
         label, layer_names, spacing_mm, config, obstacles, connector_obstacles,
         coord, neighbor_stubs, offset_check=offset_check, quiet=quiet,
-        launch_shift=launch_shift)
+        launch_shift=launch_shift, behind=behind)
     if cands and not rotated:
         return cands, used, rotated, layer_idx
 
     fallback = (cands, used, rotated, layer_idx) if cands else None
+    if alt_from is not None:
+        center_x, center_y, setback, launch_shift, behind, offset_check = alt_from
     for alt in alt_layers:
         if alt == layer_idx:
             continue
@@ -437,7 +465,7 @@ def _find_open_positions_multilayer(center_x, center_y, dir_x, dir_y, layer_idx,
             center_x, center_y, dir_x, dir_y, alt, setback, pad_gap_half,
             label, layer_names, spacing_mm, config, obstacles,
             connector_obstacles, coord, neighbor_stubs, offset_check=offset_check,
-            quiet=quiet, launch_shift=launch_shift)
+            quiet=quiet, launch_shift=launch_shift, behind=behind)
         if a_cands and not a_rot:
             if not quiet:
                 print(f"      {label}: {layer_names[layer_idx]} corridor jammed - "
@@ -615,13 +643,14 @@ def _find_open_positions_laddered(center_x, center_y, dir_x, dir_y, layer_idx,
                                   setback, pad_gap_half, label, layer_names,
                                   spacing_mm, config, obstacles,
                                   connector_obstacles, coord, neighbor_stubs,
-                                  offset_check=None, quiet=False, launch_shift=0.0):
+                                  offset_check=None, quiet=False, launch_shift=0.0, behind=0.0):
     """_find_open_positions over a ladder of setback radii (issue #90).
 
     Returns (candidates, used_setback, rotated); `rotated` is True when the
     position was only found by rotating the launch direction away from the
     escape direction (the centerline route must then wrap around the
-    endpoint, like a flipped attempt).
+    endpoint, like a flipped attempt). `behind`: how far (mm) the terminal's
+    own pads reach back from where it launches; no launch backwards ends there.
     """
     ladder, far = _setback_ladder(setback, spacing_mm, pad_gap_half, config,
                                   launch_shift)
@@ -650,6 +679,8 @@ def _find_open_positions_laddered(center_x, center_y, dir_x, dir_y, layer_idx,
             rdx = dir_x * math.cos(rot) - dir_y * math.sin(rot)
             rdy = dir_x * math.sin(rot) + dir_y * math.cos(rot)
             for s in rungs:
+                if rot_deg == 180 and s <= behind:
+                    continue
                 candidates = _find_open_positions(
                     center_x, center_y, rdx, rdy, layer_idx, s, label,
                     layer_names, spacing_mm, config, obstacles,
@@ -707,7 +738,12 @@ def _find_open_positions(center_x, center_y, dir_x, dir_y, layer_idx, setback,
 
         if obstacles.is_blocked(gx, gy, layer_idx):
             return None
-        if not check_line_clearance(connector_obstacles, center_x, center_y, x, y, layer_idx, config):
+        # The line from the terminal's middle to the start -- or, where that is
+        # another pad (a connector whose P and N have one between them), the
+        # two legs, which go round it
+        if not check_line_clearance(connector_obstacles, center_x, center_y, x, y, layer_idx, config) and not (
+                offset_check is not None and offset_check.legs_clear(
+                    *coord.to_float(gx, gy), dx, dy, lambda a, b: check_line_clearance(connector_obstacles, *a, *b, layer_idx, config))):
             return None
         # Probe ahead
         probe_dist = config.grid_step * 3
@@ -1243,6 +1279,13 @@ def _pad_edge_launch(pcb_data, net_id, cx, cy, route_x, route_y, config, tol=0.0
     return cx + dx * shift, cy + dy * shift, shift
 
 
+def pads_reach(pcb_data, net_ids, points, direction, config) -> float:
+    """How far (mm) from the middle of a pair's two pads towards DIRECTION the pair sets out: to the end of the pads there
+    (`_pad_edge_launch`), 0 from the end of a stub. NET_IDS and POINTS: P's and N's."""
+    dx, dy = direction
+    return max(_pad_edge_launch(pcb_data, n, x, y, x + 10.0 * dx, y + 10.0 * dy, config)[2] for n, (x, y) in zip(net_ids, points))
+
+
 def _min_via_center_distance(config, net_a=None, net_b=None):
     """Minimum centre-to-centre distance between two via drills (#491).
 
@@ -1460,8 +1503,10 @@ def _board_window(pcb_data, centres, reach):
     vias = [v for v in pcb_data.vias if x0 <= v.x <= x1 and y0 <= v.y <= y1]
     return SimpleNamespace(segments=segs, vias=vias, nets=pcb_data.nets,
                            pads_by_net=getattr(pcb_data, 'pads_by_net', {}),
-                           # the keep-out rule areas the via checks honour
-                           board_info=getattr(pcb_data, 'board_info', None))
+                           # the keep-out rule areas the via checks honour,
+                           # and the holes of the parts, for a hole_clearance rule
+                           board_info=getattr(pcb_data, 'board_info', None),
+                           footprints=getattr(pcb_data, 'footprints', None) or {})
 
 
 def _gnd_via_ring_site(centres, anchor, config, gnd_net_id, pcb_data,
@@ -2675,10 +2720,13 @@ def get_diff_pair_connector_regions_by_ids(pcb_data: PCBData, p_net_id: int, n_n
         - src_dir_synthesized: True if src_dir was derived from pad geometry
           (bare-pad endpoint); the route may use either +src_dir or -src_dir
         - src_setback: distance from stub center to route start
+        - src_reach: (mm to the end of the pads towards src_dir, and towards
+          the other side), 0 for the end of a stub (`pads_reach`)
         - tgt_center: (x, y) center between P and N target stubs
         - tgt_dir: (dx, dy) normalized direction from stubs toward route
         - tgt_dir_synthesized: True if tgt_dir was derived from pad geometry
         - tgt_setback: distance from stub center to route start
+        - tgt_reach: as src_reach
         - spacing_mm: half-spacing between P and N tracks
 
     Returns None if endpoints cannot be determined.
@@ -2738,15 +2786,20 @@ def get_diff_pair_connector_regions_by_ids(pcb_data: PCBData, p_net_id: int, n_n
     src_setback = setback
     tgt_setback = setback
 
+    def reach(dx, dy, p, n):
+        return tuple(pads_reach(pcb_data, (p_net_id, n_net_id), (p, n), (s * dx, s * dy), config) for s in (1, -1))
+
     return {
         'src_center': (center_src_x, center_src_y),
         'src_dir': (src_dir_x, src_dir_y),
         'src_dir_synthesized': src_dir_synth,
         'src_setback': src_setback,
+        'src_reach': reach(src_dir_x, src_dir_y, (p_src_x, p_src_y), (n_src_x, n_src_y)),
         'tgt_center': (center_tgt_x, center_tgt_y),
         'tgt_dir': (tgt_dir_x, tgt_dir_y),
         'tgt_dir_synthesized': tgt_dir_synth,
         'tgt_setback': tgt_setback,
+        'tgt_reach': reach(tgt_dir_x, tgt_dir_y, (p_tgt_x, p_tgt_y), (n_tgt_x, n_tgt_y)),
         'spacing_mm': spacing_mm,
     }
 
@@ -2901,28 +2954,25 @@ def _try_route_direction(src, tgt, pcb_data, config, obstacles, base_obstacles,
     # direction, so the setback sits in open space just past the pad. No-op for
     # stub/small terminals (their launch point isn't a pad center, or the edge ~
     # the center).
-    _FAR = 10.0
-    p_src_x, p_src_y, p_src_shift = _pad_edge_launch(pcb_data, p_net_id, p_src_x, p_src_y,
-                                        p_src_x + src_dir_x * _FAR, p_src_y + src_dir_y * _FAR, config)
-    n_src_x, n_src_y, n_src_shift = _pad_edge_launch(pcb_data, n_net_id, n_src_x, n_src_y,
-                                        n_src_x + src_dir_x * _FAR, n_src_y + src_dir_y * _FAR, config)
-    p_tgt_x, p_tgt_y, p_tgt_shift = _pad_edge_launch(pcb_data, p_net_id, p_tgt_x, p_tgt_y,
-                                        p_tgt_x + tgt_dir_x * _FAR, p_tgt_y + tgt_dir_y * _FAR, config)
-    n_tgt_x, n_tgt_y, n_tgt_shift = _pad_edge_launch(pcb_data, n_net_id, n_tgt_x, n_tgt_y,
-                                        n_tgt_x + tgt_dir_x * _FAR, n_tgt_y + tgt_dir_y * _FAR, config)
-    center_src_x, center_src_y = (p_src_x + n_src_x) / 2, (p_src_y + n_src_y) / 2
-    center_tgt_x, center_tgt_y = (p_tgt_x + n_tgt_x) / 2, (p_tgt_y + n_tgt_y) / 2
-
     # The launch moved toward the pad edge; pull the centerline setback in by the
     # same (averaged) amount so the setback POINT stays where a centre launch
     # would have put it, instead of being pushed a full pad-length further out
     # into a downstream blockage (issue #166 esp_prog). Floored so the setback
     # still clears the pad edge it launched from.
+    _FAR = 10.0
     _setback_floor = getattr(config, 'diff_pair_setback_floor', None)
     if _setback_floor is None:
         _setback_floor = config.track_width / 2 + config.clearance
-    setback_src = max(_setback_floor, setback - (p_src_shift + n_src_shift) / 2)
-    setback_tgt = max(_setback_floor, setback - (p_tgt_shift + n_tgt_shift) / 2)
+
+    def sets_out(ends, direction):
+        """(P's point, N's point, the middle of the two, the setback from there,
+        how far the pads reach back from there) of the pair that leaves the
+        terminal ENDS towards DIRECTION."""
+        at = [_pad_edge_launch(pcb_data, net, x, y, x + direction[0] * _FAR, y + direction[1] * _FAR, config)
+              for net, (x, y) in zip((p_net_id, n_net_id), ends)]
+        (px, py, p_shift), (nx, ny, n_shift) = at
+        return ((px, py), (nx, ny), ((px + nx) / 2, (py + ny) / 2),
+                max(_setback_floor, setback - (p_shift + n_shift) / 2), p_shift + n_shift)
 
     if direction_label and config.verbose:
         print(f"  Probing {direction_label}...")
@@ -2934,104 +2984,77 @@ def _try_route_direction(src, tgt, pcb_data, config, obstacles, base_obstacles,
     # Allow radius for finding open positions near blocked cells
     allow_radius = 2
 
-    # Half pad separation per terminal, for the ladder's geometric floor
-    src_pad_gap_half = math.hypot(p_src_x - n_src_x, p_src_y - n_src_y) / 2
-    tgt_pad_gap_half = math.hypot(p_tgt_x - n_tgt_x, p_tgt_y - n_tgt_y) / 2
+    def legs_check(p, n):
+        """Reject setback candidates whose per-half offset connector would clip
+        the PARTNER terminal's escape via -- the own-net via the obstacle map
+        excludes, which #165 would otherwise catch only after a full route
+        (watchy USB_D)."""
+        return _make_offset_connector_check(
+            p, n, _terminal_escape_vias(pcb_data, p_net_id, n_net_id, p, n, config),
+            spacing_mm, config, p_net_id, n_net_id)
 
-    # Alternate launch layers reachable through each terminal's via/THT barrel,
-    # common to both P and N so the pair can launch coupled there (issue #195).
-    # Empty when the terminal isn't via-backed -> multilayer search degenerates
-    # to the single-layer ladder (no behaviour change).
-    src_alt_layers = sorted(
-        (_endpoint_launch_layer_indices(pcb_data, p_net_id, p_src_x, p_src_y, config) &
-         _endpoint_launch_layer_indices(pcb_data, n_net_id, n_src_x, n_src_y, config))
-        - {src_layer})
-    tgt_alt_layers = sorted(
-        (_endpoint_launch_layer_indices(pcb_data, p_net_id, p_tgt_x, p_tgt_y, config) &
-         _endpoint_launch_layer_indices(pcb_data, n_net_id, n_tgt_x, n_tgt_y, config))
-        - {tgt_layer})
-
-    # Reject setback candidates whose per-half offset connector would clip the
-    # PARTNER terminal's escape via -- the own-net via the obstacle map excludes,
-    # which #165 would otherwise catch only after a full route (watchy USB_D).
-    src_offset_check = _make_offset_connector_check(
-        (p_src_x, p_src_y), (n_src_x, n_src_y),
-        _terminal_escape_vias(pcb_data, p_net_id, n_net_id,
-                              (p_src_x, p_src_y), (n_src_x, n_src_y), config),
-        spacing_mm, config, p_net_id, n_net_id)
-    tgt_offset_check = _make_offset_connector_check(
-        (p_tgt_x, p_tgt_y), (n_tgt_x, n_tgt_y),
-        _terminal_escape_vias(pcb_data, p_net_id, n_net_id,
-                              (p_tgt_x, p_tgt_y), (n_tgt_x, n_tgt_y), config),
-        spacing_mm, config, p_net_id, n_net_id)
-
-    # Get all valid setback positions for source and target, sorted by
-    # preference, scanning a ladder of radii per terminal (issue #90), free to
-    # switch to an open inner layer through the endpoint via (issue #195)
-    src_candidates, _, src_rotated, src_layer = _find_open_positions_multilayer(
-        center_src_x, center_src_y, src_dir_x, src_dir_y, src_layer, src_alt_layers,
-        setback_src, src_pad_gap_half, "source",
-        layer_names, spacing_mm, config, obstacles, connector_obstacles, coord, neighbor_stubs,
-        offset_check=src_offset_check, launch_shift=max(0.0, setback - setback_src)
-    )
-    if not src_candidates and src_dir_synth and not src_flip:
-        # Synthesized direction blocked - try escaping from the opposite side
-        src_dir_x, src_dir_y = -src_dir_x, -src_dir_y
-        src_candidates, _, src_rotated, src_layer = _find_open_positions_multilayer(
-            center_src_x, center_src_y, src_dir_x, src_dir_y, src_layer, src_alt_layers,
-            setback_src, src_pad_gap_half, "source",
-            layer_names, spacing_mm, config, obstacles, connector_obstacles, coord, neighbor_stubs,
-            offset_check=src_offset_check, launch_shift=max(0.0, setback - setback_src)
-        )
-    if not src_candidates:
+    def launch(label, ends, direction, layer, may_turn):
+        """All valid setback positions where the pair leaves the terminal ENDS
+        towards DIRECTION, sorted by preference, scanning a ladder of radii
+        (issue #90), free to switch to an open inner layer through the endpoint
+        via (issue #195): (P's point, N's point, the middle of the two, the
+        direction, the positions, found only by rotating it, the layer), and
+        None; or None, and the cells that shut it in. MAY_TURN: where it cannot
+        leave straight on that side it is asked for the opposite one, from the
+        end of the pads there, before it leaves sideways."""
+        aside = None
+        for d in (direction, (-direction[0], -direction[1]))[:2 if may_turn else 1]:
+            p, n, middle, near, behind = sets_out(ends, d)
+            half = math.hypot(p[0] - n[0], p[1] - n[1]) / 2     # (for the ladder's geometric floor)
+            check, shift = legs_check(p, n), max(0.0, setback - near)
+            # Alternate launch layers reachable through the terminal's via/THT barrel,
+            # common to both P and N so the pair can launch coupled there (issue #195).
+            # Empty when the terminal isn't via-backed -> multilayer search degenerates
+            # to the single-layer ladder (no behaviour change).
+            both = list(zip((p_net_id, n_net_id), (p, n), ends))
+            others = sorted(set.intersection(*(
+                _endpoint_launch_layer_indices(pcb_data, net, *q, config) | _endpoint_launch_layer_indices(pcb_data, net, *end, config)
+                for net, q, end in both)) - {layer})
+            tips = [_on_its_barrel(pcb_data, net, q, end, config) for net, q, end in both] if others else [p, n]
+            alt_from = None
+            if tips != [p, n]:
+                alt_from = ((tips[0][0] + tips[1][0]) / 2, (tips[0][1] + tips[1][1]) / 2, setback, 0.0, 0.0, legs_check(*tips))
+            found, _, rotated, on = _find_open_positions_multilayer(
+                *middle, *d, layer, others, near, half, label,
+                layer_names, spacing_mm, config, obstacles, connector_obstacles, coord, neighbor_stubs,
+                offset_check=check, launch_shift=shift, behind=behind, alt_from=alt_from)
+            if found:
+                at = (p, n, middle) if on == layer or alt_from is None else (*tips, alt_from[:2])
+                aside = aside or (*at, d, found, rotated, on)
+                if not rotated:
+                    return (*at, d, found, rotated, on), None
+        if aside is not None:
+            return aside, None
         # #764: is this "no room" or "a fanout I do not build"? Re-probe single-ended.
-        _diag = None if src_offset_check.turned_away else _coupled_launch_needs_fanout(
-            center_src_x, center_src_y, src_dir_x, src_dir_y, src_layer,
-            src_alt_layers, setback_src, src_pad_gap_half, "source",
+        _diag = None if check.turned_away else _coupled_launch_needs_fanout(
+            *middle, *d, layer, others, near, half, label,
             layer_names, config, connector_obstacles, coord, neighbor_stubs,
-            pcb_data, (p_src_x, p_src_y), (n_src_x, n_src_y), p_net_id, n_net_id)
+            pcb_data, p, n, p_net_id, n_net_id)
         if _diag:
             _record_needs_fanout(_diag, pcb_data, config,
                                  _net_name(pcb_data, p_net_id),
                                  _net_name(pcb_data, n_net_id), corridor_diag)
-        blocked = _collect_setback_blocked_cells(
-            center_src_x, center_src_y, src_dir_x, src_dir_y, src_layer, setback_src,
-            config, obstacles, connector_obstacles, coord
-        )
+        return None, _collect_setback_blocked_cells(
+            *middle, *d, layer, near, config, obstacles, connector_obstacles, coord)
+
+    out, blocked = launch("source", ((p_src_x, p_src_y), (n_src_x, n_src_y)), (src_dir_x, src_dir_y), src_layer,
+                          src_dir_synth and not src_flip)
+    if out is None:
         return None, 0, blocked, None
+    ((p_src_x, p_src_y), (n_src_x, n_src_y), (center_src_x, center_src_y), (src_dir_x, src_dir_y),
+     src_candidates, src_rotated, src_layer) = out
     src_layer_name = layer_names[src_layer]
-
-    tgt_candidates, _, tgt_rotated, tgt_layer = _find_open_positions_multilayer(
-        center_tgt_x, center_tgt_y, tgt_dir_x, tgt_dir_y, tgt_layer, tgt_alt_layers,
-        setback_tgt, tgt_pad_gap_half, "target",
-        layer_names, spacing_mm, config, obstacles, connector_obstacles, coord, neighbor_stubs,
-        offset_check=tgt_offset_check, launch_shift=max(0.0, setback - setback_tgt)
-    )
-    if not tgt_candidates and tgt_dir_synth and not tgt_flip:
-        # Synthesized direction blocked - try escaping from the opposite side
-        tgt_dir_x, tgt_dir_y = -tgt_dir_x, -tgt_dir_y
-        tgt_candidates, _, tgt_rotated, tgt_layer = _find_open_positions_multilayer(
-            center_tgt_x, center_tgt_y, tgt_dir_x, tgt_dir_y, tgt_layer, tgt_alt_layers,
-            setback_tgt, tgt_pad_gap_half, "target",
-            layer_names, spacing_mm, config, obstacles, connector_obstacles, coord, neighbor_stubs,
-            offset_check=tgt_offset_check, launch_shift=max(0.0, setback - setback_tgt)
-        )
-    if not tgt_candidates:
-        # #764: is this "no room" or "a fanout I do not build"? Re-probe single-ended.
-        _diag = None if tgt_offset_check.turned_away else _coupled_launch_needs_fanout(
-            center_tgt_x, center_tgt_y, tgt_dir_x, tgt_dir_y, tgt_layer,
-            tgt_alt_layers, setback_tgt, tgt_pad_gap_half, "target",
-            layer_names, config, connector_obstacles, coord, neighbor_stubs,
-            pcb_data, (p_tgt_x, p_tgt_y), (n_tgt_x, n_tgt_y), p_net_id, n_net_id)
-        if _diag:
-            _record_needs_fanout(_diag, pcb_data, config,
-                                 _net_name(pcb_data, p_net_id),
-                                 _net_name(pcb_data, n_net_id), corridor_diag)
-        blocked = _collect_setback_blocked_cells(
-            center_tgt_x, center_tgt_y, tgt_dir_x, tgt_dir_y, tgt_layer, setback_tgt,
-            config, obstacles, connector_obstacles, coord
-        )
+    out, blocked = launch("target", ((p_tgt_x, p_tgt_y), (n_tgt_x, n_tgt_y)), (tgt_dir_x, tgt_dir_y), tgt_layer,
+                          tgt_dir_synth and not tgt_flip)
+    if out is None:
         return None, 0, blocked, None
+    ((p_tgt_x, p_tgt_y), (n_tgt_x, n_tgt_y), (center_tgt_x, center_tgt_y), (tgt_dir_x, tgt_dir_y),
+     tgt_candidates, tgt_rotated, tgt_layer) = out
     tgt_layer_name = layer_names[tgt_layer]
 
     # Calculate turning radius in grid units
@@ -6104,6 +6127,61 @@ def route_diff_pair_with_obstacles(pcb_data: PCBData, diff_pair: DiffPairNet,
                                     *args, **kwargs) -> Optional[dict]:
     """Route a differential pair; see `_route_diff_pair_with_obstacles_impl`.
 
+    THE WAY OF A PAIR THAT OTHER NETS ARE TIMED TO (`config.timed_pairs`: a
+    memory's strobe or clock) is worth what it makes of them too. Each is
+    drawn out to the pair afterwards (match_lengths), so a mm of the pair
+    beyond the longest straight way in its group costs one more for each of
+    them. A strobe led 38 mm round three sides of a memory, to save two vias
+    a line, had nine nets drawn out to it by 227 mm. So where the way found is
+    longer than that straight way the pair is asked for once more, its vias as
+    much cheaper as its length is dearer, and of the two the way is taken that
+    comes to less in all (`_worth_with_its_group`).
+    """
+    others, longest = config.timed_pairs.get(diff_pair.p_net_id, (0, 0.0))
+    if not others:
+        return _route_diff_pair_via_sites(pcb_data, diff_pair, config, obstacles, *args, **kwargs)
+    own = (diff_pair.p_net_id, diff_pair.n_net_id)
+    alone = _replace(config, timed_pairs={})        # (what asks for the pair again inside a search asks for that one way)
+    first = _route_diff_pair_via_sites(pcb_data, diff_pair, alone, obstacles, *args, **kwargs)
+    if not _is_a_way(first) or max(_mm_of(first, own)) <= longest:
+        return first
+    cheap = _replace(alone, via_cost=max(1, round(config.via_cost * 2 / (2 + others))))
+    second = _route_diff_pair_via_sites(pcb_data, diff_pair, cheap, obstacles, *args, **kwargs)
+    if not _is_a_way(second):
+        return first
+    worth = [_worth_with_its_group(r, own, others, longest, config) for r in (first, second)]
+    said = [f"{max(_mm_of(r, own)):.1f} mm with {sum(v.net_id in own for v in r.get('new_vias') or ())} via(s)" for r in (first, second)]
+    better = worth[1] < worth[0] - 1e-6
+    if said[0] != said[1]:
+        print(f"  {others} net(s) are timed to this pair, their longest straight way {longest:.1f} mm: "
+              f"{said[better]} rather than {said[not better]}")
+    return second if better else first
+
+
+def _is_a_way(result) -> bool:
+    return isinstance(result, dict) and not (result.get('failed') or result.get('probe_blocked') or result.get('connector_graze'))
+
+
+def _mm_of(result, own):
+    """[mm of new track of each net of OWN]"""
+    return [sum(math.hypot(s.end_x - s.start_x, s.end_y - s.start_y) for s in result.get('new_segments') or () if s.net_id == n) for n in own]
+
+
+def _worth_with_its_group(result, own, others, longest, config) -> float:
+    """mm of track that a pair's way comes to with the OTHERS timed to it: its two lines, its vias as the router prices them, and what each of
+    the others is drawn out by where the pair is longer than the LONGEST straight way in its group. Shorter than that is no gain: no net of
+    the group can be, so the pair would be drawn out to it again"""
+    mm = [max(m, longest) for m in _mm_of(result, own)]
+    vias = sum(v.net_id in own for v in result.get('new_vias') or ())
+    return sum(mm) + vias * config.via_cost * REFERENCE_GRID_STEP + others * (max(mm) - longest)
+
+
+def _route_diff_pair_via_sites(pcb_data: PCBData, diff_pair: DiffPairNet,
+                               config: GridRouteConfig,
+                               obstacles: GridObstacleMap,
+                               *args, **kwargs) -> Optional[dict]:
+    """`_route_diff_pair_keepouts`, a via site at a time.
+
     A route whose P/N transition via lands inside foreign copper's clearance
     is rejected with the centreline cells that put it there
     (``via_site_cells``, #2077). Those cells are forbidden to vias in
@@ -6138,10 +6216,48 @@ def route_diff_pair_with_obstacles(pcb_data: PCBData, diff_pair: DiffPairNet,
             obstacles.remove_blocked_vias_batch(np.array(blocked, dtype=np.int32))
 
 
+def _between_own_pads(pcb_data, diff_pair, config):
+    """(N, 3) cells (x, y, layer index) of the straight lines from each pad of the pair to its partner's nearest one, where the
+    two tracks do not fit between them. Both sides of such pads are open to the pair, and from one side to the other a
+    search led it through between them, one track over the other's pad, round in a loop and in from the far side: the pair
+    was thrown away for that short."""
+    both = [[p for p in pcb_data.pads_by_net.get(n, []) if any(l.endswith('.Cu') for l in p.layers)]
+            for n in (diff_pair.p_net_id, diff_pair.n_net_id)]
+    lines, out = {}, []
+    for its, mates in (both, both[::-1]):
+        for p in its if mates else ():
+            q = min(mates, key=lambda m: math.dist((p.global_x, p.global_y), (m.global_x, m.global_y)))
+            lines[frozenset((id(p), id(q)))] = p, q
+    for p, q in lines.values():
+        mm = math.dist((p.global_x, p.global_y), (q.global_x, q.global_y))
+        ux, uy = ((q.global_x - p.global_x) / mm, (q.global_y - p.global_y) / mm) if mm > 1e-6 else (0.0, 0.0)
+        room = mm - sum(_rect_ray_exit(m.size_x / 2, m.size_y / 2, ux, uy) for m in (p, q)) if mm > 1e-6 else math.inf
+        cells = segment_blocked_cells_array(p.global_x, p.global_y, q.global_x, q.global_y, 0.75 * config.grid_step, config.grid_step)
+        out += [np.column_stack([cells, np.full(len(cells), k)]) for k, l in enumerate(config.layers)
+                if all(l in m.layers or '*.Cu' in m.layers or (m.drill or 0) > 0 for m in (p, q))
+                and room < 2 * config.get_track_width(l) + config.pair_gap(l) + 2 * config.pair_clearance(p.net_id, q.net_id, l)]
+    return np.vstack(out).astype(np.int32) if out else None
+
+
 def _route_diff_pair_keepouts(pcb_data: PCBData, diff_pair: DiffPairNet,
                               config: GridRouteConfig,
                               obstacles: GridObstacleMap,
                               *args, **kwargs) -> Optional[dict]:
+    """`_route_diff_pair_bound`, the room between the pair's own two pads closed for the duration (`_between_own_pads`)"""
+    closed = _between_own_pads(pcb_data, diff_pair, config)
+    if closed is None:
+        return _route_diff_pair_bound(pcb_data, diff_pair, config, obstacles, *args, **kwargs)
+    obstacles.add_blocked_cells_batch(closed)
+    try:
+        return _route_diff_pair_bound(pcb_data, diff_pair, config, obstacles, *args, **kwargs)
+    finally:
+        obstacles.remove_blocked_cells_batch(closed)
+
+
+def _route_diff_pair_bound(pcb_data: PCBData, diff_pair: DiffPairNet,
+                           config: GridRouteConfig,
+                           obstacles: GridObstacleMap,
+                           *args, **kwargs) -> Optional[dict]:
     """One route of the pair (`_route_diff_pair_with_obstacles_impl`).
 
     Net-filtered keep-outs binding EITHER member are stamped for the

@@ -46,6 +46,34 @@ convention. For example `/CLK+` pairs with `/CLK-` but never with an unrelated
 boards that mix conventions (e.g. an LVDS input pair `CLK+`/`CLK-` alongside a
 single-ended inverted output `CLK_N`) from producing corrupted pairs.
 
+### Pairs by Their Pins, but Not by Their Names
+
+A pair whose names follow none of these conventions is routed as two single lines. Where
+the pins say that it is one, you are told, with labels that would make it one:
+
+```
+WARNING: USBDP and USBDM go to the pins D+ and D- of J5, but their names make no pair of them, so each is routed as a single line; labelled USB_DP and USB_DN in the schematic they are one
+```
+
+`route_diff.py` says it of the nets it is asked for, `list_nets.py --diff-pairs` and
+`autoroute.py` of the whole board. The plugin's Differential tab has a line for it under its
+list, **Not paired by name**, with the labels in the tooltip. Change the labels in the
+schematic, update the board from it, and the pair is routed like any other.
+
+A pair is named only where two pins of one part are called the two of a pair (`D+` / `D-`,
+`TXP` / `TXN`, a clock) and the names of their nets differ in one polarity sign. Names alone
+are no reason (`CMP_DP_1` and `CMP_DM_1` are the outputs of two comparators), nor are pins
+that can be many things, an FPGA's for instance. A pair with less than 3 mm to go is not named:
+it is too short to be laid as one.
+
+KiCad's own router reads names in another way: it also pairs `GP12` with `GN12` and
+`GPIO-P1` with `GPIO-N1`, where a number follows the sign directly. `list_nets.py
+--diff-pairs` lists such nets at its end, under "KiCad's own router pairs these by their
+names, route_diff.py does not". That is no statement about them: of 128 on seven boards
+the designers had drawn 72 as pairs. The skill
+[`/identify-diff-pairs`](claude-skills.md#identify-diff-pairs) looks in the parts'
+datasheets which of them are, and for pairs that no name tells.
+
 ## Usage
 
 Use `route_diff.py` for differential pair routing. All nets specified are treated as differential pairs:
@@ -130,14 +158,22 @@ setback from. In that case the router synthesizes an escape direction:
    escape away from the chip body)
 3. For symmetric parts (e.g. a 2-pad resistor), pointing toward the other end
    of the route
-4. If the chosen side is blocked, the opposite side is tried
+4. If the pair cannot leave straight on the chosen side, the opposite side is
+   tried, from the end of the pads there, and only then a launch sideways
+
+The pair sets out from the end of its pads on that side, however long they are. On
+a layer where the pads have no copper, reached through a via in them, it sets out
+from the via.
 
 Additionally, the pair's **own pads** are added as obstacles for the
 centerline (`add_diff_pair_own_pads_as_obstacles`), since the pair's nets are
 otherwise excluded from the obstacle map and the offset P/N tracks could cross
 the partner polarity's pad mid-route. Capsule-shaped corridors from each
-pad-pair center out past the setback position stay open so the route can still
-reach its endpoints and fan out to the pads.
+pad-pair center out past the setback position, which is counted from the end of
+the pads, stay open so the route can still reach its endpoints and fan out to the
+pads. The straight line between the two pads is closed while the pair is routed,
+on their layer: with both sides open a way could lead through between them, one
+track over the other's pad, and round again.
 
 ### Bare-Pad Target on a Different Layer (Connector Fanout)
 
@@ -149,7 +185,8 @@ can't reach it through the surface channel. The upfront layer-swap pass handles
 this with a **bare-pad target swap**: it drops a through-via on each pad and
 grows a short stub on the source layer (aimed toward the source), turning the
 bare pad into a stub the router lands on while the via carries the connection
-back to the pad's outer layer. See the layer-optimization options in
+back to the pad's outer layer. Where more than half of the source layer is shut
+round the pad, the stub goes on the most open layer instead. See the layer-optimization options in
 [configuration.md](configuration.md#layer-optimization-options).
 
 ### Multi-Point Differential Pairs
@@ -171,7 +208,10 @@ routed as a **chain** of 2-point legs (`diff_pair_multipoint.py`):
 3. Legs are routed sequentially. A continuation leg leaves a shared terminal
    on the **opposite side** from the leg that arrived - the chain passes
    "through" the pads. The forced side gets a connector corridor exemption in
-   the obstacle map (own pads AND the previous leg's tracks).
+   the obstacle map (own pads AND the previous leg's tracks). So the leg that comes
+   to a terminal in the middle is asked first for the side away from the next one,
+   and where P and N would arrive the wrong way round there, from the other side of
+   its own pads as well.
 4. Polarity is resolved per leg: connector flips at the fresh terminal, and -
    when polarity fixing is enabled - pad swaps at **chain-fresh terminals
    only** (each leg's far terminal; never a shared terminal, which already
@@ -334,11 +374,12 @@ angles_deg = [0, 11.25, -11.25, 22.5, -22.5, 33.75, -33.75, 45, -45]
 
 For each angle:
 1. Check if the position is blocked in the obstacle map
-2. Check if the connector path from stub center is clear
+2. Check if the connector path from stub center is clear, or, where that is another
+   net's pad (P and N of an HDMI connector have one between them), if the two legs are
 
 A long bare pad launches from its edge rather than its centre, and the setback is then pulled in by the same distance so the setback point stands where a centre launch would put it.
 
-The first distance with a clear angle wins (0° is preferred unless it sits too close to a neighbouring stub). If no distance works, the ladder is re-run with the launch direction rotated 90°, −90° and 180°, so a terminal buried in a dense row can launch sideways or backwards; such a launch routes like a flipped end (it must wrap around its endpoint).
+The first distance with a clear angle wins (0° is preferred unless it sits too close to a neighbouring stub). If no distance works, the ladder is re-run with the launch direction rotated 90°, −90° and 180°, so a terminal buried in a dense row can launch sideways or backwards; such a launch routes like a flipped end (it must wrap around its endpoint). A launch backwards that would end over the pair's own pads is left out: the opposite side, from its own end of the pads, takes its place.
 
 A pulled-in launch has two far rungs as well, tried straight and then rotated, only once the whole ladder has failed in every direction (#1736). They stand where a centre launch's 1.5× and 2× rungs stand: half and one configured setback past the pulled-in setback. 1.5× and 2× of the pulled-in setback leave even the outermost rung within a third of a millimetre of a long pad's edge, short of where a pair priced at its layer width clears the pads beside its own. They come last because a far launch, tried with the ladder, wins over the rotated launch that routes such a pair better.
 
@@ -604,6 +645,40 @@ This creates symmetric geometry around vias: `±45° → D → VIA → D → ±4
 
 The via cost is **doubled** for differential pairs since each layer change requires placing two vias (P and N). This discourages unnecessary layer transitions.
 
+### A Memory's Strobe or Clock
+
+The bits of a byte are read by their strobe, the addresses by the clock, so each of them
+is drawn out to it once everything is laid ([matched lengths](matched-lengths.md)). A mm
+such a pair takes too much is therefore paid once more by every net that is timed to it:
+by nine of them for a strobe, by twenty and more for a clock. The step reads the groups
+off the names of the nets, as the lengths step does. Where the way it finds for such a
+pair is longer than the longest straight way in its group, it asks for the pair once more
+with the vias as much cheaper as the length is dearer, and takes the way that comes to
+less with the vias, the two lines and what the others would have to be drawn out by. To be
+shorter than that straight way gains nothing: the pair would be drawn out to it again. The
+step says what it took:
+
+```
+  9 net(s) are timed to this pair, their longest straight way 13.3 mm: 26.6 mm with 4 via(s) rather than 44.9 mm with 0 via(s)
+```
+
+A pair that nothing is timed to is asked for once, at the price of the run.
+
+Nor may such a pair be too short. No net of a group can be made shorter than the straight
+way between its own pads, so the strobe or clock has to be as long as the longest of these
+ways at least, and the ground beside it is free only now, before everything that is timed to
+it is laid. At the end of the step a strobe or clock that is shorter than that by more than
+half of what its group may be apart is therefore drawn out to it, by meanders of both its
+lines, as far as the ground lets it:
+
+```
+  DDR-CK_P / DDR-CK_N: the longest straight way of the 19 net(s) timed to them is 20.7 mm, theirs was 11.7: drawn out to 17.4, while the ground beside them is free
+```
+
+The [lengths step](matched-lengths.md) does the rest once all of the group are laid. A run
+that is given length groups of its own (`--length-match-group`) matches those, and draws out
+nothing else.
+
 ### Via Exclusion Zones
 
 The router tracks via positions along the centerline path and enforces exclusion zones to prevent P/N offset tracks from conflicting with P/N vias. When a via is placed:
@@ -865,8 +940,8 @@ skew is born. The pair report therefore discloses it rather than reclassifying i
 
 plus a `Hybrid escape: N pair(s) ...` line in the printed summary. **If you hold an
 intra-pair skew budget, gate on `coupled_terminals`** — a `false` there is the
-signal that the pair's terminals want a coupled fanout (see `bga_fanout.py
---escape-method underpad --diff-pairs`) rather than more routing effort.
+signal that the pair's terminals want a coupled fanout (`bga_fanout.py` gives it
+to the pairs of the array it fans out) rather than more routing effort.
 Deliberately *not* demoted to `partial`: a partial pair's terminals are peeled to a
 downstream single-ended pass, whereas a hybrid's are already routed, so demoting
 would drop it out of the routed column and imply follow-up work that does not exist.
@@ -885,14 +960,23 @@ router's own search, at the finest sizes a later step draws (`ways_on.py`).
 - **A pair that found room only by taking others up** is not laid where it then cuts
   one of those off for good: they are put back.
 - **At the end of the step each laid pair is asked about again.** One that keeps
-  another net from the only way it has is taken up, and its two nets are routed as
-  single nets, which a later step can move. The run says `<pair> taken up again: it kept
-  <nets> from the only way there is`, and the pair's report has the reason
-  `shuts-others-in`.
+  another net from the only way it has gives way to it, with no more than it takes:
+  the stretch of the pair within 2 mm of the pads that stand shut in is taken up again.
+  The rest stays as it was laid, and the next `route.py` joins the pair's two lines
+  there with every other net. Only where that does not free the net is the pair taken up
+  whole, and its two nets are routed as single nets, which a later step can move. The
+  run says `<pair>: the stretch of it round 1 pad(s) taken up again: it kept <nets> from
+  the only way there is`, or `<pair> taken up again: ...`, and the pair's report has the
+  reason `shuts-others-in`.
 
 A net that is still cut off at the end is named, with the pair and why, on the console
-(`Cut apart: ...`) and in `JSON_SUMMARY.nets_cut_apart`. A net with a pour is not asked
-about: its pads are joined by the pour.
+(`Cut apart: ...`) and in `JSON_SUMMARY.nets_cut_apart`.
+
+A net with a pour is asked about pin by pin (`GND at U8.3`): a pin that no via hangs on
+yet needs room for one, or a way out for the pour or a track. The two tracks of a wide
+pair that part round the ground pin of a small protection chip can take both. Only what no
+later step moves counts here, for the steps that join such pins to their pour take up
+whatever else stands in the way.
 
 ## How a Pair Is Graded: the Copper It Ships (#1303)
 

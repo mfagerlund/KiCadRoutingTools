@@ -201,10 +201,12 @@ class AutorouteOptionsPanel(wx.Panel):
         grid.Add(self.plane_layer_cost, 0)
         self.board_rules = wx.CheckBox(self, label="Board's own rules (--board-rules)")
         self.board_rules.SetToolTip(
-            "Route to the board's declared rules: its Default net class's clearance, "
-            "track width, via and diff-pair gap/width, held at its Board Setup "
-            "minimums, every other class at its own, and a net that cannot complete "
-            "there narrowed only down to those minimums (--escalation board).")
+            "Route to the board's declared rules, and leave them as they are: its "
+            "Default net class's clearance, track width, via and diff-pair gap/width, "
+            "held at its Board Setup minimums, every other class at its own, and a net "
+            "that cannot complete there narrowed only down to those minimums "
+            "(--escalation board). One that needs less stays open and is named with "
+            "the rule.")
         grid.Add(self.board_rules, 0, wx.ALIGN_CENTER_VERTICAL)
         grid.AddSpacer(0)
         self.floor_first = wx.CheckBox(self, label="Start at the fab floor (--floor-first)")
@@ -238,8 +240,8 @@ class AutorouteOptionsPanel(wx.Panel):
         self.match_lengths.SetToolTip(
             "On the routed board, match the nets of a length group by meanders in the ground "
             "left beside their tracks: those of the board's own length and skew rules "
-            "(.kicad_dru), the byte lanes and the addresses of its DDR memories, to arrive "
-            "within 10 ps of their strobe or clock, and the two lines of each fast "
+            "(.kicad_dru), the byte lanes of its DDR memories, to arrive within 10 ps of "
+            "their strobe, and the addresses within 25 ps of the clock, and the two lines of each fast "
             "differential pair (PCIe, HDMI, MIPI, LVDS, Ethernet ..) to within 0.1 mm of "
             "each other. A board with none of them has no such step.")
         grid.Add(self.match_lengths, 0, wx.ALIGN_CENTER_VERTICAL)
@@ -1022,7 +1024,19 @@ class AutorouteTab(wx.Panel):
                  + (f" ({', '.join(open_nets[:8])}{' ...' if len(open_nets) > 8 else ''})"
                     if open_nets else "")
                  + f", {_drc_text(s)}" + (f"; {s['note']}" if s.get('note') else "")]
-        unseen = [n for n in s.get('kicad_links') or () if n not in open_nets]
+        try:
+            from closing_grade import said
+            from design_rules import held_words
+            lines += [line[0].upper() + line[1:] + '.' for line in said(
+                s['closing'], "routed to a fab's limits, not to the board's own stricter rules (\"Board's own rules\" keeps those)")]
+            lines += [f"{net} is left open: no way was found within the board's rules ({held_words(rows)})."
+                      for net, rows in (s.get('held_open') or {}).items()]
+        except (ImportError, KeyError, TypeError):      # (the summary of an older run)
+            pass
+        # (nets that count as joined though KiCad links them, for no route can join them as the board is drawn)
+        drawn = s.get('as_drawn') or {}
+        lines += [line + '.' for line in drawn.get('said') or ()]
+        unseen = [n for n in s.get('kicad_links') or () if n not in open_nets and n not in (drawn.get('nets') or ())]
         if unseen:
             lines.append(f"KiCad's own check finds unconnected what ours calls whole: {', '.join(unseen[:8])}.")
         for net, why in (s.get('no_way') or {}).items():

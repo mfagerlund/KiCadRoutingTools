@@ -1,12 +1,12 @@
 """
-KiCad Routing Tools - AI (Claude Code / opencode) integration
+KiCad Routing Tools - AI (Claude Code / opencode / Codex) integration
 
 Runs an agent CLI headless to drive the project's AI skills from the GUI
 (GitHub issues #40, #34, #39; configurable backend: #503).
 
 Building blocks:
 - ai_backend.AIBackend: which CLI, its argv, and its stream-event format
-  (Claude Code by default; opencode as the configurable alternative)
+  (Claude Code by default; opencode and Codex as alternatives)
 - AISkillRunner: spawn the CLI, stream events to main-thread callbacks
 - AISkillDialog: modal dialog that runs one skill with a live transcript
   and returns the machine-readable RESULT=<value> last line
@@ -203,9 +203,11 @@ class AISkillRunner:
             stdin_payload = self._stdin_payload
             self._process = subprocess.Popen(
                 cmd,
-                cwd=ROOT_DIR,  # skill discovery is working-directory based
+                # (skill discovery is working-directory based)
+                cwd=self.backend.start_in(ROOT_DIR, datasheets),
                 env=dict(os.environ, **{DATASHEET_DIR_ENV: datasheets}),
-                stdin=subprocess.PIPE if stdin_payload is not None else None,
+                # (Codex reads on to the end of an open stdin and waits for it)
+                stdin=subprocess.PIPE if stdin_payload is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -455,9 +457,10 @@ class AITab(wx.Panel):
         self.backend_choice.SetToolTip(
             "Agent CLI used for all AI features (this tab and the other tabs' "
             "'Ask AI' buttons). Claude Code runs Anthropic models; opencode "
-            "(https://opencode.ai) supports many model providers. Both use the "
-            "same skills (.claude/skills/) and need their CLI installed and "
-            "logged in.")
+            "(https://opencode.ai) supports many model providers; Codex runs "
+            "OpenAI's. All use the same skills (.claude/skills/), and need their "
+            "CLI installed and logged in: your own program, on your own account. "
+            "What it reads of your board goes to that company.")
         self.backend_choice.Bind(wx.EVT_CHOICE, self._on_backend_change)
         sel_grid.Add(self.backend_choice, 0, wx.EXPAND)
         sel_grid.Add(wx.StaticText(self, label="Model:"), 0, wx.ALIGN_CENTER_VERTICAL)

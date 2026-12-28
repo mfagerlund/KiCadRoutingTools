@@ -36,8 +36,6 @@ sys.path.insert(0, TESTS)
 import fab_tiers  # noqa: E402
 import pair_exchange  # noqa: E402
 import test_1618_own_requirement_retry as own  # noqa: E402
-import test_1853_route_hole_clearance as holes  # noqa: E402
-import test_board_hole_rule as hole_rule  # noqa: E402
 
 failures = []
 FLOOR = 'the narrowest class routed'
@@ -129,33 +127,6 @@ def saved_copper(td):
         ok(got == (True, False, False, True, False), f"{name}: {got}")
 
 
-def lap_holes(td):
-    print("3. the hole minimum in a lap's sub-run")
-    from design_rules import hold_board_hole_rule
-    from obstacle_map import graded_via_hole_clearance
-    rule = hole_rule.RULE
-    low = '(version 1)\n(rule "low"\n  (constraint hole_clearance (min 0.12mm)))\n'
-    for tag, name, kw, want in (
-            ('board', 'board', {}, (1, rule, 0.0)),
-            ('lap', 'lap', {}, (1, rule, 0.0)),
-            ('lap, a smaller .kicad_dru rule', 'lap', {'dru': low}, (1, 0.12, 0.0)),
-            ('lap, the check ignored', 'lap', {'severity': 'ignore'}, (0, None, 0.0)),
-            ('off', 'off', {}, (0, None, rule))):
-        with mode(name):
-            board = hole_rule.stage(os.path.join(td, 'h_' + tag.replace(' ', '_')), 'track_fits', **kw)
-            pcb = holes.load(board)
-            cfg = holes.rules_of(board, pcb)
-            hold_board_hole_rule(cfg.rules, pcb, board)
-            hr = cfg.hole_rules
-            got = (sum(r.board_setup for r in cfg.rules.rules), hr and hr.via_value(pcb.vias[0], 'F.Cu'),
-                   graded_via_hole_clearance(pcb, board))
-        ok(got == want, f"{tag}: {got}")
-    with mode('board'), pair_exchange.run_scope():
-        ok(pair_exchange.board_run(), "a run under board is one")
-    with mode('off'), pair_exchange.run_scope():
-        ok(not pair_exchange.board_run(), "a run at 'off' of its own is not")
-
-
 def grid():
     print("4. the grid a run starts on")
     import routing_defaults as defaults
@@ -176,7 +147,6 @@ def main():
     with tempfile.TemporaryDirectory(prefix='t2244p_') as td:
         routed_board(td)
         saved_copper(td)
-        lap_holes(td)
     grid()
     print('FAILED: ' + ', '.join(failures) if failures else 'PASS')
     return 1 if failures else 0

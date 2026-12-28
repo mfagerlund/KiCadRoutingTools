@@ -28,6 +28,7 @@ import json
 import math
 import os
 import re
+import textwrap
 from collections import Counter, defaultdict
 from fnmatch import fnmatchcase
 from typing import List
@@ -77,26 +78,6 @@ def _count_copper_layers(content):
     but not pad `(layers "F.Cu" ...)` lists (those have no leading layer index).
     """
     return len(re.findall(r'\(\d+\s+"[^"]*\.Cu"', content)) or 0
-
-
-_BOARD_COPPER_LAYERS = {}
-
-
-def _board_copper_layers(pcb_path):
-    """`_count_copper_layers` of a board file, 0 when it cannot be read. Kept
-    while the file stays as it was (its size and write time): a rescue asks for
-    the board's rules at every net, and each ask read the whole board again."""
-    try:
-        st = os.stat(pcb_path)
-        stamp = (st.st_mtime_ns, st.st_size)
-        held = _BOARD_COPPER_LAYERS.get(os.path.abspath(pcb_path))
-        if held is None or held[0] != stamp:
-            with open(pcb_path, encoding='utf-8') as f:
-                held = (stamp, _count_copper_layers(f.read()))
-            _BOARD_COPPER_LAYERS[os.path.abspath(pcb_path)] = held
-        return held[1]
-    except OSError:
-        return 0
 
 
 def effective_floors(constraints, copper_layers, via_rule_floors=None):
@@ -290,7 +271,12 @@ def read_design_rules(pcb_path):
             source = pcb_path
 
     # Copper-layer count (for the fab-floor backstop) from the .kicad_pcb.
-    copper_layers = _board_copper_layers(pcb_path)
+    copper_layers = 0
+    try:
+        with open(pcb_path, encoding='utf-8') as f:
+            copper_layers = _count_copper_layers(f.read())
+    except OSError:
+        pass
 
     return {'classes': classes, 'assignments': assignments, 'patterns': patterns,
             'constraints': constraints, 'copper_layers': copper_layers,
@@ -741,7 +727,11 @@ def resolve_fanout_hole_to_hole(pcb_data, explicit, copper_layer_count,
     ``[board constraint]`` / ``[fixed default]`` words `resolve_cli_floor`
     uses, and appended -- so the step's writeback records the floor its drills
     were spaced at (:func:`hole_floor_used`, ``fanout_fix_kwargs``) rather
-    than deriving it again. ``None``: resolve only."""
+    than deriving it again. ``None``: resolve only.
+
+    What the engine is told to keep is that floor raised to the board's
+    `hole_to_hole` rules (`design_rules.board_hole_spacings`, #865); what it
+    records is not: a rule is the rules file's, not the project's minimum."""
     from fab_tiers import fab_floor_min
     from routing_defaults import HOLE_TO_HOLE_CLEARANCE
     fab = fab_floor_min(copper_layer_count).get('hole_to_hole',
@@ -753,6 +743,8 @@ def resolve_fanout_hole_to_hole(pcb_data, explicit, copper_layer_count,
         declared, src = board_floor(path, 'hole_to_hole', explicit,
                                     HOLE_TO_HOLE_CLEARANCE)
     floor = max(declared, fab)
+    from design_rules import board_hole_spacings
+    kept = board_hole_spacings(pcb_data, floor)[0]
     entry = (floor, declared, src)
     if said is not None and entry not in said:
         said.append(entry)
@@ -764,7 +756,9 @@ def resolve_fanout_hole_to_hole(pcb_data, explicit, copper_layer_count,
         else:
             print(f"  Hole-to-hole {floor:g}mm "
                   f"({_HOLE_FLOOR_WHERE.get(src, src)}) [{src}]")
-    return floor, declared, src
+        if kept > floor:
+            print(f"  The board's hole_to_hole rules ask more: the vias of this fan-out keep {kept:g}mm")
+    return kept, declared, src
 
 
 def hole_floor_used(said):
@@ -1880,6 +1874,18 @@ def main():
                       "first,\n  recorded by the skill find-high-speed-nets)")
         else:
             print("  None detected")
+        from net_queries import kicad_only_pairs, near_miss_diff_pairs, near_miss_text
+        missed = near_miss_diff_pairs(pcb_data)
+        if missed:
+            print(f"\nPairs by their pins, but not by their names ({len(missed)} found):")
+            for miss in missed:
+                print(f"  {near_miss_text(miss)}")
+        only = kicad_only_pairs(pcb_data)
+        if only:
+            print(f"\nKiCad's own router pairs these by their names, route_diff.py does not ({len(only)}):")
+            # (no line ends between the two of a pair)
+            print(textwrap.fill(', '.join(f"{p}\0/\0{n.rsplit('/', 1)[-1]}" for p, n in only), 110, break_on_hyphens=False,
+                                initial_indent='  ', subsequent_indent='  ').replace('\0', ' '))
         print()
 
     # Power net detection

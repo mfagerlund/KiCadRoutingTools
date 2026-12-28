@@ -479,7 +479,9 @@ def read_board_unmodelled_clearance_rules(board_path: str, copper_layers: List[s
 #: Constraint kinds KiCad reports violations of and check_drc has no pass
 #: for, whatever the rule's condition (each measured on kicad-cli 10.0.7 as
 #: one unconditional rule on a routed board: KiCad error rows naming the
-#: rule, check_drc silent). The kinds that change a fill and report nothing
+#: rule, check_drc silent; `diff_pair_gap` and `track_angle` on 9.0.9 to
+#: 10.0.9, tests/test_rule_layer_clause.py). `silk_clearance`, `text_height`,
+#: `text_thickness` and `connection_width` report warnings alone. The kinds that change a fill and report nothing
 #: (`zone_connection`, `thermal_relief_gap`, `thermal_spoke_width`) are not
 #: among them. `hole_clearance` is not either: check_drc grades it
 #: (`check_drc.hole_rule_grade`, a rule-area condition by where each item
@@ -488,8 +490,8 @@ def read_board_unmodelled_clearance_rules(board_path: str, copper_layers: List[s
 #: grade against copper or holes. A `courtyard_clearance` rule of min 0 or
 #: below is read as relaxing only (`_relaxes_only`) and left out.
 UNGRADED_KINDS = frozenset({
-    'assertion', 'courtyard_clearance', 'creepage',
-    'physical_clearance', 'physical_hole_clearance', 'track_segment_length',
+    'assertion', 'courtyard_clearance', 'creepage', 'diff_pair_gap',
+    'physical_clearance', 'physical_hole_clearance', 'track_angle', 'track_segment_length',
 })
 
 
@@ -507,8 +509,8 @@ def read_board_ungraded_kind_rules(board_path: str, kinds=UNGRADED_KINDS
                                    ) -> List[Tuple[str, str]]:
     """The sibling .kicad_dru's rules of a kind check_drc has no pass for
     (`kinds`, `UNGRADED_KINDS` by default): `[(name, kind)]` in file order,
-    [] without a rules file. A rule whose own severity is warning, ignore or
-    exclusion is left out: KiCad reports no error for it, and check_drc
+    [] without a rules file. A rule whose own severity is warning or ignore
+    is left out: KiCad reports no error for it, and check_drc
     counts none (#1626). So is a `courtyard_clearance` rule of min 0 or
     below (`_relaxes_only`): it can only relax KiCad's courtyard check,
     which nothing here grades with or without the rule."""
@@ -522,7 +524,7 @@ def read_board_ungraded_kind_rules(board_path: str, kinds=UNGRADED_KINDS
     except Exception:                                           # noqa: BLE001
         return []
     return [(r.name, kind) for r in rules
-            if r.severity not in ('warning', 'ignore', 'exclusion')
+            if r.severity not in ('warning', 'ignore')
             for kind in sorted(r.constraints)
             if kind in kinds and not _relaxes_only(kind, r.constraints[kind])]
 
@@ -800,7 +802,7 @@ def parse_dru_length_rules(text: str, kinds=('length',), time_domain: bool = Fal
             if not isinstance(item, list) or not item:
                 continue
             if item[0] == "severity" and len(item) >= 2:
-                severity = str(item[1])
+                severity = 'error' if item[1] == 'exclusion' else str(item[1])     # (as KiCad has it)
             elif item[0] == "condition" and len(item) >= 2:
                 condition = item[1]
             elif item[0] == "layer":
@@ -1317,7 +1319,8 @@ def install_track_clearances(config, track_clearances, input_file,
 # condition engine (commutative, last match wins, the rule REPLACING the class
 # value -- KiCad's precedence), on the subset that reads only the two items'
 # classes, types and net names: NetClass / hasNetclass / hasExactNetclass,
-# Type, Pad_Type, Via_Type, NetName (#1528: `A.NetName == '/GND' && B.NetClass
+# Type, Pad_Type, Via_Type, isPlated(), the two items' class, type or pad type
+# against each other (`B.Type == A.Type`), NetName (#1528: `A.NetName == '/GND' && B.NetClass
 # == 'HS'`, compared as KiCad compares it -- case-insensitive, a '*'/'?'
 # literal a wildcard), joined by && || !. A rule with a layer clause, a layer,
 # area, diff-pair or coupled term stays out (layer and coupled rules have their
@@ -1339,6 +1342,8 @@ def install_track_clearances(config, track_clearances, input_file,
 # a relaxing rule's stamp up, the run says so (`report`).
 
 _SCOPED_PROPS = frozenset({'netclass', 'type', 'pad_type', 'via_type', 'netname'})
+#: ... and those the two items may be compared in with each other
+_LIKE_PROPS = frozenset({'netclass', 'type', 'pad_type'})
 
 
 def _netname_literals(node, out: set) -> set:
@@ -1352,7 +1357,7 @@ def _netname_literals(node, out: set) -> set:
             for c in node[1:]:
                 _netname_literals(c, out)
     return out
-_SCOPED_FUNCS = frozenset({'hasnetclass', 'hasexactnetclass', 'memberofgroup'})
+_SCOPED_FUNCS = frozenset({'hasnetclass', 'hasexactnetclass', 'isplated', 'memberofgroup'})
 #: the item types whose KiCad group a scoped item carries (`ScopedClearanceRules`
 #: is asked of a track or a via with its groups, `PCBData.copper_groups`)
 _GROUPED_TYPES = ('track', 'via')
@@ -1421,6 +1426,8 @@ def _scoped_terms_ok(node) -> bool:
         sides = (node[2], node[3])
         props = [s for s in sides if s[0] == 'prop']
         lits = [s for s in sides if s[0] == 'lit']
+        if len(props) == 2:             # `B.Type == A.Type`, as fab templates spell it
+            return {p[1] for p in props} == {'A', 'B'} and props[0][2] == props[1][2] in _LIKE_PROPS
         return (len(props) == 1 and len(lits) == 1 and props[0][1] in ('A', 'B')
                 and props[0][2] in _SCOPED_PROPS)
     if op == 'call':
@@ -1475,7 +1482,7 @@ def _coupled_graded_orders(text: str) -> frozenset:
     """The file positions of the rules check_drc's coupled-pair channel
     grades (#1293): parsed as `design_rules.parse_dru` parses them, and kept
     by check_drc's own test, `r.coupled and not r.unsupported` -- so a rule
-    with a (severity exclusion) or a non-copper (layer ...) clause is not
+    with a (severity ignore) or a non-copper (layer ...) clause is not
     one, whatever its condition says."""
     try:
         from design_rules import parse_dru
@@ -1876,6 +1883,28 @@ def _obstacle_types(pad_type: Optional[str]) -> tuple:
     return ('graphic',) if pad_type == GRAPHIC_OBSTACLE else ('pad',)
 
 
+class KindClearance(float):
+    """What an obstacle track or via keeps from a routed net's copper where the
+    rules ask more of a via than of a track (#865: `A.isPlated() && B.Type ==
+    'track'`): the most of it, and in ``tt`` what two TRACKS keep, which
+    `GridRouteConfig.track_obstacle_clearance` reads for a track's cells. As
+    one number it held two tracks as far apart as a via and a track."""
+
+    __slots__ = ('tt',)
+
+    def __new__(cls, value: float, tt: float):
+        own = super().__new__(cls, value)
+        own.tt = tt
+        return own
+
+    def __getnewargs__(self):
+        return float(self), self.tt
+
+
+def _of_kinds(value: float, tt: Optional[float]) -> float:
+    return value if tt is None or tt >= value else KindClearance(value, tt)
+
+
 class ScopedClearanceInstall:
     """A call's scoped-channel stamps (#1491): for an obstacle net (and pad
     type), the requirement of every routed net group against it -- a rule's
@@ -1899,15 +1928,15 @@ class ScopedClearanceInstall:
         #: relaxing rules a routed net held up: {(rule, obstacle key)}
         self._held = set()
 
-    def _entry(self, net_id: int, pad_type: Optional[str]):
-        key = (self.sc._sig(net_id), pad_type)
+    def _entry(self, net_id: int, pad_type: Optional[str], tracks: bool = False):
+        key = (self.sc._sig(net_id), pad_type, tracks)
         if key in self._memo:
             return self._memo[key]
-        types = _obstacle_types(pad_type)
+        types = ('track',) if tracks else _obstacle_types(pad_type)
         rule_max, unmatched, relaxers = None, [], []
         for r in self.reps:
             hit_all = True
-            for rt in _ROUTED_TYPES:
+            for rt in ('track',) if tracks else _ROUTED_TYPES:
                 for t in types:
                     got = self.sc.pair_value(r, rt, net_id, t, None,
                                              pad_type if t == 'pad' else None,
@@ -1936,17 +1965,27 @@ class ScopedClearanceInstall:
         if e is None:
             return None
         rule_max, unmatched, relaxers = e
-        if not unmatched:
-            return rule_max
+        value = rule_max
+        if unmatched:
+            cp = self._class_value(net_id, unmatched, config)
+            if cp > rule_max:
+                for name, v in relaxers:
+                    if v < cp:
+                        self._held.add((name, (self.sc._sig(net_id), pad_type)))
+            value = max(rule_max, cp)
+        if pad_type is not None:
+            return value
+        # (a track or a via: what a track of it keeps from a routed track)
+        t = self._entry(net_id, None, tracks=True)
+        rule, unruled = (0.0, self.reps) if t is None else t[:2]
+        return _of_kinds(value, max(rule, self._class_value(net_id, unruled, config) if unruled else 0.0))
+
+    @staticmethod
+    def _class_value(net_id: int, routed, config) -> float:
+        """The class value the obstacle net and the nets ``routed`` keep."""
         clr = config.clearance
         nc = config.net_clearances or {}
-        cp = max([clr, nc.get(int(net_id or 0), clr)]
-                 + [nc.get(r, clr) for r in unmatched])
-        if cp > rule_max:
-            for name, v in relaxers:
-                if v < cp:
-                    self._held.add((name, (self.sc._sig(net_id), pad_type)))
-        return max(rule_max, cp)
+        return max([clr, nc.get(int(net_id or 0), clr)] + [nc.get(r, clr) for r in routed])
 
     def stamps_never_hold(self, config) -> bool:
         """Whether no `stamp` of this install can record a held-up relaxing
@@ -2010,7 +2049,7 @@ class ScopedClearanceInstall:
         if hit is not None and hit[0] is lmap:
             return hit[1]
         types = _obstacle_types(pad_type)
-        bound, vals = False, []
+        bound, vals, tracks = False, [], []
         for r in self.reps:
             cp = max(clr, nc.get(int(net_id or 0), clr), nc.get(r, clr))
             for rt in _ROUTED_TYPES:
@@ -2021,7 +2060,9 @@ class ScopedClearanceInstall:
                     if layer in getattr(lm, 'names', ()):
                         bound = True
                     vals.append(apply_layer_rules(base, lm, layer=layer))
-        out = max(vals) if bound and vals else None
+                    if rt == t == 'track':
+                        tracks.append(vals[-1])
+        out = _of_kinds(max(vals), max(tracks, default=None)) if bound and vals else None
         self._layered_memo[key] = (lmap, out)
         return out
 
@@ -2038,7 +2079,7 @@ class ScopedClearanceInstall:
             return self._layer_memo[key]
         lo = self.sc.layer_orders.get(layer, -1)
         types = _obstacle_types(pad_type)
-        later, vals = False, []
+        later, vals, tracks = False, [], []
         for r in self.reps:
             for rt in _ROUTED_TYPES:
                 for t in types:
@@ -2050,7 +2091,9 @@ class ScopedClearanceInstall:
                         vals.append(max(got[0], self.fab_floor))
                     else:
                         vals.append(layer_value)
-        out = max(vals) if later else None
+                    if rt == t == 'track':
+                        tracks.append(vals[-1])
+        out = _of_kinds(max(vals), max(tracks, default=None)) if later else None
         self._layer_memo[key] = out
         return out
 

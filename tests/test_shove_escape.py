@@ -1031,44 +1031,19 @@ def row25_judged_together(tmp):
         sh.close, route._shove_kicad_drc = real, kd
 
 
-def row26_cores(tmp):
-    print('26. searched ahead on six cores: the copper and the log of one')
-    import re
-    import env_knobs
-    import par
-    was = env_knobs.CORES, env_knobs.PAR_CHECK
-    forks = hasattr(os, 'fork') and hasattr(os, 'memfd_create')
-    try:
-        for tag, r in (('fine', FINE), ('coarse', COARSE)):
-            got = {}
-            for cores, again in ((1, False), (6, False), (6, True)):
-                env_knobs.CORES, env_knobs.PAR_CHECK = cores, again
-                par.leaf_reset()
-                # a folder each: some notes are printed once per board
-                own = os.path.join(tmp, f'{tag}{cores}{again}')
-                os.mkdir(own)
-                n, log, _same, path = _stage(own, r=r, twice=2, wall_far=True)
-                said = dict(par._SAID)
-                got[cores, again] = (n, _geometry(path),
-                                     re.sub(r'[0-9.]+ s\b', '', log))
-                check(said['calls'] > 0 and said['wrong'] == 0
-                      and (said['ahead'] > 0) == (cores > 1 and forks)
-                      and (said['aside'] > 3) == (cores > 1 and forks)
-                      and not par._ASIDE,
-                      f'{tag}, {cores} core(s), check {again}: {said}')
-                check(not _left(own), 'no file left')
-            check(got[1, False][0] == 2
-                  and all(g == got[1, False] for g in got.values()),
-                  f'{tag}: the same copper and log, '
-                  f'{got[1, False][0]} nets closed')
-            ref = _referee(path)
-            if ref is None:
-                print(f'SKIP {tag}: no kicad-cli')
-            else:
-                check(ref == (1, []),
-                      f'{tag}: kicad-cli DRC (open, errors) {ref}')
-    finally:
-        env_knobs.CORES, env_knobs.PAR_CHECK = was
+def row26_two_gaps(tmp):
+    print('26. two gaps in one run: both closed, clean for KiCad')
+    for tag, r in (('fine', FINE), ('coarse', COARSE)):
+        own = os.path.join(tmp, tag)
+        os.mkdir(own)
+        n, _log, _same, path = _stage(own, r=r, twice=2, wall_far=True)
+        check(n == 2, f'{tag}: {n} nets closed')
+        check(not _left(own), 'no file left')
+        ref = _referee(path)
+        if ref is None:
+            print(f'SKIP {tag}: no kicad-cli')
+        else:
+            check(ref == (1, []), f'{tag}: kicad-cli DRC (open, errors) {ref}')
 
 
 def _geometry(path):
@@ -1089,14 +1064,10 @@ def main():
                 row19_fingers, row20_blame, row21_width_per_layer,
                 row22_groups, row23_from_the_start,
                 row24_order_repaired, row25_judged_together,
-                row26_cores)
+                row26_two_gaps)
     want = set(sys.argv[1:])            # row numbers; none = all
-    import env_knobs
-    cores = env_knobs.CORES
     for n, row in enumerate(rows, 1):
         if not want or str(n) in want:
-            # a stand-in for KiCad's DRC that counts its calls does so here
-            env_knobs.CORES = 1 if n in (11, 24, 25) else cores
             _in_tmp(row)
     print(f'\n{len(FAILS)} failure(s)')
     return 1 if FAILS else 0

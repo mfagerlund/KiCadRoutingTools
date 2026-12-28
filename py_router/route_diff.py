@@ -64,7 +64,8 @@ from net_queries import (
     compute_mps_net_ordering, find_pad_nearest_to_position,
     expand_net_patterns, matches_diff_pair_patterns,
     resolve_gnd_net_id, gnd_candidate_names, filter_routable_nets,
-    literal_net_patterns, board_net_names
+    literal_net_patterns, board_net_names,
+    near_miss_diff_pairs, near_miss_text
 )
 from impedance import calculate_layer_widths_for_impedance, print_impedance_routing_plan
 from pcb_modification import add_route_to_pcb_data, remove_route_from_pcb_data
@@ -1774,6 +1775,8 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
         config_kwargs['via_span_type'] = _span_type1842
     config = GridRouteConfig(**config_kwargs)
     config.quick = int(quick or 0)
+    from match_lengths import timed_pairs
+    config.timed_pairs = timed_pairs(pcb_data, input_file or getattr(pcb_data, 'source_path', '') or '')
     # the copper-to-hole floor KiCad grades a via's drill at when the run
     # writes no project (--escalation off), as batch_route installs it
     try:
@@ -1786,8 +1789,14 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
     config.coupled_pair_clearances = _coupled_map
 
     # Find differential pairs from all provided nets
-    diff_pairs: Dict[str, DiffPairNet] = find_differential_pairs(pcb_data, _pair_patterns(pcb_data, net_names))
+    asked = _pair_patterns(pcb_data, net_names)
+    diff_pairs: Dict[str, DiffPairNet] = find_differential_pairs(pcb_data, asked)
     diff_pair_net_ids = set()  # Net IDs that are part of differential pairs
+
+    # A pair by its pins that the rules above do not make by its names
+    for miss in near_miss_diff_pairs(pcb_data):
+        if any(matches_diff_pair_patterns(miss[k], miss[k], asked) for k in 'pn'):
+            print(f"WARNING: {near_miss_text(miss)}")
 
     # Detect AC-coupled XNets (#196): differential pairs split into two base-named
     # pairs by series DC-blocking caps, to be length-matched END-TO-END after
@@ -2542,10 +2551,12 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
                         # Synthesized (bare-pad) directions may be flipped by the
                         # router, so block the connector region on both sides
                         signs = (1, -1) if connector_info[f'{end}_dir_synthesized'] else (1,)
-                        for sign in signs:
+                        # (from the end of the pads, where the pair sets out)
+                        for sign, to_end in zip(signs, connector_info[f'{end}_reach']):
                             add_connector_region_via_blocking(
                                 _dp_map,
-                                connector_info[f'{end}_center'][0], connector_info[f'{end}_center'][1],
+                                connector_info[f'{end}_center'][0] + dir_x * sign * to_end,
+                                connector_info[f'{end}_center'][1] + dir_y * sign * to_end,
                                 dir_x * sign, dir_y * sign,
                                 connector_info[f'{end}_setback'], connector_info['spacing_mm'], _pcfg,
                                 cells_out=_cells
@@ -3122,6 +3133,14 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
     cleanup_input_strip_vias = list(
         getattr(_dp_cleanup, 'input_strip_vias', None) or []) + force_stale_vias \
         + _hand_strip_vias
+
+    # A memory's strobe or clock that is shorter than its group can be is drawn
+    # out now, before all that is timed to it takes the ground beside it. (Groups
+    # that the run was told are matched above, as it was told.)
+    if config.timed_pairs and not length_match_groups:
+        from match_lengths import leads_first
+        leads_first(pcb_data, input_file or getattr(pcb_data, 'source_path', '') or '', config,
+                    [*results, *(x for r in routed_results.values() for x in (r, *(r.get('leg_results') or ())))])
 
     # #1622: the cleanup changes lengths with no regard to the match (a
     # graze re-bend took 1.378 mm out of a member matched to 0.089 mm), so a
@@ -4454,9 +4473,6 @@ Examples:
     # floors each pair itself: at the clearance (#441, said there), or, for a
     # pair a rule binding its P against its N grades, at that rule (#1293,
     # #1526, #1542). The writeback ignores the gap (#842) anyway.
-    # The board's own clearance minimum first (--escalation board), so the gap
-    # is floored at the clearance the run really holds.
-    __import__('fab_tiers').hold_board_min_clearance(args, args.input_file)
     args._engine_diff_pair_gap = args.diff_pair_gap
     if args.diff_pair_gap is not None and args.clearance and args.diff_pair_gap < args.clearance:
         args.diff_pair_gap = args.clearance

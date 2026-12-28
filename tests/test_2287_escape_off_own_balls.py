@@ -10,7 +10,8 @@ the ball behind the ring ran between two balls of it, 0.05 mm from each where
 engine. On a run with one layer the rule was not asked at all.
 
 On a 6x6 array written here, pairs along its rows (each of 1. to 9. and 11.
-fails on the code before):
+fails on the code before). The pairs are the methods' own but in 1. and 11.,
+where they are laid ahead of the method as well, as every run does:
 
 1. Four layers and two, `channel` and `auto`: no copper too near a ball, every
    pair whole and on one layer, each net either escaped or failed. On four
@@ -32,12 +33,15 @@ fails on the code before):
 9. Evening out the layers does not bring a pair back to the ball layer.
 10. Controls: where the gap holds the track exactly, such pairs stay on the ball
    layer with no via; a wider net class moves the pairs that run by its balls.
-11. The command line: the written board, graded by check_drc.
+11. The distance from a hole: where it takes one leg of a pair off, the other
+   goes with it, off and back on.
+12. The command line: the written board, graded by check_drc.
 
     python3 tests/test_2287_escape_off_own_balls.py
 """
 import contextlib
 import io
+import itertools
 import json
 import os
 import re
@@ -55,10 +59,10 @@ import bga_fanout.layer_balance as LB                              # noqa: E402
 from bga_fanout.types import FanoutRoute                           # noqa: E402
 from check_drc import point_to_pad_distance, segment_pad_gap       # noqa: E402
 from fab_tiers import set_escalation_policy                        # noqa: E402
-from geometry_utils import segment_to_segment_distance             # noqa: E402
+from geometry_utils import point_to_segment_distance, segment_to_segment_distance  # noqa: E402
 from kicad_parser import parse_kicad_pcb                           # noqa: E402
 from run_utils import check as run_check, evidence                 # noqa: E402
-from synth import make_pad                                         # noqa: E402
+from synth import make_pad, pairs_left_to_the_method               # noqa: E402
 
 N = 6
 FOUR = ['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu']
@@ -77,9 +81,11 @@ def net(r, c):
     return f"/S{(r * N + c) // 2}_{'PN'[c % 2]}"
 
 
-def board(work, name, pitch=0.8, ball=0.5, odd=None, mask=0.0, wide=(), wide_clearance=0.0, more=''):
+def board(work, name, pitch=0.8, ball=0.5, odd=None, mask=0.0, wide=(), wide_clearance=0.0, more='', holes=0.0):
     """The array, each net also on a pad away from it. `odd`: {(row, col): more
-    of that ball}. `wide`: nets of a second net class. `more`: copper."""
+    of that ball}. `wide`: nets of a second net class. `more`: copper. `holes`:
+    its project's copper-to-hole distance, 0 for no check: these are about the
+    balls, and a run at the sizes asked holds that distance too."""
     nets = [net(r, c) for r in range(N) for c in range(N)]
     at = lambda i: round((i - (N - 1) / 2) * pitch, 4)
     balls = ''.join(
@@ -101,31 +107,32 @@ def board(work, name, pitch=0.8, ball=0.5, odd=None, mask=0.0, wide=(), wide_cle
                  '    (property "Reference" "J1" (at 0 0) (layer "F.Fab"))\n' + conn + '  )\n'
                  + more + ' (gr_rect (start 25 40) (end 75 70) (stroke (width 0.05) (type default)) (fill none) '
                  '(layer "Edge.Cuts")))\n')
+    project = {'board': {'design_settings': {'rules': {'min_hole_clearance': holes}}}}
     if wide:
-        with open(p[:-len('.kicad_pcb')] + '.kicad_pro', 'w', encoding='utf-8') as fh:
-            json.dump({'board': {'design_settings': {'rules': {}}},
-                       'net_settings': {
-                           'classes': [{'name': 'Default', 'clearance': 0.1, 'track_width': 0.1},
-                                       {'name': 'Wide', 'clearance': wide_clearance, 'track_width': 0.1}],
-                           'netclass_patterns': [{'netclass': 'Wide', 'pattern': n} for n in wide]}}, fh)
+        project['net_settings'] = {
+            'classes': [{'name': 'Default', 'clearance': 0.1, 'track_width': 0.1},
+                        {'name': 'Wide', 'clearance': wide_clearance, 'track_width': 0.1}],
+            'netclass_patterns': [{'netclass': 'Wide', 'pattern': n} for n in wide]}
+    with open(p[:-len('.kicad_pcb')] + '.kicad_pro', 'w', encoding='utf-8') as fh:
+        json.dump(project, fh)
     return p
 
 
 class Fan:
     """One fan-out of the array: its copper, its failed nets, what it printed. At the sizes asked (`--escalation
-    off`) unless `escalation` says otherwise."""
+    off`) unless `escalation` says otherwise. `ahead`: the pairs laid ahead of the method, as in every run."""
 
-    def __init__(self, path, pairs=True, escalation='off', **kw):
+    def __init__(self, path, pairs=True, escalation='off', ahead=False, **kw):
         args = dict(layers=FOUR, track_width=0.2, clearance=0.15, diff_pair_gap=0.15, via_size=0.3,
                     via_drill=0.15, escape_method='channel', net_filter=['*'], plane_drop='off')
-        args.update(dict(diff_pair_patterns=['/S*'] if pairs else None), **kw)
+        args.update(dict(diff_pair_patterns=['/S*'] if pairs else []), **kw)
         self.pcb = parse_kicad_pcb(path)
         self.part = self.pcb.footprints['U1']
         self.cl, self.top = args['clearance'], args['layers'][0]
         out = io.StringIO()
         set_escalation_policy(escalation)
         try:
-            with contextlib.redirect_stdout(out):
+            with contextlib.redirect_stdout(out), contextlib.nullcontext() if ahead else pairs_left_to_the_method():
                 self.tracks, self.vias, _, self.failed = BF.generate_bga_fanout(self.part, self.pcb, **args)
         finally:
             set_escalation_policy(None)
@@ -179,18 +186,18 @@ def edge_and_behind():
 def test_layers(work):
     print("1. pairs with one ball on the outer ring")
     path = board(work, 'array')
-    for layers in (FOUR, TWO):
-        for method in ('channel', 'auto'):
-            f, what = Fan(path, layers=layers, escape_method=method), f'{len(layers)} layers, {method}'
-            ok(f'{what}: no copper too near a ball', not f.near(), f.near())
-            ok(f'{what}: every pair whole', not f.split(), f.split())
-            ok(f'{what}: escaped or failed, not both', f.counted(), (sorted(f.on), f.failed))
-            if layers is FOUR:
-                ok(f'{what}: all of them escape', not f.failed, f.failed)
-            via = {(round(v['x'], 3), round(v['y'], 3)) for v in f.vias}
-            bare = [p.net_name for p in f.part.pads if f.on.get(p.net_name, {f.top}) != {f.top}
-                    and (round(p.global_x, 3), round(p.global_y, 3)) not in via]
-            ok(f'{what}: a via in each ball whose escape left the ball layer', not bare, bare)
+    for layers, method, ahead in itertools.product((FOUR, TWO), ('channel', 'auto'), (False, True)):
+        f = Fan(path, layers=layers, escape_method=method, ahead=ahead)
+        what = f'{len(layers)} layers, {method}{", laid ahead" * ahead}'
+        ok(f'{what}: no copper too near a ball', not f.near(), f.near())
+        ok(f'{what}: every pair whole', not f.split(), f.split())
+        ok(f'{what}: escaped or failed, not both', f.counted(), (sorted(f.on), f.failed))
+        if layers is FOUR:
+            ok(f'{what}: all of them escape', not f.failed, f.failed)
+        via = {(round(v['x'], 3), round(v['y'], 3)) for v in f.vias}
+        bare = [p.net_name for p in f.part.pads if f.on.get(p.net_name, {f.top}) != {f.top}
+                and (round(p.global_x, 3), round(p.global_y, 3)) not in via]
+        ok(f'{what}: a via in each ball whose escape left the ball layer', not bare, bare)
 
 
 def test_one_layer(work):
@@ -333,8 +340,31 @@ def test_controls(work):
        not {'F.Cu'} & (f.on.get('/S3_P', {'F.Cu'}) | f.on.get('/S6_P', {'F.Cu'})), f.on)
 
 
+def test_holes(work):
+    print("11. the distance from a hole: a pair goes whole under it too")
+
+    def inside(f, least=0.25):
+        """tracks nearer than that to the hole of another net's via"""
+        return sorted({f.name[t['net_id']] for t in f.tracks for v in f.vias if t['net_id'] != v['net_id'] and
+                       point_to_segment_distance(v['x'], v['y'], *t['start'], *t['end']) - t['width'] / 2 - v['drill'] / 2 < least - 0.0005})
+    path, first = board(work, 'holes', holes=0.25), board(work, 'first')
+    ruled = board(work, 'ruled')
+    with open(ruled[:-len('.kicad_pcb')] + '.kicad_dru', 'w', encoding='utf-8') as fh:
+        fh.write('(version 1)\n(rule "holes"\n  (constraint hole_clearance (min 0.25mm)))\n')
+    for layers in (FOUR, TWO):
+        n = f'{len(layers)} layers'
+        ok(f'{n}: without it tracks run nearer', inside(Fan(first, layers=layers)))
+        f = Fan(path, layers=layers)
+        ok(f'{n}: a run at the sizes asked lays none inside it', f.on and not inside(f), inside(f))
+        ok(f'{n}: every pair whole', not f.split(), f.split())
+        ok(f'{n}: escaped or failed, not both', f.counted(), (sorted(f.on), f.failed))
+        f = Fan(ruled, layers=layers, escalation='fab')
+        ok(f'{n}: a run that puts completion first takes the first escapes back, pairs whole too', inside(f) and not f.split() and f.counted(),
+           (inside(f), f.split(), f.failed))
+
+
 def test_command_line(work):
-    print("11. the command line and the written board")
+    print("12. the command line and the written board")
     src, dst = board(work, 'cli'), os.path.join(work, 'fan.kicad_pcb')
     tool = lambda n: [sys.executable, '-X', 'utf8', os.path.join(ROOT, 'py_router', n)]
     r = run_check(tool('bga_fanout.py') + [
@@ -362,6 +392,7 @@ def main():
             t(work)
         test_rebalance()
         test_controls(work)
+        test_holes(work)
         test_command_line(work)
     finally:
         shutil.rmtree(work, ignore_errors=True)

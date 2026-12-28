@@ -27,7 +27,7 @@ from connectivity import get_multipoint_net_pads, get_copper_connected_terminal_
 from blocking_analysis import analyze_frontier_blocking, print_blocking_analysis, filter_rippable_blockers, invalidate_obstacle_cache, record_frontier_blocking
 from protected_nets import rip_refusal
 from rip_up_reroute import rip_up_net, restore_net
-from leg_rip import LEG_RIP_ENABLED, select_blocking_branch  # #510
+from mirror_pads import into_the_route, lay_again
 from polarity_swap import get_canonical_net_id
 from pcb_modification import add_route_to_pcb_data
 from plane_fragility import fragility_on_copper_change
@@ -1080,25 +1080,13 @@ def try_phase3_ripup(
         else:
             print(f"    Extending to N={N}: ripping {blocker_name} (net {blocker.net_id})...")
 
-        # #510: rip only the branch of the blocker that actually obstructs THIS
-        # tap. Phase 3 is where multipoint boards do their ripping (lora_v3: all
-        # 12 rips / 668 segments are tap rip-ups here -- the single-ended main
-        # loop never fires on it), so this is the call site that matters for
-        # multi-tap nets. Cells: the retry's own blocked cells at N>1, else the
-        # union of this edge's frontier cells.
-        _lr_cells = (last_retry_blocked_cells if (N > 1 and last_retry_blocked_cells)
-                     else [c for _cells, _t in _edge_entries for c in _cells])
-        _only = None
-        if LEG_RIP_ENABLED and blocker.net_id not in diff_pair_by_net_id:
-            _only = select_blocking_branch(pcb_data, blocker.net_id, _lr_cells,
-                                           config, verbose=True)
         saved_result, ripped_ids, was_in_results = rip_up_net(
             blocker.net_id, pcb_data, routed_net_ids, routed_net_paths,
             routed_results, diff_pair_by_net_id, remaining_net_ids,
             results, config, track_proximity_cache,
             state.working_obstacles, state.net_obstacles_cache,
             state.ripped_route_layer_costs, state.ripped_route_via_positions,
-            layer_map, only_segments=_only
+            layer_map
         )
 
         if saved_result is None:
@@ -1549,18 +1537,13 @@ def _retry_victim_main_with_ripup(
             if blocker.net_id in pcb_data.nets else f"net_{blocker.net_id}"
         print(f"    {victim_name}: main re-route blocked, ripping {blocker_name} "
               f"(N={N}) to retry...")
-        # #510: rip only the blocking branch (phase3 main re-route blocker).
-        _only = None
-        if LEG_RIP_ENABLED and blocker.net_id not in diff_pair_by_net_id:
-            _only = select_blocking_branch(
-                pcb_data, blocker.net_id, last_blocked, config, verbose=True)
         saved_result, ripped_ids, was_in_results = rip_up_net(
             blocker.net_id, pcb_data, routed_net_ids, routed_net_paths,
             routed_results, diff_pair_by_net_id, remaining_net_ids,
             results, config, track_proximity_cache,
             state.working_obstacles, state.net_obstacles_cache,
             state.ripped_route_layer_costs, state.ripped_route_via_positions,
-            layer_map, only_segments=_only
+            layer_map
         )
         if saved_result is None:
             print(f"    Failed to rip up {blocker_name}")
@@ -1665,6 +1648,7 @@ def _reroute_phase3_ripped_nets(
         # leave it worse off than this, or ripping it was a net loss.
         saved_failed_count = len(saved_result.get('failed_pads_info', [])) if saved_result else 0
 
+        lay_again(state, ripped_net_id)
         # Build obstacles
         if state.working_obstacles is not None and state.net_obstacles_cache:
             obstacles, _ = build_incremental_obstacles(
@@ -1736,6 +1720,7 @@ def _reroute_phase3_ripped_nets(
             add_route_to_pcb_data(pcb_data, result, debug_lines=config.debug_lines)
             fragility_on_copper_change(config, pcb_data,      # #466
                                        result.get('new_segments'), main_vias)
+            into_the_route(state, ripped_net_id, result)
             _commit_net_result(results, routed_results, ripped_net_id, result,
                                pcb_data, config)
             routed_net_ids.append(ripped_net_id)
@@ -1905,6 +1890,7 @@ def _reroute_phase3_ripped_nets(
         # overall connectivity. Entries are
         # ((net_id, saved_result, ripped_ids, was_in_results), pads_lost).
         if routed_results.get(ripped_net_id) is None:
+            into_the_route(state, ripped_net_id, None)
             # #1156 (#468, #655): a victim whose reroute failed must not ship
             # with LESS copper than it started with. Phase 3 never asked: the
             # #468 restore lived only in the reroute queue, so glasgow's

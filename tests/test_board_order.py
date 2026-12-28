@@ -6,10 +6,10 @@ Rows:
      without the shove and with KICAD_BOARD_ORDER=0; a knob named in the environment keeps its own value; over with
      the run.
   2. route.py --escalation board on a row of pads whose last net has no way out (fine and hostile rules): the shove
-     runs before the reconciliation and joins it, no reconciliation lap runs, the copper is the same at 1 and 4 cores,
+     runs before the reconciliation and joins it, no reconciliation lap runs,
      and kicad-cli's DRC under the board's own project is clean.
   3. ...on three nets that want the one gap a single track passes (fine and hostile rules): the rescue asks a gap in its
-     own window alone, not the far window after it (KICAD_RESCUE_ASKS), the copper is the same at 1 and 4 cores, no more
+     own window alone, not the far window after it (KICAD_RESCUE_ASKS), no more
      is open than with KICAD_BOARD_ORDER=0, and DRC finds no fault.
   4. --escalation fab: the copper of a run with KICAD_BOARD_ORDER=0.
   5. ...on five nets, two of a class with twice the clearance (fine and hostile rules): the joint plan leaves the two to the
@@ -64,7 +64,7 @@ def _run(tmp, tag, text, r, policy='board', wide=(), **env):
                 nets['netclass_patterns'] = [dict(netclass='Wide', pattern=n) for n in wide]
             json.dump(pro, fh)
     e = {k: v for k, v in os.environ.items() if not k.startswith(('KICAD_', 'KRT_')) or k == 'KICAD_CLI'}
-    p = subprocess.run([sys.executable, '-X', 'utf8', ROUTE, src, out, '--nets', '*', '--escalation', policy],
+    p = subprocess.run([sys.executable, '-X', 'utf8', ROUTE, src, out, '--nets', '*', '--escalation', policy, '--verbose'],
                        env={**e, 'KICAD_STAGE_CLOCK': '1', 'KICAD_SHOVE_WALK': '0', **env}, capture_output=True, text=True, encoding='utf-8',
                        timeout=600)
     log = p.stdout + p.stderr
@@ -110,11 +110,6 @@ def row1_switch(tmp):
             px.order_reset(True)
             check(seen() == dict(B, RECONCILE_LAPS=plain['RECONCILE_LAPS']), 'a knob the environment names: its own value')
             env_knobs.ORDER_NAMED = frozenset()
-            many = px.PLAN_BATCH_NETS
-            check((px.plan_batch(many - 1), px.plan_batch(many)) == (0, B['PLAN_BATCH']), 'batches for a plan of many nets only')
-            check((px.plan_batch(many - 1, 'PLACE_BATCH'), px.plan_batch(many, 'PLACE_BATCH')) == (0, B['PLACE_BATCH']), '   ...and for its placing')
-            env_knobs.ORDER_NAMED = frozenset({'PLAN_BATCH'})
-            check(px.plan_batch(2) == plain['PLAN_BATCH'], '   ...but as KICAD_PLAN_BATCH says where it is named')
             env_knobs.BOARD_ORDER = False
             px.order_reset(True)
             check(seen() == plain, 'KICAD_BOARD_ORDER=0: off')
@@ -136,14 +131,13 @@ def row2_row(tmp):
     for tag, r in RULES:
         text = base._row_board(r)
         still = dict(KICAD_RIP_PREEXISTING='0')   # (the router itself would rip P and Q for A)
-        log, one, path = _run(tmp, tag + '1', text, r, KRT_CORES='1', **still)
+        log, one, path = _run(tmp, tag + '1', text, r, **still)
         if base._referee(path) is None:
             print('SKIP: no kicad-cli, the order stays off')
             continue
         check('Shove escape: first: 1 net(s) closed' in log and 'shove first done' in log, f'{tag}: the shove first')
         check('reconcile lap' not in log, f'{tag}: no lap')
         _drc(path, tag, 0)
-        check(_run(tmp, tag + '4', text, r, KRT_CORES='4', **still)[1] == one, f'{tag}: the same copper at 1 and 4 cores')
         log, _c, _p = _run(tmp, tag + 'old', text, r, KICAD_BOARD_ORDER='0', **still)
         check('Shove escape: first' not in log, f'{tag}: KICAD_BOARD_ORDER=0: no shove first')
 
@@ -152,7 +146,7 @@ def row3_gap(tmp):
     print('3. one ask')
     for tag, r in RULES:
         text = _gap_board(r)
-        log, one, path = _run(tmp, tag + '1', text, r, KRT_CORES='1')
+        log, one, path = _run(tmp, tag + '1', text, r)
         old, _c, opath = _run(tmp, tag + 'old', text, r, KICAD_BOARD_ORDER='0')
         if base._referee(path) is None:
             print('SKIP: no kicad-cli, the order stays off')
@@ -163,7 +157,6 @@ def row3_gap(tmp):
               f'{tag}: gaps asked in their own window {near[0]}, further {far[0]}; with the order before {near[1]}, {far[1]}')
         was = base._referee(opath)
         _drc(path, tag, was[0])
-        check(_run(tmp, tag + '4', text, r, KRT_CORES='4')[1] == one, f'{tag}: the same copper at 1 and 4 cores')
 
 
 def row4_fab(tmp):

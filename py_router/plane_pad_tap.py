@@ -655,7 +655,7 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_net_tie_lift', '_attach_pts_memo', '_tap_map_cache',
                    # the keep-outs' cells: the window's are clipped to it, so
                    # kept on the board they stayed there after the window
-                   '_net_keepout_cells', '_net_keepout_unions'):
+                   '_net_keepout_cells'):
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]
 
@@ -721,52 +721,39 @@ _TAP_MAP_CACHE_SIZE = int(os.environ.get('KRT_TAP_MAP_CACHE', '16'))
 _SCALARS = (int, float, str, bool, type(None))
 
 
-# The config part of a memo key. repr(config) costs ~2.5 MB of text per call on
-# a board with many rule-area keep-outs, nearly all of it rules.net_keepouts.
-# The key is the same per-field reprs (so equal keys still mean equal reprs),
-# except that the keep-out list's repr is kept against a content fingerprint:
-# marshal walks the list ~10x faster than repr and yields different bytes for
+# The config part of a memo key. repr(config) is megabytes of text on a board
+# with many keep-outs, nearly all of it rules.net_keepouts. The key is the same
+# per-field reprs (so equal keys still mean equal reprs), except that the
+# keep-out list's goes in as its digest, kept against a fingerprint of the
+# list: marshal walks it ~10x faster than repr and yields different bytes for
 # any edit, a nested in-place one included (a polygon point, an appended
-# keep-out). Equal content can fingerprint differently (set order); that only
-# costs one more repr.
-# A keep-out's frozensets (the net names it binds, up to every net of the
-# board) go in by identity: marshal sorts a set's elements on every call, and
-# a frozenset cannot be edited in place. The memo holds them, so an id is not
-# reused while it is compared against.
-_KEEPOUTS_REPR: tuple = (None, '[]', ())
-
-
-def _keepouts_fingerprint(ko):
-    """(fingerprint, the frozensets it names by id) of a keep-out list."""
-    rest, ids, held = [], [], []
-    for i, k in enumerate(ko):
-        if type(k) is dict:
-            fz = [(n, v) for n, v in k.items() if type(v) is frozenset]
-            if fz:
-                k = dict(k)
-                for n, v in fz:
-                    k[n] = None
-                    ids.append((i, n, id(v)))
-                    held.append(v)
-        rest.append(k)
-    return (type(ko), marshal.dumps((rest, ids), 2)), held
+# keep-out). A frozen set -- the nets a keep-out binds -- is told by identity:
+# it cannot be edited, and the memo holds those it saw, so no other has theirs.
+# (Walked, hundreds of keep-outs of hundreds of nets each were 14 MB a key, a
+# tenth of a second.) Equal content can fingerprint differently (other sets,
+# another order); that only costs one more repr.
+_KEEPOUTS_REPR: tuple = (b'', '', ())
 
 
 def _keepouts_repr(ko) -> str:
     global _KEEPOUTS_REPR
     if not ko:
         return repr(ko)
+    frozen: list = []
+
+    def told(v):
+        if type(v) is not frozenset:
+            return v
+        frozen.append(v)
+        return 'frozenset', id(v)
     try:
-        fp, sets = _keepouts_fingerprint(ko)
-        if _KEEPOUTS_REPR[0] == fp:
-            return _KEEPOUTS_REPR[1]
-        # Only values marshal can take are known not to change inside a set.
-        marshal.dumps(sets, 2)
+        fp = marshal.dumps([{n: told(v) for n, v in k.items()} if type(k) is dict else k for k in ko], 2)
     except ValueError:              # a value marshal cannot take: no memo
         return repr(ko)
-    r = repr(ko)
-    _KEEPOUTS_REPR = (fp, r, sets)
-    return r
+    if _KEEPOUTS_REPR[0] != fp:
+        _KEEPOUTS_REPR = (fp, hashlib.blake2b(repr(ko).encode('utf-8', 'surrogatepass'),
+                                              digest_size=20).hexdigest(), frozen)
+    return _KEEPOUTS_REPR[1]
 
 
 def _fields_key(obj, special) -> tuple:
@@ -859,6 +846,16 @@ def _keepouts_value(board_info):
         return repr(ko)
 
 
+def _read_beside(local: PCBData, config) -> tuple:
+    """What a map of the window `local` reads that neither the window nor the
+    config holds: the copper-to-hole floor, off the project file (or the live
+    design settings) -- a writeback changes it under an unchanged board --, and
+    the mask default a board with mask_keepouts unset falls back to."""
+    from obstacle_map import resolve_hole_clearance
+    import routing_defaults
+    return resolve_hole_clearance(local, config), routing_defaults.MASK_KEEPOUTS
+
+
 def _memo_window_build(parent: PCBData, builder, wkey, local: PCBData, config,
                        net_id: int, *args, **kwargs):
     """builder(local, config, net_id, *args, **kwargs), memoized on the parent
@@ -868,15 +865,8 @@ def _memo_window_build(parent: PCBData, builder, wkey, local: PCBData, config,
     cache = parent.__dict__.get('_tap_map_cache')
     if cache is None:
         cache = parent.__dict__['_tap_map_cache'] = OrderedDict()
-    # The copper-to-hole floor is read off the project file (or the live
-    # design settings), not held in the window or the config: a writeback
-    # changes it under an unchanged board.
-    # Likewise the mask default a board with mask_keepouts unset falls back to.
-    from obstacle_map import resolve_hole_clearance
-    import routing_defaults
     key = (builder.__name__, wkey[0], _config_key(config), net_id, args,
-           tuple(sorted(kwargs.items())), resolve_hole_clearance(local, config),
-           routing_defaults.MASK_KEEPOUTS)
+           tuple(sorted(kwargs.items())), *_read_beside(local, config))
     hit = cache.get(key)
     if hit is not None:
         cache.move_to_end(key)
@@ -1882,10 +1872,12 @@ def try_tap_pad(
     # the via -> pad trace and the edge clamp's move.
     from net_keepouts import via_site_filter
     from pour_guard import barrier_via_site_filter
-    _site_oks = [f for f in (via_site_filter(pcb_data, net_id, via_size),
+    _site_oks = [f for f in (via_site_filter(pcb_data, net_id, via_size, grid_step=coord.grid_step),
                              barrier_via_site_filter(config, pcb_data, via_size),
                              zone_filter) if f is not None]
-    if _site_oks:
+    if len(_site_oks) == 1:
+        zone_filter = _site_oks[0]
+    elif _site_oks:
         def zone_filter(x, y):
             return all(ok(x, y) for ok in _site_oks)
 

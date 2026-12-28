@@ -295,11 +295,7 @@ _RUN_DEPTH = [0]
 # order before it; a knob named in the environment has its own value.
 BOARD_ORDER = dict(SHOVE_FIRST=True, BOXED_ONCE=True, LATE_GIVE_WAY=False,
                    FINALIZE_RIP=False, RESCUE_ASKS=0, RECONCILE_LAPS=0,
-                   PLAN_BATCH=24, PLACE_BATCH=24, PLAN_WIDE_CLASSES=False)
-# ...the batches only for a plan of this many nets or more. On two boards of 52
-# and 79 nets they gained no time and left one and three nets more open; on one
-# of 437 a fifth of the run and no net.
-PLAN_BATCH_NETS = 200
+                   PLAN_WIDE_CLASSES=False)
 _ORDER = [False]
 
 
@@ -361,15 +357,6 @@ def order(knob: str):
     if _ORDER[0] and knob not in env_knobs.ORDER_NAMED:
         return BOARD_ORDER[knob]
     return getattr(env_knobs, knob)
-
-
-def plan_batch(nets: int, knob: str = 'PLAN_BATCH') -> int:
-    """The routes a plan of `nets` nets finds at once in its rounds, or, for
-    PLACE_BATCH, in its placing (0: one after another)."""
-    import env_knobs
-    if nets < PLAN_BATCH_NETS and _ORDER[0] and knob not in env_knobs.ORDER_NAMED:
-        return 0
-    return order(knob)
 
 
 def board_run() -> bool:

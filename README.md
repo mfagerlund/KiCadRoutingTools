@@ -63,6 +63,7 @@ Fast, grid-based A\* routing with a native Rust core (~10× faster than pure Pyt
 
 **Core routing**
 - [All nets of a run planned together](docs/planning-together.md) before one is laid: each finds its way with the others' in view, and where two want the same ground they settle which goes under
+- Memory chips mounted [back to back on both faces](docs/planning-together.md#chips-on-both-faces) share one via for each line of their bus, found by themselves
 - Rust-accelerated A\* pathfinding, multi-layer with automatic via insertion
 - [Rip-up and reroute](docs/rip-up-reroute.md) for the nets the plan leaves — progressive N+1 blocker analysis, ripped-corridor avoidance
 - [Net ordering strategies](docs/net-ordering.md) — MPS (crossing-aware), inside-out or original, with MPS layer swaps
@@ -98,7 +99,7 @@ Fast, grid-based A\* routing with a native Rust core (~10× faster than pure Pyt
 
 **Cleanup & verification** — see [Utilities](docs/utilities.md)
 - Post-route copper cleanup reconciled against the connectivity model (no orphaned or ripped-and-not-restored copper), with gap-snap connectors
-- Every track at 0, 45 or 90 degrees, and at the end the little stairs pulled out of them, of single tracks and of both tracks of a pair (`pull_straight.py`)
+- Every track at 0, 45 or 90 degrees, however short, and at the end the little stairs pulled out of them, of single tracks and of both tracks of a pair, and each track ended in the middle of its pad or via (`pull_straight.py`; a `route.py` run by hand ends with the same)
 - **KiCad-oracle reconnect** — routes the exact links KiCad's own DRC reports as unconnected
 - Checkers for DRC, connectivity, orphan stubs, copper hygiene (`check_weird.py`), and pad geometry
 
@@ -221,7 +222,7 @@ Other useful skills:
 
 See [Claude Skills](docs/claude-skills.md) for what each skill does and how they fit together.
 
-All of these are also available inside KiCad without leaving the plugin - see [AI assistance in the plugin](#ai-assistance-auto-tab) below. The plugin can run the analysis and routing skills through [opencode](https://opencode.ai) instead of Claude Code (issue #503) - a Backend dropdown on the Auto tab selects the agent CLI, and opencode's `provider/model` strings open the door to other model providers. The placement runs need Claude Code, because they write files and opencode's analysis agent may not. The skills' output contracts are tuned on Claude models; smaller models may follow them less reliably.
+All of these are also available inside KiCad without leaving the plugin - see [AI assistance in the plugin](#ai-assistance-auto-tab) below. The plugin can run the analysis and routing skills through [opencode](https://opencode.ai) instead of Claude Code (issue #503) - a Backend dropdown on the Auto tab selects the agent CLI, and opencode's `provider/model` strings open the door to other model providers. Codex, OpenAI's agent, is the third choice ([what each one sends where](docs/claude-skills.md#what-each-choice-sends-where)). The placement runs need Claude Code, because they write files and check them with KiCad, and the other two may not or cannot. The skills' output contracts are tuned on Claude models; smaller models may follow them less reliably.
 
 **Option C: Command Line -- route a whole board with `autoroute.py`**
 
@@ -246,9 +247,10 @@ plugin's **Auto › Autorouter** tab runs the same script on the open board.
 
 When a board needs steps `autoroute.py` does not take -- impedance control, matching by
 the time a signal takes, ground vias beside the signals' vias, a particular plane map -- run
-the tools yourself, the kind of chain `/plan-pcb-routing` plans. (Net classes that are real
-requirements it keeps with `--board-rules`, and keep-away rules it reads from the
-board's design brief.)
+the tools yourself, the kind of chain `/plan-pcb-routing` plans. (Net classes and Board
+Setup rules that are real requirements it keeps with `--board-rules`, at the price of
+[nets left open](docs/configuration.md#the-boards-own-rules---escalation-board) where they
+leave no room, and keep-away rules it reads from the board's design brief.)
 
 If the parts need placement, place them first by their functional groups (see the
 [placement guide](py_placer/placement/README.md)) and use the placed board as
@@ -297,7 +299,7 @@ The plugin provides a full graphical interface for all routing features, running
   <img src="docs/claude_tab.png" alt="AI tab: planned steps, controls, and live transcript" width="700">
 </p>
 
-With [Claude Code](https://claude.ai/claude-code) or [opencode](https://opencode.ai) installed, the routing dialog gains AI assistance throughout (the plugin spawns the selected agent CLI headless, streams a live transcript, and fills GUI controls from the results). The **Backend** dropdown on the Auto tab picks the CLI: Claude Code runs Anthropic models; opencode takes `provider/model` strings for many providers (including its built-in free tier), with `opencode auth login` adding provider accounts. Both discover the same `.claude/skills/`; opencode runs them under a read-only `pcb-analysis` agent defined in `opencode.json` (the equivalent of the Claude run's read-only tool allowlist). Neither grants a dedicated write tool, though both grant `Bash`, so neither is a sandbox — the allowlist states intent, and `--allowedTools` auto-approves rather than restricts. Both can dispatch a subagent, so an analysis skill can hand its close-out to an independent verifier (#552): the Claude allowlist grants the dispatch tool per run, and the `pcb-analysis` agent grants opencode's `task` tool in `opencode.json`. A caller asking opencode for a tool set naming `Write`/`Edit` is refused rather than silently downgraded.
+With [Claude Code](https://claude.ai/claude-code), [opencode](https://opencode.ai) or [Codex](https://developers.openai.com/codex/cli) installed, the routing dialog gains AI assistance throughout (the plugin spawns the selected agent CLI headless, streams a live transcript, and fills GUI controls from the results). The **Backend** dropdown on the Auto tab picks the CLI: Claude Code runs Anthropic models; opencode takes `provider/model` strings for many providers (including its built-in free tier), with `opencode auth login` adding provider accounts; Codex runs OpenAI's models in its own sandbox, for everything but placement. The first two discover the same `.claude/skills/`, and Codex is told which one to read; opencode runs them under a read-only `pcb-analysis` agent defined in `opencode.json` (the equivalent of the Claude run's read-only tool allowlist). Neither of the two grants a dedicated write tool, though both grant `Bash`, so neither is a sandbox — the allowlist states intent, and `--allowedTools` auto-approves rather than restricts. Both of them can dispatch a subagent, so an analysis skill can hand its close-out to an independent verifier (#552): the Claude allowlist grants the dispatch tool per run, and the `pcb-analysis` agent grants opencode's `task` tool in `opencode.json`. A caller asking opencode for a tool set naming `Write`/`Edit` is refused rather than silently downgraded.
 
 The tab has two sub-tabs:
 
@@ -821,12 +823,14 @@ KiCadRoutingTools/
 │   ├── run_plan.py               # Run a GUI routing plan headless, through the real plugin dialog
 │   ├── autoroute.py              # Build a routing chain from the board itself and run it, no agent
 │   ├── supply_blocks.py          # Last steps: an area of an inner layer for each supply that lies in tracks
-│   ├── pull_straight.py          # Last steps: the stairs pulled out of the tracks
+│   ├── pull_straight.py          # Last steps: the stairs pulled out of the tracks, each end in the middle
 │   ├── match_lengths.py          # Last steps: the nets of a DDR memory, a fast pair or a length rule matched
 │   ├── switch_patches.py         # Last steps: patches of copper at a voltage converter and its coil
+│   ├── closing_grade.py          # The last word: what KiCad finds by the rules the board came with
 │   ├── pour_last.py              # Last steps: ground on every copper layer that has none
 │   ├── board_frame.py            # Shift the whole board, so that a ball array stands on the routing grid
 │   ├── plan_together.py          # Whole routes for all nets of a run, before one is laid
+│   ├── mirror_pads.py            # Shared vias for chips back to back on both faces
 │   ├── add_rule_area.py          # Write a copper keep-out rule area onto a board
 │   ├── plane_io.py               # Plane I/O utilities (zone extraction, output writing)
 │   ├── plane_obstacle_builder.py # Obstacle map building for plane via placement
@@ -958,7 +962,7 @@ KiCadRoutingTools/
 │   ├── placement_gui.py      # Auto tab, AI Placement sub-tab
 │   ├── labels_gui.py         # Auto tab, Labels sub-tab (Beautify Labels)
 │   ├── placement_run.py      # Placement run folders, prompts and progress (krt_placement/)
-│   ├── ai_backend.py         # Agent CLI backend selection (Claude Code / opencode)
+│   ├── ai_backend.py         # Agent CLI backend selection (Claude Code / opencode / Codex)
 │   ├── board_swaps.py        # Shared board pad/net swap helpers
 │   ├── deps_check.py         # Plugin dependency checks
 │   ├── about_tab.py          # About tab with version info
@@ -1139,6 +1143,7 @@ for `GridRouteConfig` fields. The tool-specific guides go deeper on their area:
 | `cover_facts.py` | What the board knows about a card or module over it: connector heights, card models and their undersides, standoffs on its axes, the parts under it | [Floorplan Intent](docs/floorplan-intent.md#covers-and-heights-what-stands-over-the-board) |
 | `check_*.py` | DRC / connectivity / hygiene / pad checks | [Utilities](docs/utilities.md) |
 | `check_complete.py` | Is the board DONE? One fail-closed verdict over the checks | [Utilities](docs/utilities.md#completion-check-check_completepy) |
+| `closing_grade.py` | What KiCad finds on a routed board by the rules the board came with, and which of them its project holds lower | [Utilities](docs/utilities.md#its-last-steps-by-themselves) |
 | `krt_registry.py` | Every runnable tool in the clone, what it is for, and which door (placement / routing) serves it | [Utilities](docs/utilities.md#tool-inventory-krt_registrypy-krt_capabilitiespy) |
 | `route_render.py` | PNG still of a board from its geometry | [Utilities](docs/utilities.md#board-renderer-route_renderpy) |
 | `route_movie.py` / `place_movie.py` | Movie of a routing run / of a placement, step by step | [Utilities](docs/utilities.md#routing-movie-route_moviepy) |

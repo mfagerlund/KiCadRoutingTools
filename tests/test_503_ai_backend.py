@@ -1,7 +1,7 @@
-"""#503: AI backend abstraction (Claude Code / opencode).
+"""#503: AI backend abstraction (Claude Code/opencode/Codex).
 
 Headless tests (no wx, no CLI): per-backend argv construction, skill-prompt
-phrasing, streaming-event parsing on recorded-shape fixtures for BOTH wire
+phrasing, streaming-event parsing on recorded-shape fixtures for every wire
 formats, the RESULT= output contract, auth hints, and extract_narrative's
 dual-schema transcript support.
 """
@@ -37,7 +37,7 @@ def check(name, cond, detail=""):
 
 # ------------------------------------------------------------------ registry
 
-check("registry ids", BACKEND_IDS == ("claude", "opencode"))
+check("registry ids", BACKEND_IDS == ("claude", "opencode", "codex"))
 check("default backend", DEFAULT_BACKEND_ID == "claude")
 check("get_backend known", get_backend("opencode").id == "opencode")
 check("get_backend unknown falls back", get_backend("gpt-cli").id == "claude")
@@ -45,6 +45,7 @@ check("get_backend None falls back", get_backend(None).id == "claude")
 
 claude = BACKENDS["claude"]
 oc = BACKENDS["opencode"]
+codex = BACKENDS["codex"]
 
 # ---------------------------------------------------------------------- argv
 
@@ -71,6 +72,29 @@ check("opencode argv shape",
 cmd = oc.build_cmd("opencode", "P")
 check("opencode argv omits default model/variant",
       "--model" not in cmd and "--variant" not in cmd, str(cmd))
+
+cmd = codex.build_cmd("/usr/bin/codex", "PROMPT", model="gpt-test", effort="high")
+check("codex argv shape",
+      cmd[:2] == ["/usr/bin/codex", "exec"] and "--json" in cmd and "--ephemeral" in cmd
+      and cmd[cmd.index("--sandbox") + 1] == "workspace-write"
+      and "sandbox_workspace_write.network_access=true" in cmd
+      and cmd[cmd.index("--model") + 1] == "gpt-test"
+      and "model_reasoning_effort=high" in cmd
+      and cmd[-1] == "PROMPT", str(cmd))
+check("codex hides the environment's keys from the commands it runs",
+      "shell_environment_policy.ignore_default_excludes=false" in cmd, str(cmd))
+check("codex is started in the run's own folder, the others in the plugin's",
+      [b.start_in("root", "scratch") for b in (claude, oc, codex)] == ["root", "root", "scratch"])
+for asked in ({"add_dirs": ("/tmp/run",)}, {"allowed_tools": "Read,Write"}):
+    try:
+        codex.build_cmd("codex", "P", **asked)
+        check(f"codex refuses {asked}", False)
+    except ValueError as e:
+        check(f"codex refuses {asked}", "Claude backend" in str(e), str(e))
+cmd = codex.build_cmd("codex.cmd", 'quote " and |')
+stdin_cmd, payload = codex.stdin_prompt(cmd, 'quote " and |')
+check("codex Windows shim prompt moves to stdin",
+      stdin_cmd == cmd[:-1] + ["-"] and payload == 'quote " and |', str(stdin_cmd))
 
 # The analysis agent the GUI selects must actually exist in the repo config.
 oc_cfg = json.load(open(os.path.join(os.path.dirname(__file__), "..",
@@ -119,6 +143,11 @@ check("claude skill prompt uses slash syntax",
 p = oc.skill_prompt("plan-pcb-routing", "/tmp/b.kicad_pcb", "analysis only")
 check("opencode skill prompt names the skill tool",
       "plan-pcb-routing" in p and "skill" in p.lower() and not p.startswith("/"), p)
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+p = codex.skill_prompt("plan-pcb-routing", "/tmp/b.kicad_pcb", "analysis only")
+check("codex skill prompt names the skill file and where its commands run",
+      f"Read {os.path.join(root, '.claude', 'skills', 'plan-pcb-routing', 'SKILL.md')} " in p
+      and f"Change to {root} for every command" in p, p)
 
 # ------------------------------------------------------- claude stream state
 
@@ -194,6 +223,49 @@ check("opencode auth hint fires",
 state = oc.stream_state()
 result, error = state.finish(1, "")
 check("opencode empty run errors", result is None and "exited with code 1" in error)
+
+# --------------------------------------------------------- codex stream state
+
+state = codex.stream_state()
+run = {"type": "command_execution", "command": "python3 check.py"}
+t = state.feed({"type": "item.started", "item": run})
+check("codex command is shown when it starts", t == "  -> Bash: python3 check.py\n", t)
+for code, mark in ((0, "ok"), (1, "x"), (None, "x")):
+    t = state.feed({"type": "item.completed", "item": dict(run, exit_code=code, aggregated_output="first line\nsecond")})
+    check(f"codex command that ended with {code}", t == f"     [{mark}] first line\n", t)
+t = state.feed({"type": "item.completed", "item": {"type": "web_search", "query": "a datasheet"}})
+check("codex web search formatted", t == "  -> WebSearch: a datasheet\n", t)
+check("codex says nothing of the other events",
+      [state.feed(e) for e in ({"type": "thread.started", "thread_id": "x"}, {"type": "turn.started"},
+                               {"type": "item.updated", "item": {"type": "todo_list"}},
+                               {"type": "item.completed", "item": {"type": "reasoning", "text": "hm"}})] == [None] * 4)
+t = state.feed({"type": "item.completed", "item": {
+    "type": "agent_message", "text": "report\nRESULT=codex-ok"}})
+check("codex message event formatted", t and "RESULT=codex-ok" in t)
+result, error = state.finish(0, "ignored warning")
+check("codex finish returns final message",
+      error is None and extract_result_line(result) == "codex-ok")
+state = codex.stream_state()
+state.feed({"type": "turn.failed", "error": {"message": "auth failed"}})
+result, error = state.finish(1, "")
+check("codex failure event wins", result is None and error == "auth failed")
+
+state = codex.stream_state()
+t = state.feed({"type": "error", "message": "Reconnecting... 1/5"})
+state.feed({"type": "item.completed", "item": {
+    "type": "agent_message", "text": "RESULT=recovered"}})
+state.feed({"type": "turn.completed"})
+result, error = state.finish(0, "")
+check("codex retry notice does not override completed turn",
+      t and "Reconnecting" in t and error is None
+      and extract_result_line(result) == "recovered")
+
+state = codex.stream_state()
+t = state.feed({"type": "error", "message": "top-level message"})
+result, error = state.finish(0, "")
+check("codex top-level error message is preserved",
+      t and "top-level message" in t and result is None
+      and error == "top-level message")
 
 # ----------------------------------------------------------- misc primitives
 

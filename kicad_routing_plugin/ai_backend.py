@@ -4,14 +4,15 @@ KiCad Routing Tools - AI backend abstraction (issue #503).
 The GUI's AI features and the stress harness drive an agent CLI headless.
 Historically that CLI was Claude Code only; this module makes the backend
 pluggable so opencode (https://opencode.ai) can be used as a configurable
-alternative with any model provider it supports.
+alternative with any model provider it supports, and Codex, OpenAI's.
 
 Each backend knows how to:
   - locate its CLI (`find_cli`), including the common install spots KiCad
     misses when launched from Finder/desktop without a shell PATH;
   - phrase a skill invocation (`skill_prompt`) - Claude Code uses the
     /skill-name slash syntax, opencode loads skills through its `skill`
-    tool (both discover this repo's .claude/skills/ directory);
+    tool (both discover this repo's .claude/skills/ directory), Codex is
+    told which file to read;
   - build the headless argv (`build_cmd`);
   - parse its streaming JSON events into transcript text and a final
     result (`stream_state`); the RESULT=<value> output contract itself is
@@ -221,6 +222,8 @@ class AIBackend:
     effort_suggestions = ("Default",)
     model_tooltip = ""
     effort_tooltip = ""
+    # Why a placement run is not started with it, in words; None: it may be.
+    no_placement = None
     # Substrings (lowercased) that mark an error as an auth problem.
     _auth_markers = ()
 
@@ -249,6 +252,12 @@ class AIBackend:
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
                 return candidate
         return path or None
+
+    def start_in(self, root, scratch):
+        """The folder the CLI is started in, of the plugin's own (`root`, where
+        Claude Code and opencode find the skills) and the one that is made for
+        this run and deleted after it (`scratch`, datasheet_scratch)."""
+        return root
 
     def stdin_prompt(self, cmd, prompt):
         """Split `prompt` out of `cmd` so it can be fed on stdin (#925).
@@ -293,7 +302,8 @@ class AIBackend:
         allowlist and extra directories). opencode has no per-run allowlist
         flag -- its agent config in opencode.json is the equivalent -- so it
         ignores add_dirs and REFUSES an allowed_tools its pinned agent cannot
-        serve rather than dropping it silently (#552).
+        serve rather than dropping it silently (#552). Codex has its sandbox
+        instead, and refuses both.
         """
         raise NotImplementedError
 
@@ -585,6 +595,7 @@ class OpencodeBackend(AIBackend):
     effort_tooltip = (
         "Model variant (opencode --variant): provider-specific reasoning "
         "effort, e.g. high, max, minimal. Default = none.")
+    no_placement = "its agent here may not write files"
     _auth_markers = ("auth", "credential", "api key", "apikey", "unauthorized",
                      "no providers", "provider not found", "not logged in")
 
@@ -656,10 +667,136 @@ class OpencodeBackend(AIBackend):
         return _OpencodeStreamState()
 
 
+# ---------------------------------------------------------------------- Codex
+
+
+class _CodexStreamState(_StreamState):
+    """Parses `codex exec --json` events (codex-rs/exec/src/exec_events.rs): the
+    reply is the agent_message items; a command is an item that starts and
+    completes."""
+
+    def __init__(self):
+        self._texts = []
+        self._failure = None
+        self._notices = []
+
+    def feed(self, event):
+        etype = event.get("type")
+        item = event.get("item") or {}
+        kind = item.get("type")
+        if etype == "item.started" and kind == "command_execution":
+            return f"  -> {summarize_tool_use('Bash', item)}\n"
+        if etype == "item.completed" and kind == "command_execution":
+            mark = "ok" if item.get("exit_code") == 0 else "x"
+            return f"     [{mark}] {tool_result_text({'content': item.get('aggregated_output')})}\n"
+        if etype == "item.completed" and kind == "web_search":
+            return f"  -> {summarize_tool_use('WebSearch', item)}\n"
+        if etype == "item.completed" and kind == "agent_message":
+            text = str(item.get("text") or "").strip()
+            if text:
+                self._texts.append(text)
+                return text + "\n"
+        if etype == "turn.failed":
+            self._failure = str((event.get("error") or {}).get("message")
+                                or "unknown error from Codex")
+        if etype == "error":
+            # Codex uses these for retry notices too (for example a temporary
+            # reconnect). Keep them visible, but a later completed turn wins.
+            message = str(event.get("message") or "")
+            if message:
+                self._notices.append(message)
+                return f"Codex: {message}\n"
+        return None
+
+    def finish(self, returncode, stderr):
+        if self._failure:
+            return None, self._failure
+        if returncode != 0 or not self._texts:
+            return None, ((stderr or "").strip()
+                          or "; ".join(self._notices)
+                          or f"codex exited with code {returncode}, without a reply")
+        return "\n".join(self._texts), None
+
+
+class CodexBackend(AIBackend):
+    """`codex exec`, under Codex's own sandbox: what it runs may read, may write in
+    the folder it was started in and the temp folders alone, and may reach the
+    network, which the datasheets are fetched over."""
+
+    id = "codex"
+    label = "Codex"
+    cli_name = "codex"
+    install_url = "https://developers.openai.com/codex/cli"
+    login_hint = ("Codex is installed but not logged in: open a terminal, "
+                  "run `codex login`, then retry.")
+    candidates = (
+        os.path.expanduser("~/.local/bin/codex"),
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/"
+        "CodexCLI.app/Contents/MacOS/codex",
+        "/opt/homebrew/bin/codex",
+        "/usr/local/bin/codex",
+        "/usr/bin/codex",
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Codex\codex.exe"),
+        os.path.expandvars(r"%APPDATA%\npm\codex.cmd"),
+    )
+    effort_suggestions = ("Default", "low", "medium", "high", "xhigh", "max")
+    model_tooltip = (
+        "Model for the headless run (codex exec --model). Default = the one your "
+        "Codex configuration names. The skills are tuned on Claude models.")
+    effort_tooltip = (
+        "Reasoning effort (Codex's model_reasoning_effort). Higher = more thorough "
+        "but slower. Which ones there are depends on the model.")
+    no_placement = ("no such run has been tried with it, and on a Mac its sandbox "
+                    "stops KiCad's own check")
+    _auth_markers = ("not logged in", "login", "authentication", "unauthorized",
+                     "api key", "401")
+
+    def start_in(self, root, scratch):
+        """The run's own folder: `workspace-write` lets a command write where
+        Codex was started, so neither the board nor the plugin can be."""
+        return scratch
+
+    def skill_prompt(self, skill, args, instructions):
+        # (the skills name their commands from the plugin's folder on)
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return (f"Read {os.path.join(root, '.claude', 'skills', skill, 'SKILL.md')} and "
+                f"follow it for: {args} — {instructions} Change to {root} for every "
+                f"command of the skill.")
+
+    def build_cmd(self, cli_path, prompt, model=None, effort=None,
+                  allowed_tools=None, add_dirs=()):
+        if add_dirs or allowed_tools:
+            raise ValueError("the Codex backend writes in its run's own folder only. "
+                             "Use the Claude backend for a skill that writes.")
+        cmd = [
+            cli_path, "exec",
+            "--json", "--color", "never",
+            "--ephemeral",               # no transcript is kept on the disk
+            "--skip-git-repo-check",     # (the folder it starts in is none)
+            "--sandbox", "workspace-write",
+            "--config", "sandbox_workspace_write.network_access=true",
+            # The commands it runs do not see a variable with KEY, SECRET or TOKEN
+            # in its name; by default they see them all.
+            "--config", "shell_environment_policy.ignore_default_excludes=false",
+        ]
+        if model:
+            cmd += ["--model", model]
+        if effort:
+            cmd += ["--config", f"model_reasoning_effort={effort}"]
+        return cmd + [prompt]
+
+    def stdin_prompt(self, cmd, prompt):
+        """`codex exec -` reads its prompt from stdin."""
+        return (cmd[:-1] + ["-"], prompt) if cmd[-1] == prompt else (cmd, None)
+
+    def stream_state(self):
+        return _CodexStreamState()
+
+
 # ------------------------------------------------------------------ registry
 
-BACKENDS = {b.id: b for b in (ClaudeBackend(), OpencodeBackend())}
-BACKEND_IDS = tuple(BACKENDS)          # ("claude", "opencode")
+BACKENDS = {b.id: b for b in (ClaudeBackend(), OpencodeBackend(), CodexBackend())}
+BACKEND_IDS = tuple(BACKENDS)          # ("claude", "opencode", "codex")
 DEFAULT_BACKEND_ID = "claude"
 
 

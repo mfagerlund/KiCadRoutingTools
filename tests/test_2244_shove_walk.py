@@ -58,33 +58,17 @@ def row1_closes(tmp):
 
 
 def row2_same(tmp):
-    print('2. the same copper on every run and any number of cores')
-    import env_knobs
-    import par
-    was = env_knobs.CORES, env_knobs.PAR_CHECK
-    forks = hasattr(os, 'fork') and hasattr(os, 'memfd_create')
-    try:
-        for tag, r in RULES:
-            got = []
-            for cores, again in ((1, False), (1, False), (4, False),
-                                 (4, True)):
-                env_knobs.CORES, env_knobs.PAR_CHECK = cores, again
-                par.leaf_reset()
-                own = os.path.join(tmp, f'{tag}{len(got)}')
-                os.mkdir(own)
-                n, log, _same, path = _walked(own, r=r,
-                                              text=base._row_board(r))
-                said = dict(par._SAID)
-                check(said['wrong'] == 0
-                      and (said['ahead'] + said['aside'] > 0)
-                      == (cores > 1 and forks),
-                      f'{tag}, {cores} core(s), check {again}: {said}')
-                got.append((n, base._geometry(path),
-                            re.sub(r'[0-9.]+ s\b', '', log)))
-            check(got[0][0] == 1 and all(g == got[0] for g in got),
-                  f'{tag}: one copper and one log')
-    finally:
-        env_knobs.CORES, env_knobs.PAR_CHECK = was
+    print('2. the same copper on every run')
+    for tag, r in RULES:
+        got = []
+        for turn in range(2):
+            own = os.path.join(tmp, f'{tag}{turn}')
+            os.mkdir(own)
+            n, log, _same, path = _walked(own, r=r, text=base._row_board(r))
+            got.append((n, base._geometry(path),
+                        re.sub(r'[0-9.]+ s\b', '', log)))
+        check(got[0][0] == 1 and got[0] == got[1],
+              f'{tag}: one copper and one log')
 
 
 def row3_off(tmp):

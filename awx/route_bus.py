@@ -113,8 +113,16 @@ STEP_SETTINGS = {'TAUT_MEMO': '0', 'STAGE_CACHE': '0'}
 SIZE_ARGS = ('clearance', 'clearance_ceiling', 'track_width', 'fanout_track_width', 'via_size', 'via_drill',
              'hole_to_hole_clearance', 'board_edge_clearance')
 
-# the step's --escalation, a setting every bus's process reads (route_buses runs a group's buses each in its own)
-ESCALATION_SETTING = 'BUS_ESCALATION'
+# the step's --escalation and its --clearance-ceiling, settings every bus's process reads (route_buses runs a group's
+# buses each in its own)
+ESCALATION_SETTING, CEILING_SETTING = 'BUS_ESCALATION', 'BUS_CLEARANCE_CEILING'
+
+
+def keeps_board_rules(policy=None):
+    """Does the step keep the board's own rules (fab_tiers.own_rules_asked, route.py's reading of the two flags)?"""
+    import awx_settings
+    import fab_tiers as ft
+    return ft.own_rules_asked(policy or awx_settings.get(ESCALATION_SETTING), awx_settings.get(CEILING_SETTING))
 
 
 def install_escalation(board, run_rules, policy=None):
@@ -127,9 +135,9 @@ def install_escalation(board, run_rules, policy=None):
     policy = policy or awx_settings.get(ESCALATION_SETTING) or ft.DEFAULT_ESCALATION
     with contextlib.redirect_stdout(io.StringIO()):
         ft.set_policy_from_args(types.SimpleNamespace(
-            escalation=policy, clearance=run_rules.clearance, track_width=run_rules.track,
-            via_size=run_rules.via_size, via_drill=run_rules.via_drill, hole_to_hole_clearance=run_rules.hole_to_hole,
-            board_edge_clearance=run_rules.edge_clearance), board)
+            escalation=policy, clearance=run_rules.clearance, clearance_ceiling=awx_settings.get(CEILING_SETTING),
+            track_width=run_rules.track, via_size=run_rules.via_size, via_drill=run_rules.via_drill,
+            hole_to_hole_clearance=run_rules.hole_to_hole, board_edge_clearance=run_rules.edge_clearance), board)
     return policy
 
 
@@ -197,10 +205,29 @@ def rung_line(r):
             f'{r.lane_pitch:g} (clearance {r.clearance:g})' + ''.join(f' -- {n}' for n in r.notes))
 
 
+def own_project(out, board):
+    """OUT's project made BOARD's as it came, its rules and its net classes, with the records the step's tools keep in
+    it (tool_records: the nets protected)"""
+    import tool_records
+    from fix_kicad_drc_settings import find_project
+    src, dst = find_project(board), find_project(out)
+    if not os.path.isfile(src):
+        return
+    with open(src, encoding='utf-8') as f:
+        proj = json.load(f)
+    records = tool_records.effective_namespace(out)
+    if records:
+        proj[tool_records.NAMESPACE] = records
+    with open(dst, 'w', encoding='utf-8') as f:
+        json.dump(proj, f, indent=2)
+
+
 def shipped_rules(out, board, names, run_rules, log=print):
     """THE FLOOR THE BUS SHIPS, as route.py ships its own: OUT's project stamped at the run's sizes and lowered to the
     copper OUT carries (fix_project_for_output, which reads the board's own minima) -- so KiCad grades an escalated
-    lane at the width it was laid -- and the design rules' ledger (fab_tiers.note_narrowing) of what the step LAID: of
+    lane at the width it was laid --, or, where the step keeps the board's own rules, BOARD's project as it came
+    (own_project: the stages between stamped theirs); and the design rules' ledger (fab_tiers.note_narrowing) of what
+    the step LAID: of
     every track and via of OUT that BOARD, the board it came in with, does not have, ON WHATEVER NET -- a bus's
     (`names`, full or the whole route's), a ball's or a pad's of another net the field fanned out beside them, a supply
     load's tie, a pad joined where it stood --, each net whose smallest stands below what the run asked: a track below
@@ -211,8 +238,11 @@ def shipped_rules(out, board, names, run_rules, log=print):
     from fix_kicad_drc_settings import fix_project_for_output
     from improvement_gate import copper_item_key
     with contextlib.redirect_stdout(io.StringIO()):
-        fix_project_for_output(out, board, clearance=run_rules.clearance, track_width=run_rules.fan_track,
-                               via_diameter=run_rules.via_size, via_drill=run_rules.via_drill, verbose=False)
+        if ft.keeps_board_rules():
+            own_project(out, board)
+        else:
+            fix_project_for_output(out, board, clearance=run_rules.clearance, track_width=run_rules.fan_track,
+                                   via_diameter=run_rules.via_size, via_drill=run_rules.via_drill, verbose=False)
     from coherent_nets import namer
     pcb, was = parse_kicad_pcb_quiet(out), parse_kicad_pcb_quiet(board)
     sn = namer(pcb)
@@ -277,6 +307,15 @@ def step_policy(run_rules=None, settings=None):
     return awx_settings.given(env)
 
 
+def hole_ring(board, clearance):
+    """THE RING A VIA NEEDS where the step keeps the board's own rules: every lane, via and pad keeps the one `clearance`
+    from a via's copper, and KiCad measures Board Setup's copper-to-hole distance from its hole, so the ring makes up what
+    the clearance lacks of it. 0 where the project ignores that check"""
+    import fab_tiers as ft
+    from check_drc import rule_severity
+    return 0.0 if rule_severity(board, 'hole_clearance') == 'ignore' else max(0.0, ft.board_hole_clearance(pcb_file=board) - clearance)
+
+
 def resolve_rules(board, clearance=None, clearance_ceiling=None, track_width=None, fanout_track_width=None,
                   via_size=None, via_drill=None, hole_to_hole_clearance=None, board_edge_clearance=None, log=print):
     """The run's rules: the chain's sizes, resolved as route.py resolves its own, through Rules.from_router_config
@@ -285,15 +324,16 @@ def resolve_rules(board, clearance=None, clearance_ceiling=None, track_width=Non
     A size given is taken. One omitted is the board's Default net class's, else routing_defaults'. The clearance is
     capped at `clearance_ceiling` (min of the two, route.py's reading). The hole-to-hole and edge floors are the
     board's own when not given (list_nets.resolve_cli_floor). Every size is pinned up to the fab floor for the
-    board's copper layer count (fab_tiers.enforce_fab_floors). The escapes' track is `fanout_track_width`, else the
-    lanes' -- the chain lays its fanout narrower than its routes, and a router config has one track."""
+    board's copper layer count, and in a step that keeps the board's own rules to them (fab_tiers.enforce_fab_floors).
+    The escapes' track is `fanout_track_width`, else the lanes' -- the chain lays its fanout narrower than its routes,
+    and a router config has one track."""
     import dataclasses
     import types
     import awx_settings
     import routing_defaults as defaults
     import rules as _rules
     from list_nets import board_default_netclass_param, resolve_cli_floor
-    from fab_tiers import enforce_fab_floors, count_copper_layers_in_file
+    from fab_tiers import enforce_fab_floors, count_copper_layers_in_file, own_rule_floor, policy_floors_from_args
     got = {}
     for name, key, given, fallback in (('track_width', 'track_width', track_width, defaults.TRACK_WIDTH),
                                        ('via_size', 'via_diameter', via_size, defaults.VIA_SIZE),
@@ -313,10 +353,22 @@ def resolve_rules(board, clearance=None, clearance_ceiling=None, track_width=Non
     got['board_edge_clearance'] = resolve_cli_floor(board, 'board_edge_clearance', board_edge_clearance,
                                                     defaults.BOARD_EDGE_CLEARANCE, '--board-edge-clearance')
     n_cu = count_copper_layers_in_file(board)
-    got.update(enforce_fab_floors(n_cu, **got))
+    own = policy_floors_from_args(types.SimpleNamespace(escalation='board'), board, announce=False) \
+        if clearance_ceiling is None and keeps_board_rules() else None
+    got.update(enforce_fab_floors(n_cu, own=own, **got))
     fan = float(fanout_track_width) if fanout_track_width is not None else got['track_width']
-    fan = enforce_fab_floors(n_cu, track_width=fan).get('track_width', fan)
+    fan = enforce_fab_floors(n_cu, own=own, track_width=fan).get('track_width', fan)
     r = _rules.Rules.from_router_config(types.SimpleNamespace(**got), fan_track=fan)
+    if own:
+        # (the board's minimums as those of a rules file: no rung, no via in a pad and no neck of a lane goes below them, held_rules)
+        ring = hole_ring(board, r.clearance)
+        wide = round(max(r.via_size, r.via_drill + 2 * ring), 4)
+        if wide > r.via_size + 1e-9:
+            log(f'route_bus: vias of {wide:g} instead of {r.via_size:g} mm, so that a lane {r.clearance:g} mm from their copper keeps the '
+                f'{r.clearance + ring:g} mm Board Setup asks between copper and a hole')
+        least = {k: own_rule_floor(k, own) or 0.0 for k in ('track_width', 'via_size', 'via_drill', 'annular')}
+        r = dataclasses.replace(r, via_size=wide, track_floor=least['track_width'], via_floor=least['via_size'], drill_floor=least['via_drill'],
+                                ring_floor=max(ring, least['annular']))
     return dataclasses.replace(r, openings=float(awx_settings.get(MASK_OPENINGS, '1') != '0'),
                                source='the chain\'s sizes, resolved as route.py resolves its own')
 
@@ -373,6 +425,7 @@ def region_sizes(board, pcb, refs, sizes, log=print):
     if not os.path.isfile(os.path.splitext(board)[0] + '.kicad_dru'):
         return sizes
     from area_clearance import part_region_floors, part_rule_width_minimum
+    from design_rules import rule_label
     if pcb is None:
         pcb = parse_kicad_pcb_quiet(board)
     run_rules, _pol, rungs = _ladder(board, sizes)
@@ -433,7 +486,7 @@ def region_sizes(board, pcb, refs, sizes, log=print):
             said.append(f'.kicad_dru: two kinds of nets spaced pair by pair -- {ln}')
         nr['not_obeyed'] += pair_rules.field_unheld(board, pcb, refs, pt, run_rules)
     for ln in nr['not_obeyed']:
-        said.append(f".kicad_dru rule '{ln['rule']}': NOT obeyed by the bus step -- {ln['why']}")
+        said.append(f"{rule_label(ln['rule'])}: NOT obeyed by the bus step -- {ln['why']}")
     # (a track raised stands at the rule's minimum, the fab floor's where that is the higher)
     if w > narrow + 1e-9:
         floor = max(floor or 0.0, w)
@@ -502,8 +555,8 @@ def refuse_unheld(sizes):
     """The strict check of the board's rules (KICAD_RULES_STRICT=1, design_rules.refuse_strictly), by the step's own account
     of what the group's `sizes` cannot hold (region_sizes): the step's reads of the rules for a question of their own refuse
     nothing (rules_said.quietly)"""
-    from design_rules import refuse_strictly
-    refuse_strictly([f".kicad_dru rule '{x_['rule']}': {x_['why']}" for x_ in (sizes.get(REGION) or {}).get('not_obeyed') or ()])
+    from design_rules import refuse_strictly, rule_label
+    refuse_strictly([f"{rule_label(x_['rule'])}: {x_['why']}" for x_ in (sizes.get(REGION) or {}).get('not_obeyed') or ()])
 
 
 #: the kinds of a `.kicad_dru` rule the bus step holds through a group's sizes (region_sizes): a track's width, the
@@ -558,7 +611,8 @@ def net_rules(board, pcb, refs, run_rules, clearance=0.0, pairs=None):
     'track': (the largest track_width minimum a rule sets the group's BUS nets -- the nets its lanes carry, every
               destination's make_bench.pair_nets -- on any copper layer, its rule), else (0, None);
     'clearance': (the largest clearance a rule sets between two bus nets, tracks and vias, its rule);
-    'hole_to_hole': (the largest hole spacing a rule sets two bus nets' vias, its rule);
+    'hole_to_hole': (the largest hole spacing a rule sets two bus nets' vias or, whatever its net, a via and another
+                    hole (hole_spacings), its rule);
     'edge': (the largest edge clearance a rule sets a track or via of a net on the group's parts, its rule);
     'via': (diameter, drill) the run's via raised to every rule a via of a net on the parts meets
            (DesignRules.via_meeting_rules), 'via_rule' the rule that raised it;
@@ -638,6 +692,10 @@ def net_rules(board, pcb, refs, run_rules, clearance=0.0, pairs=None):
         h_ = dr.resolve_for_copper('hole_to_hole', dr.item_for_net(a, 'via'), dr.item_for_net(b, 'via'))
         if ruled(h_) and h_.min > h_best[0]:
             h_best = (float(h_.min), h_.min_rule)
+    # (...and what the rules ask of any via, a pad's hole beside it included: one number for the board, as every step has it)
+    most, _own, said = dr.hole_spacings(pcb)
+    if most > h_best[0]:
+        h_best = (most, next(r_.name for r_ in said if r_.constraints['hole_to_hole']['min'] >= most - 1e-9))
     out['clearance'], out['hole_to_hole'] = c_best, h_best
     C = max(run_rules.clearance, c_best[0], clearance)
     # (the edge, a via: every net on the parts, by signature)
@@ -696,7 +754,7 @@ def net_rules(board, pcb, refs, run_rules, clearance=0.0, pairs=None):
             out['not_obeyed'].append(dict(rule=r_.name, kind=kind, why=why))
     for r_ in dr.rules:
         kinds = set(r_.constraints) - NOT_COPPER_KINDS
-        if not kinds:
+        if not kinds or r_.board_setup and keeps_board_rules():     # (Board Setup's hole distance: the vias' rings hold it, hole_ring)
             continue
         dis = sorted(set((r_.constraints.get('disallow') or {}).get('disallow') or ()) & LAID)
         unheld = sorted(kinds - HELD_KINDS - {'disallow'})
@@ -1236,36 +1294,19 @@ def plan_lines(plan):
             + [f"not taken {b['src']} -> {b['dest']}, {b['nets']} nets -- {b['why']}" for b in plan['left']])
 
 
-def _lay_group(work, tag, s, grp, cur, sizes, router, board, groups, k, inproc, log, first=()):
-    """THE GROUP `s`'s BUSES `grp` LAID on the board `cur`, every stage of it -- its ends and lanes (route_grouped), the
-    router and the supply cuts first, the fab escalation, its router buses (`router`: the step's), its supply ties and
-    its pockets -- at the group's `sizes`, into WORK/TAG.kicad_pcb and the boards its stages write beside it; `board`
-    the board the step came in with and `groups` its every group (the chain's own fanouts are asked of both). `first`: the
-    group's parts, where it may be laid again (_lay_taught): one that fails in nothing but balls of theirs that its lanes
-    shut in is not escalated (shut_in_alone).
-    Returns (the board that stands, its summary's path, the group's exit, its summary, its buses' records, the router
-    records it made)"""
+def _lay_once(cur, step_out, step_json, s, grp, sizes, router, k, inproc, log, after=None):
+    """ONE LAY OF THE GROUP `s`'s BUSES `grp` on the board `cur`, into STEP_OUT, and the cheap repairs of what it leaves: its ends and lanes (route_grouped), the router and the supply cuts
+    first. `after`: the board of a lay before it of the same: this one is laid from the best start of the ends' search that that one did not lay. Returns (the board, its summary's path, the
+    group's exit, its summary, whether a repair left it clean, the router's record or None)"""
     import negotiated_buses
-    recs = []
-    step_out = os.path.join(work, f'{tag}.kicad_pcb')
-    step_json = os.path.join(work, f'{tag}.summary.json')
-    _fresh(step_out, step_json)
-    bus_events.emit('group', 'start', group=s, buses=[f'{s_}:{d_}' for s_, d_ in grp],
-                    work=bus_events.work_dir(step_out))
     rules0_, _pol0, rungs0_ = _ladder(cur, sizes)
     with _installed(rules0_):
         code, _g = negotiated_buses.route_grouped(cur, step_out, grp, k, inproc, log, step_json,
-                                                  rungs_below=_below(rungs0_), **sizes)
+                                                  rungs_below=_below(rungs0_), after=after, **sizes)
     try:
         sj_ = json.load(open(step_json))
     except (OSError, ValueError):
         sj_ = {}
-    # THE GROUP ESCALATED (--escalation, route.py's fab escalation for a whole group of buses): a group whose
-    # buses left nets open (or broke the board's rules, or walled a ball in) routed again WHOLE -- its ends
-    # model, the arrays' fanout and every bus's lanes -- a rung down the fab ladder, the lanes' track, the
-    # escapes' and the vias together (escalation_ladder), rung after rung to the policy's floor until one
-    # leaves the board clean. The fewest open, then violations, then walled balls stands; of two alike the
-    # one with fewer buses left to route again, then the earlier. The clearance is never reduced
     # THE CHEAP REPAIRS FIRST, IN TURN (cheap_first): a group whose lay failed only on loads its lanes cut off a
     # supply island and on nets that are the router's -- those it left open (bus_leftovers -- a short route round the
     # lanes laid into a small part's pads, a single net between two ball arrays) and those of the pads it walled in
@@ -1320,18 +1361,76 @@ def _lay_group(work, tag, s, grp, cur, sizes, router, board, groups, k, inproc, 
                 pre_ = cut_ = None
         elif cut_ is not None and not _clean_grade(cut_[2]['grade'], before=sj_['grade']):
             cut_ = None
-    again_ = pre_ is None and cut_ is None and bool(first) and shut_in_alone(step_out, sj_, first)
     if pre_ is not None:
-        step_out, step_json, code, sj_, rec_ = pre_
-        recs.append(rec_)
-    elif cut_ is not None:
-        step_out, step_json, sj_ = cut_
-    elif again_:
+        return (*pre_[:4], True, pre_[4])
+    return (cut_[0], cut_[1], code, cut_[2], True, None) if cut_ is not None else (step_out, step_json, code, sj_, False, None)
+
+
+def _next_start(cur, step_out, step_json, code, sj, s, grp, sizes, router, k, inproc, log):
+    """THE NEXT BEST START, AT THE SIZES ASKED FOR: what _lay_once returned of the group's first lay, which left something that no cheap repair answers, or what it returns of a second one, laid
+    from the best start of the ends' search that the first did not lay (lattice_group.starts_left): the better of the two, as the rungs are judged.
+    The ends are searched from several orders of the lanes, and one of those fields is laid. They are worth nearly the same, the second best five vias behind the best of some 160 in the middle of
+    55 fields, and about every third of them leaves the lanes' route something it cannot lay, which the search does not see. A finer size answered that, dearer to make, its ends searched
+    from the start. The other fields are there: laying one costs the lanes' time alone. EVERY BUS OF IT, the clean ones too: a start's field is one for all of them, and none of its ends
+    is where another field has it"""
+    import shutil
+
+    import lattice_group
+    import negotiated_buses
+    key = _group_key(sj)
+    if key == (0, 0, 0) or key[0] == math.inf or not lattice_group.starts_left(negotiated_buses.ends_of(step_out)):
+        return step_out, step_json, code, sj, False, None
+    out, js = step_out[:-len('.kicad_pcb')] + '.next.kicad_pcb', step_json[:-len('.summary.json')] + '.next.summary.json'
+    say = lambda k_: 'no result' if k_[0] == math.inf else f'{k_[0]} open, {k_[1]} violation(s), {k_[2]} walled'          # noqa: E731
+    log(f'route_bus: === the next best start of the group\'s ends: {say(key)} on the board that stands -- laid again whole from it, at the sizes asked for')
+    _fresh(out, js)
+    shutil.rmtree(out[:-len('.kicad_pcb')] + '.bus', ignore_errors=True)
+    two = _lay_once(cur, out, js, s, grp, sizes, router, k, inproc, log, after=step_out)
+    key2 = _group_key(two[3])
+    # (two alike: the one that leaves fewer buses to route again, then the first)
+    stands = os.path.isfile(two[0]) and (key2, _buses_left(two[3], grp)) < (key, _buses_left(sj, grp))
+    log(f'route_bus: the next best start: {say(key2)} -- ' + ('it stands' if stands else 'no better, the first stands'))
+    got = two if stands else (step_out, step_json, code, sj, False, None)
+    got[3]['next_start'] = dict(first=list(key), next=None if key2[0] == math.inf else list(key2), stands=stands)
+    with open(got[1], 'w', encoding='utf-8') as f:
+        json.dump(got[3], f, indent=1)
+    return got
+
+
+def _lay_group(work, tag, s, grp, cur, sizes, router, board, groups, k, inproc, log, first=()):
+    """THE GROUP `s`'s BUSES `grp` LAID on the board `cur`, every stage of it -- its ends and lanes (route_grouped), the
+    router and the supply cuts first, the fab escalation, its router buses (`router`: the step's), its supply ties and
+    its pockets -- at the group's `sizes`, into WORK/TAG.kicad_pcb and the boards its stages write beside it; `board`
+    the board the step came in with and `groups` its every group (the chain's own fanouts are asked of both). `first`: the
+    group's parts, where it may be laid again (_lay_taught): one that fails in nothing but balls of theirs that its lanes
+    shut in is not escalated (shut_in_alone).
+    Returns (the board that stands, its summary's path, the group's exit, its summary, its buses' records, the router
+    records it made)"""
+    import negotiated_buses
+    recs = []
+    step_out = os.path.join(work, f'{tag}.kicad_pcb')
+    step_json = os.path.join(work, f'{tag}.summary.json')
+    _fresh(step_out, step_json)
+    bus_events.emit('group', 'start', group=s, buses=[f'{s_}:{d_}' for s_, d_ in grp],
+                    work=bus_events.work_dir(step_out))
+    step_out, step_json, code, sj_, mended, rec_ = _lay_once(cur, step_out, step_json, s, grp, sizes, router, k, inproc, log)
+    again_ = not mended and bool(first) and shut_in_alone(step_out, sj_, first)
+    if again_:
         log(f'route_bus: {_group_key(sj_)[2]} pad(s) walled in and nothing else, all of nets with a ball let out on its own layer that the lanes shut in: a via of its own in a second lay '
             f'comes before a finer size')
-    else:
+    elif not mended:
+        step_out, step_json, code, sj_, mended, rec_ = _next_start(cur, step_out, step_json, code, sj_, s, grp, sizes, router, k, inproc, log)
+    # THE GROUP ESCALATED (--escalation, route.py's fab escalation for a whole group of buses): a group whose
+    # buses left nets open (or broke the board's rules, or walled a ball in) routed again WHOLE -- its ends
+    # model, the arrays' fanout and every bus's lanes -- a rung down the fab ladder, the lanes' track, the
+    # escapes' and the vias together (escalation_ladder), rung after rung to the policy's floor until one
+    # leaves the board clean. The fewest open, then violations, then walled balls stands; of two alike the
+    # one with fewer buses left to route again, then the earlier. The clearance is never reduced
+    if not mended and not again_:
         step_out, step_json, code, sj_ = _escalated(cur, step_out, step_json, code, sj_, grp, k,
                                                     inproc, log, negotiated_buses, sizes)
+    if rec_ is not None:
+        recs.append(rec_)
     got, neg_g = sj_.get('buses'), sj_.get('grade')
     # (a grade whose check_drc gave no verdict -- a crash -- said so)
     log('route_bus: the group\'s ends left '
@@ -1354,7 +1453,8 @@ def _lay_group(work, tag, s, grp, cur, sizes, router, board, groups, k, inproc, 
     # (...and THE GROUP'S OWN NETS ITS LAY LEFT OPEN AT A SMALL PART, bus_leftovers: routed with them. AND THOSE OF THE PADS
     # ITS LANES WALLED IN that no rung freed, where they are the router's (router_first): kept on the field, the group laid
     # again round them, as for a net left open. On a board with no rung left such a net was handed on, and shipped open)
-    if pre_ is not None:
+    rb_ = [r_ for r_ in router if r_['group'] == s]
+    if rec_ is not None:
         rb_ = []
     elif os.path.isfile(step_out) and neg_g and not neg_g.get('dead'):
         rb_ = rb_ + (not again_ and router_first(step_out, sj_, s) or bus_leftovers(parse_kicad_pcb_quiet(step_out), sj_, s))
@@ -1739,12 +1839,15 @@ def _route_buses(board, out, work, buses, k, inproc, log, json_out, pack=False, 
             + (' -- a cost, no part of the verdict' if cuts else ''))
     slants = slanted(out, board, log) if runs else []
     lengths = lengths_said(out, nets_, log) if runs else []
+    import one_layer
+    bytes_ = one_layer.on_board(out, [r_.get('group') for r_ in runs], log)
     with open(json_out or os.path.join(work, 'summary.json'), 'w', encoding='utf-8') as f:
         json.dump(dict(board=board, out=out, buses=runs, plan=plan, exit=code, design_rules=design, router=routers, odd_angle_tracks=len(slants),
                        pours_cut=cuts if cuts is not None else dict(skipped=no_cuts),
                        pair_teeth=(teeth or {}).get('teeth') or [], pair_teeth_left=(teeth or {}).get('left') or [],
                        **({'rules_not_obeyed': unheld} if unheld else {}),
                        **({'length_groups': lengths} if lengths else {}),
+                       **({'bytes': bytes_} if bytes_ else {}),
                        **({'escape_group': escaped} if escaped else {})),
                   f, indent=1)
     if not runs:
@@ -1837,10 +1940,10 @@ def held_rules(run_rules, sizes):
     reg = sizes.get(REGION) or {}
     held = {}
     if reg.get('track_width'):
-        held['track_floor'] = float(reg['track_width'])
+        held['track_floor'] = max(float(reg['track_width']), run_rules.track_floor)
     for k_, f_ in (('via_diameter', 'via_floor'), ('via_drill', 'drill_floor'), ('annular', 'ring_floor')):
         if (reg.get('via') or {}).get(k_):
-            held[f_] = float(reg['via'][k_])
+            held[f_] = max(float(reg['via'][k_]), getattr(run_rules, f_))
     if reg.get('pairs'):
         # (the kinds of nets the board's rules space apart, pair by pair: pair_rules, rules.pair_view)
         held['pairs'] = reg['pairs']
@@ -2006,6 +2109,12 @@ def _bare_arrays(board, kept, failed, path):
     return gone[0]
 
 
+def _buses_left(sj, grp):
+    """how many of the group's buses a result leaves to route again: those with a net open, or every one where it is not open nets of its buses alone (_failed_buses)"""
+    failed = _failed_buses(sj, grp)
+    return len(failed) if failed is not None else len(grp)
+
+
 def _bus_rung(board, prev, failed, grp, out_i, json_i, k, inproc, log, nb, below, sizes_i):
     """ONE RUNG FOR THE BUSES THAT FAILED, the others kept: `prev` (the group's board that stands, its summary) with
     the buses FAILED's nets as they came (_kept: <OUT_I stem>.bus/kept.kicad_pcb), and those buses routed on it as a
@@ -2084,11 +2193,6 @@ def _escalated(board, step_out, step_json, code, sj, grp, k, inproc, log, nb, si
     best = (key0, 0, step_out, step_json, code, sj)
     res = lambda key_: None if key_[0] == math.inf else list(key_)  # noqa: E731
 
-    def left(sj_):
-        """how many of the group's buses a result leaves to route again: those with a net open, or every one where
-        it is not open nets of its buses alone (_failed_buses)"""
-        f_ = _failed_buses(sj_, grp)
-        return len(f_) if f_ is not None else len(grp)
     tried = [dict(rung=0, **_rules_dict(run_rules), result=res(key0))]
     named = lambda its: [bus_name(b, grp[0][0]) for b in its]            # noqa: E731
     whole = frozenset(named(grp))
@@ -2134,7 +2238,7 @@ def _escalated(board, step_out, step_json, code, sj, grp, k, inproc, log, nb, si
         # their buses: a group came in with a net open by each of two buses, a rung left two nets open by one of
         # them and the other clean, and the rung after it routed both again from the board the group came in with
         # -- the bus that rung had made clean came back with a net open, and the group shipped it)
-        if (key_i, left(sj_i), i) < (best[0], left(best[5]), best[1]) and os.path.isfile(out_i):
+        if (key_i, _buses_left(sj_i, grp), i) < (best[0], _buses_left(best[5], grp), best[1]) and os.path.isfile(out_i):
             best = (key_i, i, out_i, json_i, code_i, sj_i)
         if key_i == (0, 0, 0):
             break
@@ -9103,7 +9207,8 @@ def main():
                    help='how far below the sizes a group of buses that leaves nets open (or violations, or a ball '
                         'walled in) is routed again, as route.py\'s --escalation (default '
                         f'{_ft.DEFAULT_ESCALATION}): \'fab\' down the fab ladder to its floor, \'board\' to the '
-                        'board\'s own declared floors, \'off\' never. The buses that left nets open are routed again '
+                        'board\'s own declared floors (and with no --clearance-ceiling every size is held at the board\'s '
+                        'own rules and its project left as it came), \'off\' never. The buses that left nets open are routed again '
                         'by themselves where the others are clean, else the whole group -- the lanes\' and the escapes\' '
                         'tracks and the vias a rung down together, the clearance never')
     a = ap.parse_args()
@@ -9111,6 +9216,8 @@ def main():
     # own runs under its parent's)
     if a.escalation:
         os.environ[ESCALATION_SETTING] = a.escalation
+    if a.clearance_ceiling is not None:
+        os.environ[CEILING_SETTING] = f'{a.clearance_ceiling:g}'
     if not os.path.isfile(a.board):
         print(f'route_bus: no board {a.board}', file=sys.stderr)
         sys.exit(2)

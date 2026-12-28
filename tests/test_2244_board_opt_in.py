@@ -16,18 +16,11 @@ Each change, under fab and off (does not fire) and under board (fires):
   5. the exchange's pending-tap guard and its one-ask-per-lift-set: neither
      consulted; under board the guard refuses and a repeated lift set is not
      asked again.
-  6. the rescue's exhausted-search cache: no key, a boxed pad asked twice
-     searches twice; under board the second ask runs no search.
   7. the pair-unit lap's forced-link restore: the sub-runs' forced-link state
      stands as before; under board the run's own is restored.
-  8. the rule floors: fab and off as before (`rules.floor`); under board the
-     board's own minimum where the fab profile raised it. Hostile rows: coarse
-     rules for the lap and the cache; a .kicad_dru via rule above both floors.
   9. the lap's accept: a copy that closes its net while a net already open
      loses a connection is refused, though the stranded pads fall in total;
      the same copy with that net as it was is kept.
- 10. the cache reads the keep-outs binding the net: one added or lifted
-     between two asks searches again, one of another net does not.
  11. the opt-in ends with its run: after a board run that returned or raised,
      a sub-run called on its own is opted out; one inside the run is in.
  12. a lap granted rip authority over nothing but nets the run's plan routed
@@ -56,8 +49,6 @@ import protected_nets                                           # noqa: E402
 import rip_restore                                              # noqa: E402
 import routing_defaults as defaults                             # noqa: E402
 import test_k8_budgets as kb                                    # noqa: E402
-import test_rescue_exhausted_cache as xc                        # noqa: E402
-import test_rescue_via_floor as vf                              # noqa: E402
 from synth import RoutingBoard                                  # noqa: E402
 from test_stranded_unit_lap import _walled_board                # noqa: E402
 
@@ -187,22 +178,6 @@ def row5_guard_and_asked():
          net_rescue._note_rungs, net_rescue._pour_nets_reached) = saved
 
 
-def row6_cache(cfg, tag=''):
-    print(f'6. {tag}the exhausted-search cache')
-    for pol in POLICIES:
-        px.opt_in_reset(pol)
-        net_rescue.exhausted_reset()
-        pcb = xc._load(xc._board())
-        _r1, n1, _ = xc._ask(pcb, cfg)
-        _r2, n2, log2 = xc._ask(pcb, cfg)
-        if pol == 'board':
-            check(n1 > 0 and n2 == 0, f'{tag}board: second ask runs no search ({n1}, {n2})')
-        else:
-            check(n1 > 0 and n2 == n1 and 'ran out before' not in log2,
-                  f'{tag}{pol}: second ask searches again ({n1}, {n2})')
-            check(net_rescue._exhausted_key(1, cfg, [(0, 0, 0)], [(1, 0, 0)], None) is None, f'{tag}{pol}: no key')
-
-
 def row7_forced_link():
     print('7. the pair-unit lap\'s forced-link restore')
     import route
@@ -248,23 +223,6 @@ def row7_forced_link():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def row8_floors():
-    print('8. the rule floors')
-    for pol in ('off', 'board'):
-        floors, _r, fab = vf.run(pol, vf.L4, 0.30, 0.15, 0.10)
-        if pol == 'board':
-            check(floors['via_diameter'] == 0.30 and floors['via_drill'] == 0.15, f'board: the board\'s own {floors}')
-        else:
-            check(floors['via_diameter'] == fab['via_diameter'] and floors['via_drill'] == fab['via_drill'],
-                  f'off: the fab-raised floor as before {floors}')
-    floors, _r, _f = vf.run('fab', vf.L4, 0.30, 0.15, 0.10)
-    check(floors == {}, f'fab: no floor {floors}')
-    dru = '(version 1)\n(rule big (constraint via_diameter (min 0.7mm)))\n'
-    for pol in ('off', 'board'):
-        floors, _r, _f = vf.run(pol, vf.L4, 0.30, 0.15, 0.10, dru)
-        check(abs(floors['via_diameter'] - 0.7) < 1e-9, f'hostile: {pol}: a .kicad_dru via rule binds {floors}')
-
-
 def _open_board(a_joined, b_segs):
     b = RoutingBoard(w=40, h=30, layers=('F.Cu',))
     for i, x in enumerate((10.0, 15.0, 20.0)):
@@ -308,26 +266,6 @@ def row9_no_net_worse():
             shutil.rmtree(tmp, ignore_errors=True)
     finally:
         route.batch_route = real
-
-
-def row10_cache_bans():
-    print('10. the cache reads the keep-outs binding the net')
-    import net_keepouts
-    px.opt_in_reset('board')
-
-    def ban(net):
-        return [{'nets': [net], 'layers': ['F.Cu'], 'tracks_allowed': False, 'vias_allowed': False,
-                 'polygon': [(14.0, 5.0), (16.0, 5.0), (16.0, 15.0), (14.0, 15.0)]}]
-    for tag, first, second, again in (('added', None, ban('A'), True), ('lifted', ban('A'), None, True),
-                                      ('the same', ban('A'), ban('A'), False),
-                                      ("another net's", None, ban('B'), False)):
-        net_rescue.exhausted_reset()
-        pcb = xc._load(xc._board())
-        net_keepouts.attach(pcb, first)
-        _r, n1, _ = xc._ask(pcb, xc._cfg())
-        net_keepouts.attach(pcb, second)
-        _r, n2, _ = xc._ask(pcb, xc._cfg())
-        check(n1 > 0 and (n2 > 0) == again, f'{tag}: {"searches again" if again else "skipped"} ({n1}, {n2})')
 
 
 def row11_scope():
@@ -383,12 +321,8 @@ def main():
         row3_windows()
         row4_budgets()
         row5_guard_and_asked()
-        row6_cache(xc._cfg())
-        row6_cache(xc._cfg(track=0.5, clearance=0.4), 'hostile: ')
         row7_forced_link()
-        row8_floors()
         row9_no_net_worse()
-        row10_cache_bans()
         row11_scope()
         row12_empty_grant()
     finally:

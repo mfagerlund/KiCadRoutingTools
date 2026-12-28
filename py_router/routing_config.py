@@ -199,28 +199,6 @@ class DiffPairNet:
         return self.p_net_id is not None and self.n_net_id is not None
 
 
-_RESCUE_DEPTH = [0]
-
-
-def in_rescue(fn):
-    """Marks a rescue pass: while it runs, a last-resort via too descends to
-    the board's own minimum under ``--escalation board`` (#2244). Outside one it
-    keeps upstream's (fab-raised) floor (``rule_floors(last_resort=True)``): it
-    is placed while other signals are still unrouted, and boards lost
-    connections to the smaller via that the rescue never got back. Taps, the
-    last-resort via's own included, descend to the board's minimum anywhere."""
-    import functools
-
-    @functools.wraps(fn)
-    def run(*args, **kwargs):
-        _RESCUE_DEPTH[0] += 1
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            _RESCUE_DEPTH[0] -= 1
-    return run
-
-
 @dataclass
 class GridRouteConfig:
     """Configuration for grid-based routing."""
@@ -243,9 +221,9 @@ class GridRouteConfig:
     plan_probe: bool = False
     # A search whose answer is the path alone (a rescue window's, where the
     # failed search's frontier and iteration counts decide nothing): when
-    # both probes run to their budget, it first searches from the side with
-    # fewer seeds and answers no route outright if that search runs out of
-    # states, which neither full search could then change
+    # both probes run to their budget, it first asks the two sides in turn, for
+    # a budget that grows, and answers no route outright once one of them runs
+    # out of states, which neither full search could then change
     # (single_ended_routing._probe_route_with_frontier_once). Set by the net
     # rescue on its rungs' route calls; never on a search whose frontier
     # feeds rip-up.
@@ -320,6 +298,10 @@ class GridRouteConfig:
     hole_to_hole_clearance: float = 0.20  # mm - edge-to-edge via drill spacing; JLC "Via
                                            # Hole-to-Hole Spacing" (keep in sync with
                                            # routing_defaults.HOLE_TO_HOLE_CLEARANCE)
+    # #865: the scalar above is raised to what a .kicad_dru hole_to_hole rule
+    # asks of any via (design_rules.install_hole_spacing); this is what the
+    # rules ask of two vias of ONE net (`own_net_hole_spacing`). None: nothing.
+    hole_to_hole_own_net: Optional[float] = None
     board_edge_clearance: float = 0.0  # mm - clearance from board edge (0 = use track clearance)
     # #1678: with a .kicad_dru edge_clearance rule binding copper, the scalar
     # above is the STRICTEST floor any net's tracks or vias are held to, for
@@ -365,6 +347,15 @@ class GridRouteConfig:
     # this, lowered to the run's clearance (obstacle_map._via_hole_copper_floor).
     # 0 = the board declares none.
     board_hole_rule: float = 0.0
+    # The last look at a board's tracks (pull_straight.py) alone sets these two,
+    # for pcb_modification.track_clears_fn and clears_in_place.
+    # mm - how far a track drawn anew keeps from the holes of other nets' vias
+    # and plated pads: the project's `min_hole_clearance`, which the board
+    # ships with. 0 = by their copper alone, as the router lays it.
+    plated_hole_clearance: float = 0.0
+    # {net id: mm} - the nets a descent of the run closed nearer than it was
+    # asked to, and at what clearance (fab_tiers.closed_nearer).
+    closed_nearer: Dict[int, float] = field(default_factory=dict)
     max_turn_angle: float = 180.0  # Max cumulative turn angle (degrees) before reset, to prevent U-turns
     # Power-tap neck-down (issue #72): when a wide power-net tap edge fails,
     # retry it at the layer's default track width. Within neckdown_length mm
@@ -545,6 +536,9 @@ class GridRouteConfig:
     # True where the floor is the NARROWEST class routed and a net of a wider
     # class is held to its own by an overlay (pair_floor; `--escalation board`).
     per_net_floor: bool = False
+    # The pairs other nets are timed to, a memory's strobes and clocks: {either net: (how many others, mm of the longest straight way in
+    # the group)}, match_lengths.timed_pairs. route_diff_pair_with_obstacles weighs such a pair's way with what it makes of the others.
+    timed_pairs: Dict[int, Tuple[int, float]] = field(default_factory=dict)
     # Per-layer clearance from the board's .kicad_dru custom rules (#498),
     # {layer_name: mm}. REPLACEMENT semantics, mirroring KiCad's precedence
     # (custom rules outrank netclasses and the CLI ceiling, tightening OR
@@ -666,14 +660,12 @@ class GridRouteConfig:
             cache[key] = best
         return cache[key]
 
-    def rule_floors(self, net_id: int, layer: Optional[str] = None,
-                    last_resort: bool = False) -> Dict[str, float]:
+    def rule_floors(self, net_id: int, layer: Optional[str] = None) -> Dict[str, float]:
         """The .kicad_dru / Board Setup size minimums that bind ``net_id`` (on
         ``layer`` when given), in fab_tiers FLOOR_KEYS vocabulary, for the
         descent sites: a rescue may narrow a track or shrink a via only down
         to these. Under ``--escalation board`` every minimum the board
-        declares (raised to the fab profile for a ``last_resort`` via outside a
-        rescue, see in_rescue); under ``--escalation fab`` the board's CUSTOM rules (its
+        declares; under ``--escalation fab`` the board's CUSTOM rules (its
         .kicad_dru) only, which no descent goes below, while a Board Setup
         minimum or a net class size stays soft. Empty when nothing binds."""
         out = {}
@@ -711,39 +703,17 @@ class GridRouteConfig:
                 return out
         except Exception:                                      # noqa: BLE001
             return out
-        # fab and off keep upstream's floor, and so does a last-resort via outside
-        # the rescue (in_rescue). Otherwise under board policy (#2244) the
-        # floor is the minimum the BOARD declares: a minimum the fab profile
-        # raised (fab_bound) descends to the board's own kicad_min, so a descent
-        # can reach the via and width the board's fab-tier ladder offers
-        # (custom_track_min's idiom).
         try:
-            asked = [layer] if layer is not None else list(self.layers or ()) or [None]
-            if get_escalation_policy()[0] != 'board' or (last_resort and not _RESCUE_DEPTH[0]):
-                # (no layer: the strictest over the run's, as custom_track_min
-                # reads it -- a rule with a (layer ...) clause binds on no layer
-                # that is not named)
-                tw = max((rules.floor('track_width', net_id, l) or 0.0 for l in asked), default=0.0)
-                if tw:
-                    out['track_width'] = tw
-                vd = rules.floor('via_diameter', net_id, layer, type='via')
-                if vd:
-                    out['via_diameter'] = vd
-                hs = rules.floor('hole_size', net_id, layer, type='via')
-                if hs:
-                    out['via_drill'] = hs
-                return out
-            for kind, typ, key in (('track_width', 'track', 'track_width'),
-                                   ('via_diameter', 'via', 'via_diameter'),
-                                   ('hole_size', 'via', 'via_drill')):
-                for l in asked if typ == 'track' else [layer]:
-                    c = rules.resolve_for_copper(kind, rules.item_for_net(net_id or 0, typ, l), None, l)
-                    v = c.kicad_min if c.fab_bound and c.kicad_min else c.min
-                    if v:
-                        # A courtyard-scoped minimum binds by position, which no
-                        # floor knows: the descent stops at it, or at the fab's
-                        # floor where that is lower (upstream's grade, #1972).
-                        out[key] = max(out.get(key) or 0.0, v, min(c.min, rules.courtyard_min(kind)))
+            # (no layer: the strictest over the run's, as custom_track_min
+            # reads it -- a rule with a (layer ...) clause binds on no layer
+            # that is not named)
+            tw = max((rules.floor('track_width', net_id, l) or 0.0
+                      for l in ([layer] if layer is not None else list(self.layers or ()) or [None])),
+                     default=0.0)
+            if tw:
+                out['track_width'] = tw
+            for k, v in rules.least_via(net_id, layer).items():
+                out[k] = max(out.get(k, 0.0), v)
         except Exception:                                      # noqa: BLE001
             return out
         return out
@@ -866,9 +836,11 @@ class GridRouteConfig:
         """Track-rule seg-vs-seg clearance against obstacle net ``net_id``:
         max(resolved, the track-rule value) -- raise-only, one dict lookup per
         SEGMENT. ``resolved`` is the caller's fully-resolved value (class
-        pairwise max, #498 layer replacement already applied). A copper
-        ``graphic`` is no track to KiCad, so a track rule never binds it
-        (#1931)."""
+        pairwise max, #498 layer replacement already applied); where a rule asks
+        more of a via, what two tracks keep is in it (`kicad_dru.KindClearance`,
+        #865). A copper ``graphic`` is no track to KiCad, so a track rule never
+        binds it (#1931)."""
+        resolved = getattr(resolved, 'tt', resolved)
         if not self.track_clearances or graphic:
             return resolved
         v = self.track_clearances.get(net_id)
@@ -1631,6 +1603,13 @@ class GridRouteConfig:
             estimated_cost = total_weight * self.proximity_heuristic_factor
             return self.cell_cost(estimated_cost)
         return 0
+
+
+def own_net_hole_spacing(config) -> float:
+    """The distance (mm) two vias of ONE net keep between their holes: what the
+    board's rules ask of those two, else what every pair of holes keeps."""
+    own = getattr(config, 'hole_to_hole_own_net', None)
+    return own if own is not None else getattr(config, 'hole_to_hole_clearance', 0.0) or 0.0
 
 
 class GridCoord:

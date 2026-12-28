@@ -50,6 +50,7 @@ KiCadRoutingTools/
 │   ├── target_swap.py             # Target assignment optimization
 │   ├── length_matching.py         # Trombone meander length matching
 │   ├── net_rescue.py              # Last-chance rescue + terminal geometry escalation
+│   ├── edge_descent.py            # Nearer to the board's edge, for a net with no other way
 │   ├── finer_grid_rung.py         # Reconciliation's half-grid lap for boxed-in nets (#1763)
 │   │
 │   ├── plane_pad_tap.py           # Plane pad taps (finalize / repair)
@@ -106,6 +107,7 @@ The other `py_router/` modules are documented in the README's [Module Overview](
 | Module | Purpose |
 |--------|---------|
 | `plan_together.py` | Whole routes for all nets of a run found together, before one is laid ([how](planning-together.md)) |
+| `mirror_pads.py` | One via for each bus line that two chips back to back share, laid for the plan to start from ([how](planning-together.md#chips-on-both-faces)) |
 | `net_ordering.py` | Net order: MPS (default, crossing-aware), inside-out, or original |
 | `layer_swap_optimization.py` | Analyzes and performs layer swaps before routing starts |
 | `layer_swap_fallback.py` | Attempts layer swap when a route fails |
@@ -150,7 +152,9 @@ happens on both fronts.
    that share ground are found again, at a rising price for it, until none does.
    What the plan leaves -- a net under a rule it does not hold, one with no way
    beside the others -- is step 5's. See
-   [All nets planned together](planning-together.md).
+   [All nets planned together](planning-together.md). Where two chips stand back to
+   back on both faces, the vias their bus lines share are laid first
+   (`mirror_pads.lay_mirror_pads`), and become part of these nets' routes.
 4. **Build the obstacle maps.** The base map holds everything that does not
    move during the run (`build_base_obstacle_map`); the per-net cache holds
    each routed net's own copper (`precompute_all_net_obstacles`); the
@@ -173,7 +177,8 @@ happens on both fronts.
    (`run_casualty_reconcile`); `net_rescue` retries each
    still-open net in a scoped window at finer parameters, then the terminal
    geometry escalation retries the whole net with width and via stepping down
-   toward the fab floor.
+   toward the fab floor. Last, a net the board is too narrow for at its own
+   edge distance is asked once nearer to the edge (`edge_descent`).
 9. **Cleanup** (`run_post_route_cleanup`, below), then the stale-input strip,
    via de-duplication and the authoritative connectivity count.
 10. **Write** the output board and the routed floors into its `.kicad_pro`.
@@ -197,7 +202,7 @@ happens on both fronts.
     promised to serve by fill contact (#678), soft-joint bridges, the strict
     redundant-copper collapse (#1063), the dead-end sweep of the nets step
     9's cleanup kept as unfinished and a later pass finished (#1525),
-    dangling-via and orphan sweeps,
+    dangling-via and orphan sweeps, the last look at the tracks,
     via-in-pad protection (#962), the power-width report, a final re-grade,
     and the improvement gate (#600).
 
@@ -205,7 +210,7 @@ happens on both fronts.
 the reconciliation; `--quick 2` also skips the passes that only polish copper
 for shipping (among them the late passes of step 13). Such a board judges a
 placement; it is never shipped. `--defer-audits` leaves the reporting passes
-of step 13 to the chain's last route step
+of step 13, and the last look at the tracks, to the chain's last route step
 ([deferred-audits.md](deferred-audits.md)).
 
 `route_diff.py`'s `batch_route_diff_pairs()` follows the same shape for
@@ -634,6 +639,13 @@ in memory is always the board that will be written:
 ships, after the plane finalize and the reconciliation have laid their copper
 (#1063). `KICAD_BOARD_LEDGER=1` checks, per net, that the copper in memory and
 the copper the writer produces are identical.
+
+Last of all it looks once more at the tracks it laid, as the autorouter's last
+steps do for the whole board (`route._late_last_look`, `pull_straight.pull`): the
+stairs the smoothing left round a fine-pitch part go, each track ends in the
+middle of its pad or via, and none is left at an odd angle, however short, now that
+nothing is laid after them. Not in a step whose
+chain has a later one ([deferred-audits.md](deferred-audits.md)).
 
 `_late_stacked_dedup162` removes exact same-net copies and, since a reroute
 can land on its own tie or tap, a segment lying wholly on a longer same-net

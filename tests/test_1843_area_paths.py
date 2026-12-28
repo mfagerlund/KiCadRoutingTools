@@ -68,15 +68,13 @@ REGISTRY = {
     # stamp only for a composed caller (the call graph is checked)
     'obstacle_map.py:add_rule_area_keepout_obstacles': ('exempt', 'a keep-out area, not a clearance pair'),
     'obstacle_map.py:add_pour_barrier_obstacles': ('inside', 'build_base_obstacle_map'),
-    'obstacle_map.py:_ViaDiscs.stamp_discs': ('inside', 'build_base_obstacle_map'),
     'obstacle_map.py:_add_segment_obstacle_with_exclusion': ('inside', 'net stubs'),
     'obstacle_map.py:_stamp_rungs_at_own_via': ('inside', 'net stubs / pads / vias'),
     'obstacle_map.py:_mirror_rungs_add': ('inside', 'list stamps'),
     'obstacle_map.py:_mirror_rungs_remove': ('inside', 'list stamps'),
     'obstacle_map.py:_batch_cells_one_layer': ('inside', 'builders, the composed route stamp'),
-    'obstacle_map.py:_flush_cell_sink': ('inside', 'builders'),
+    'obstacle_map.py:_Stamps.stamp_all': ('inside', 'build_base_obstacle_map'),
     'obstacle_map.py:_batch_vias': ('inside', 'builders, the composed route stamp'),
-    'obstacle_map.py:_flush_via_sink': ('inside', 'builders'),
     'plane_obstacle_builder.py:_batch_block_circles_via': ('inside', 'builders'),
     'plane_obstacle_builder.py:_batch_block_circles_cell': ('inside', 'builders'),
     'plane_obstacle_builder.py:block_circle': ('inside', 'builders'),
@@ -115,21 +113,18 @@ REGISTRY = {
     'obstacle_map.py:_add_edge_contour_obstacles': ('exempt', 'board edge rule'),
     'obstacle_map.py:_add_rectangular_edge_obstacles._sweep': ('exempt', 'board edge rule'),
     'obstacle_map.py:_add_polygon_edge_obstacles': ('exempt', 'board edge rule'),
-    'obstacle_map.py:_add_polygon_edge_obstacles.vias': ('exempt', 'board edge rule'),
-    'obstacle_map.py:_add_polygon_edge_obstacles.cells': ('exempt', 'board edge rule'),
     'plane_obstacle_builder.py:_add_board_edge_via_obstacles': ('exempt', 'board edge rule'),
     'plane_obstacle_builder.py:_add_board_edge_track_obstacles': ('exempt', 'board edge rule'),
-    'obstacle_map.py:block_via_cells_near_drills': ('exempt', 'hole-to-hole, not copper clearance'),
     'obstacle_map.py:block_track_cells_near_drills': ('exempt', 'copper-to-hole, not copper clearance'),
     'obstacle_map.py:block_track_cells_near_override_pad_holes': ('exempt', 'copper-to-hole'),
     'obstacle_map.py:add_same_net_via_clearance': ('exempt', 'same net: no clearance rule binds it'),
     'obstacle_map.py:add_same_net_pad_drill_via_clearance': ('exempt', 'same net'),
-    'net_rescue.py:_attempt_edge_here': ('exempt', 'same-net pad via keep-out (#581)'),
-    'plan_together.py:plan_routes.keep_off': ('exempt', "same-net pad via keep-out, and the keep-outs that bind the net (net_keepouts.stamp)"),
-    'net_rescue.py:_pristine_rescue_map': ('exempt', 'lifts own-pad rows; the map is build_base_obstacle_map'),
     'pair_floor.py:overlay': ('exempt', 'strips and lifts rows; the map is build_base_obstacle_map, composed'),
     'pair_floor.py:add': ('exempt', 'merges the overlay, whose rows build_base_obstacle_map composed'),
     'pair_floor.py:remove': ('exempt', 'takes off the rows pair_floor.add merged'),
+    'net_rescue.py:_attempt_edge': ('exempt', 'same-net pad via keep-out (#581)'),
+    'plan_together.py:plan_routes.keep_off': ('exempt', "same-net pad via keep-out, and the keep-outs that bind the net (net_keepouts.stamp)"),
+    'net_rescue.py:_pristine_rescue_map': ('exempt', 'lifts own-pad rows; the map is build_base_obstacle_map'),
     'ways_on.py:_Ground._window': ('exempt', "the sides of the window it looks in; the map is build_base_obstacle_map"),
     'routing_context.py:_add_free_via_positions': ('exempt', 'same-net free vias'),
     'routing_context.py:build_diff_pair_leg_obstacles': ('exempt', "other pairs' reserved launch regions"),
@@ -145,6 +140,7 @@ REGISTRY = {
     'single_ended_routing.py:_route_multipoint_taps_impl._register_inprogress_via': ('exempt', 'same-net ring'),
     'obstacle_map.py:add_connector_region_via_blocking': ('exempt', "a pair's own breakout corridor"),
     'diff_pair_routing.py:_route_hybrid_leg': ('exempt', "the pair's own partner (the pair gap)"),
+    'diff_pair_routing.py:_route_diff_pair_keepouts': ('exempt', "the line between a pair's own two pads, closed while it is routed"),
     'net_keepouts.py:_EdgeBandSink._cells': ('exempt', 'edge band'),
     'net_keepouts.py:_EdgeBandSink._vias': ('exempt', 'edge band'),
     'net_keepouts.py:_block_regions': ('exempt', 'net-filtered keep-out area'),
@@ -155,7 +151,7 @@ REGISTRY = {
     'route_planes.py:build_plane_base_obstacles': ('exempt', "a split plane's spine: KiCad's fill keeps the clearance"),
     'routing_diagnostics.py:same_net_pad_seal_hint': ('exempt', 'a diagnostic on a scratch map'),
     'area_clearance.py:composed_builder.deco.build': ('exempt', "the composition itself: its own stamp is a tight area's no-via edge band"),
-    'diff_pair_routing.py:route_diff_pair_with_obstacles': ('exempt', 'forbids the via sites a pair route was rejected for (#2077), released after the pair'),
+    'diff_pair_routing.py:_route_diff_pair_via_sites': ('exempt', 'forbids the via sites a pair route was rejected for (#2077), released after the pair'),
 }
 
 STAMP = re.compile(r'^(add|remove)_(static_)?blocked_')
@@ -216,6 +212,7 @@ def _graph():
 # functions that stamp only through a registered helper, with why they need
 # not compose (they are not stamp paths of their own)
 INTERMEDIATE = {
+    'obstacle_map.py:block_via_cells_near_drills': 'hole-to-hole, not copper clearance',
     'plane_obstacle_builder.py:block_via_position': 'same-net stitching via spacing',
     'plane_region_connector.py:keep_vias_apart': 'same-net drill spacing',
     'plane_region_connector.py:extend_base_obstacles':

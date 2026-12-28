@@ -4112,6 +4112,149 @@ def diff_pairs_selected(pcb_data: PCBData, patterns: List[str]) -> Dict[str, Dif
     return find_differential_pairs(pcb_data, [literal_net_pattern(n) for n in names])
 
 
+#: The sign of a pair's positive line, and what its other line has in its place
+_OTHER_SIGN = {'P': ('N', 'M'), '+': ('-',), 'PLUS': ('MINUS',)}
+_SIGN = re.compile(r'PLUS|[P+]')
+
+
+def _other_lines(name: str) -> Dict[str, Tuple[int, int]]:
+    """{the name of a pair's other line, in capitals: (start, end) of the sign in
+    the leaf of `name` that would make it the positive one}, for every sign there"""
+    up = name.upper()
+    return {up[:m.start()] + other + up[m.end():]: m.span()
+            for m in _SIGN.finditer(up, up.rfind('/') + 1)
+            for other in _OTHER_SIGN[m.group()]}
+
+
+def _route_diff_pairs(p_name: str, n_name: str) -> bool:
+    a, b = extract_diff_pair_base(p_name), extract_diff_pair_base(n_name)
+    return bool(a and b and a[0] == b[0] and a[2] == b[2] and a[1] and not b[1])
+
+
+def _kicad_pairs(p_name: str, n_name: str) -> bool:
+    from design_rules import match_dp_suffix
+    rv, comp, _base = match_dp_suffix(p_name)
+    return rv > 0 and comp == n_name
+
+
+def _token_to_end(name: str, start: int, end: int, token: str) -> Optional[str]:
+    """`name` with its polarity token at [start, end) moved to the end of the
+    leaf as `token`, behind the separator it had (else '_')"""
+    head, tail = name[:start], name[end:]
+    if head[-1:] in ('_', '-', '.'):
+        sep, head = head[-1], head[:-1]
+    elif tail[:1] in ('_', '-', '.'):
+        sep, tail = tail[0], tail if head[-1:].isalnum() else tail[1:]
+    else:
+        sep = '_'
+    rest = head + tail
+    if not rest or rest.endswith('/'):
+        return None
+    return rest + sep + token
+
+
+def _pair_rename(p: str, n: str, start: int, end: int, taken) -> Tuple[str, ...]:
+    """Names for `p` and `n`, which differ in the sign p[start:end], that
+    route_diff pairs and, if there are such, KiCad too; () where every one is
+    `taken`. Tries each name's own token moved to the end, then KiCad's
+    spelling of it (DP/DN, D+/D-, P/N: the last character must be P/N or +/-,
+    case-sensitive)."""
+    # USB's D goes with its sign (USB_DP_1 -> USB_1_DP), the D of a numbered
+    # line does not (DP1 -> D1_P)
+    head = p[:start - 1].upper()
+    d_form = (p[:start][-1:].upper() == 'D' and (p[start] == '+' or not p[end:end + 1].isalnum())
+              and (not head[-1:].isalnum() or head.endswith('USB')))
+    p_span, n_span = ((start - d_form, stop) for stop in (end, end + len(n) - len(p)))
+    own = (p[slice(*p_span)], n[slice(*n_span)])
+    if d_form:
+        kicad = ('D+', 'D-') if own[0] == 'D+' else ('DP', 'DN')
+    else:
+        kicad = ('P', 'N')
+    found = []
+    for tp, tn in (own, kicad):
+        new_p = _token_to_end(p, *p_span, tp)
+        new_n = _token_to_end(n, *n_span, tn)
+        if not new_p or not new_n or {new_p, new_n} & (taken - {p, n}):
+            continue
+        if _route_diff_pairs(new_p, new_n):
+            found.append((not _kicad_pairs(new_p, new_n), new_p, new_n))
+    return min(found, key=lambda f: f[0])[1:] if found else ()
+
+
+def near_miss_diff_pairs(pcb_data: PCBData) -> List[Dict]:
+    """The pairs of a board that route_diff does not make, because the names of
+    their nets follow none of its conventions (`extract_diff_pair_base`):
+    [{'p', 'n', 'at': (part, pin of p, pin of n), 'rename': {old: new}}], by
+    name; 'rename' {} where no free name was found (`_pair_rename`).
+
+    Two things have to say so. The names: they differ in one polarity sign and
+    in nothing else ('/SSRXP1' / '/SSRXN1', 'USBDP' / 'USBDM'); KiCad's own
+    name for a net is read without its frame and the pad's number
+    ('Net-(J1-D+-PadA6)'). And the PINS, for names alone are wrong more often
+    than right (comparator outputs, pull-ups, FPGA pins): the nets go to two
+    pins of one part that are the two of a pair (`fast_nets.is_pair_pin`).
+    A pair too short to be laid as one (`diff_pair_is_short`) is not named.
+    """
+    from fast_nets import is_pair_pin
+    names = {i: net.name for i, net in pcb_data.nets.items()}
+    taken, out = set(names.values()), {}
+
+    def is_short(i, j):
+        # (asked of a pair that all else says is one, a few boards in a hundred: it is the pair step's own module, and brings the router
+        # and scipy into the process that asks, the autorouter's plan among them, which holds them through all its steps)
+        from diff_pair_multipoint import diff_pair_is_short
+        return diff_pair_is_short(pcb_data, i, j, 0, 0)
+    bare = lambda name: re.sub(r'^Net-\((.*?)(-Pad\w+)?\)$', r'\1', name)                     # noqa: E731
+    for ref in sorted(pcb_data.footprints):
+        pins = defaultdict(set)         # {what pins are called, in capitals: their nets}
+        for pad in pcb_data.footprints[ref].pads:
+            if pad.pinfunction and pad.net_id in names and len(pcb_data.pads_by_net.get(pad.net_id, ())) > 1:
+                # (KiCad 10 writes the pin's number behind it: D+_A6)
+                pins[re.sub(rf'_{re.escape(pad.pad_number)}$', '', pad.pinfunction).upper()].add(pad.net_id)
+        for pin in sorted(pins):
+            for other, (start, end) in _other_lines(pin).items():
+                if other not in pins or not is_pair_pin(pin, pin[:start] + pin[end:]):
+                    continue
+                for a, b in ((a, b) for a in sorted(pins[pin]) for b in sorted(pins[other])):
+                    # (a net may go to the pin of the other sign: a swapped pair)
+                    for i, j, at in ((a, b, (ref, pin, other)), (b, a, (ref, other, pin))):
+                        p, n = bare(names[i]), bare(names[j])
+                        span = _other_lines(p).get(n.upper())
+                        if (not span or (i, j) in out or _route_diff_pairs(names[i], names[j])
+                                or is_short(i, j)):
+                            continue
+                        new = _pair_rename(p, n, *span, taken)
+                        out[i, j] = {'p': names[i], 'n': names[j], 'at': at,
+                                     'rename': {old: to for old, to in zip((names[i], names[j]), new) if old != to}}
+    return sorted(out.values(), key=lambda miss: (miss['p'], miss['n']))
+
+
+def kicad_only_pairs(pcb_data: PCBData) -> List[Tuple[str, str]]:
+    """[(P net, N net)] that KiCad's own router pairs by their names
+    (`design_rules.match_dp_suffix`) and route_diff does not: a number right
+    behind the sign ('GP12' / 'GN12', 'GPIO-P1' / 'GPIO-N1'). Nothing is said
+    of whether they are pairs: of 128 on seven boards the designers drew 72 as
+    such. Those that `near_miss_diff_pairs` tells by their pins are left out."""
+    from design_rules import match_dp_suffix
+    told = {miss['p'] for miss in near_miss_diff_pairs(pcb_data)}
+    names = {net.name for i, net in pcb_data.nets.items() if net.name and len(pcb_data.pads_by_net.get(i, ())) > 1}
+    by_number = lambda name: [int(t) if t.isdigit() else t for t in re.split(r'([0-9]+)', name)]      # noqa: E731
+    its = ((name, match_dp_suffix(name)[:2]) for name in sorted(names - told, key=by_number))
+    return [(p, n) for p, (sign, n) in its if sign > 0 and n in names and not _route_diff_pairs(p, n)]
+
+
+def near_miss_text(miss: Dict) -> str:
+    """One near-miss pair in words: where it is, and the labels that would make it
+    one (a sheet's path is no part of a label)"""
+    ref, *pins = miss['at']
+    text = (f"{miss['p']} and {miss['n']} go to the pins {pins[0]} and {pins[1]} of {ref}, but their "
+            f"names make no pair of them, so each is routed as a single line")
+    if not miss['rename']:
+        return text
+    labels = [miss['rename'].get(miss[k], miss[k]).rsplit('/', 1)[-1] for k in 'pn']
+    return f"{text}; labelled {labels[0]} and {labels[1]} in the schematic they are one"
+
+
 def find_single_ended_nets(
     pcb_data: PCBData,
     patterns: List[str],
@@ -4402,28 +4545,16 @@ def get_chip_pad_positions(pcb_data: PCBData, net_ids: List[int], min_pads: int 
         _apm = pcb_data._attach_pts_memo = (
             (_epoch, _rk),
             {nid: _np.array(pts, dtype=_np.float64)
-             for nid, pts in _raw.items()},
-            {})
+             for nid, pts in _raw.items()})
     attach_points = _apm[1]
-    # Each pad's answer at this copper, by (retire gate, ref, place in the
-    # footprint, net): the same pads are asked about many times per epoch.
-    _retire = env_knobs.PSEUDO_STUB_RETIRE
-    _answers = _apm[2].setdefault(bool(_retire), {})
 
     chip_pads = []
     for ref in chip_refs:
         footprint = pcb_data.footprints[ref]
-        for _pi, pad in enumerate(footprint.pads):
+        for pad in footprint.pads:
             # Only include pads for nets we're tracking
             if pad.net_id not in net_id_set:
                 continue
-            _ak = (ref, _pi, pad.net_id)
-            _known = _answers.get(_ak, False)
-            if _known is not False:
-                if _known is not None:
-                    chip_pads.append(_known)
-                continue
-            _answers[_ak] = None
             # Use first copper layer from pad's layers
             pad_layer = None
             for layer in pad.layers:
@@ -4434,7 +4565,7 @@ def get_chip_pad_positions(pcb_data: PCBData, net_ids: List[int], min_pads: int 
                 continue
             # Skip pads that already have an escape (stub end / via in reach)
             pts = (attach_points.get(pad.net_id)
-                   if _retire else None)
+                   if env_knobs.PSEUDO_STUB_RETIRE else None)
             if pts is not None and len(pts):
                 reach = max(pad.size_x, pad.size_y) / 2.0 + 0.05
                 reach_sq = reach * reach
@@ -4443,8 +4574,7 @@ def get_chip_pad_positions(pcb_data: PCBData, net_ids: List[int], min_pads: int 
                 dy = pts[:, 1] - py
                 if bool((dx * dx + dy * dy <= reach_sq).any()):
                     continue
-            _answers[_ak] = (pad.global_x, pad.global_y, pad_layer)
-            chip_pads.append(_answers[_ak])
+            chip_pads.append((pad.global_x, pad.global_y, pad_layer))
 
     return chip_pads
 
