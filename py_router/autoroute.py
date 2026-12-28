@@ -2576,7 +2576,8 @@ def plan_steps(a, finish=False, effort_factor=2.0, keep_placement=False):
             row('diffpairs', 'diff',
                 f"route {len(a['pair_nets']) // 2} differential pair(s) with route_diff",
                 'pairs found by name, routed before the single nets; a pair net '
-                'left in a DRC violation is routed again single-ended'
+                'left in a DRC violation is routed again single-ended, or, with pads '
+                'of both members still open, its pair is laid again whole'
                 + ('; a pair the bus step hands on routed is left as it is'
                    if by_bus else ''))
     row('route', 'route', 'route every net' + (' still open' if finish else '') + ', all planned together before one is laid',
@@ -3228,7 +3229,8 @@ def pair_step_followups(ch, a, pair_in, out, s, before, pairs=None):
     single-ended (reroute) -- graded on the board AFTER the take-up, so a
     member whose violating copper was taken up is not laid alone first after
     all, and a coupled pair whose only violation was against that copper keeps
-    its route. PAIRS: the pair nets the step was given (all of a['pair_nets']
+    its route. (pairs_again takes over those with pads of both members
+    open.) PAIRS: the pair nets the step was given (all of a['pair_nets']
     when None); a pair the bus step handed on routed is none of them, and is
     never laid again single-ended."""
     from diff_pair_custody import laid_coupled_followups
@@ -3256,6 +3258,43 @@ def pair_step_followups(ch, a, pair_in, out, s, before, pairs=None):
                   if reroute else '') if x) or 'every pair kept as routed',
               rip=rip, reroute=reroute)
     return rip, reroute
+
+
+def pairs_again(ch, a, pair_in, s, rip, reroute, lay):
+    """The pairs of the pair step (from PAIR_IN; S its summary) whose laid copper both violates a rule and leaves pads
+    of both members open, laid again WHOLE: (rip, reroute) as pair_step_followups gave them, less those pairs.
+
+    Laid again one member alone (REROUTE), such a member took the way out of its partner's open pad, whose own copper
+    stopped short of it and was kept: walled in by two protected nets, the pad was open for good. So both members'
+    copper is taken up and LAY(nets) runs the pair step on them once more, every other pair now standing where it
+    ends up; the pair closes as one, or both its members are left to the route step, which may rip them."""
+    from diff_pair_custody import laid_coupled_followups
+    open_ = laid_coupled_followups(s)
+    pairs = [p for p in zip(a['pair_nets'][::2], a['pair_nets'][1::2]) if set(p) <= open_ and set(p) & set(reroute)]
+    if not pairs:
+        return rip, reroute
+    nets = [n for p in pairs for n in p]
+
+    def up(before, after, which, tag, why):
+        ch.accept(take_up_laid(ch, before, after, which, tag, 'diffpairs', said=lambda ns, n_s, n_v: (
+            f"took up the copper of {len(ns)} pair net(s) ({n_s} track(s), {n_v} via(s)): {why}")))
+
+    up(pair_in, ch.cur, nets, 'pairs_open', "a violation on it and pads of both members open, the pair is laid again whole")
+    was, start = ch.drc_nets(ch.cur), ch.cur
+    out, again, _ = lay(nets)
+    left = list(pairs)
+    if out:
+        now = ch.drc_nets(out)
+        whole = {frozenset((r.get('p_net'), r.get('n_net'))) for r in (again or {}).get('pair_reports') or []
+                 if r.get('outcome') == 'coupled' and not r.get('incomplete_members')}
+        bad = set() if None in (was, now) else now - was
+        left = [p for p in pairs if frozenset(p) not in whole or set(p) & bad]
+        ch.accept(out)
+        if left:
+            up(start, out, [n for p in left for n in p], 'pairs_again_open', "laid again, the pair is still not whole and clean")
+    ch.decide('diffpairs', True, f"{len(pairs) - len(left)} of {len(pairs)} pair(s) left open and in a DRC violation laid "
+              f"again whole; the rest are left to the route step")
+    return (rip + [a['globs'][n] for p in left for n in p if n in a['globs']], [n for n in reroute if n not in nets])
 
 
 def pairs_routed(board):
@@ -3511,18 +3550,23 @@ def run_plan(board, output, a, work, finish=False, effort_factor=2.0, keep_place
         ch.skip('diffpairs', 'the bus step handed on every pair routed')
     if pairs:
         before = ch.drc_nets(ch.cur)
-        out, s, _ = ch.run('diff', [
-            '{IN}', '{OUT}', '--nets', *[a['globs'][n] for n in pairs],
-            '--track-width', str(a.get('pair_width', _num(max(0.1, a['track'])))),
-            '--diff-pair-gap', str(a.get('pair_gap', _num(max(0.1, a['clearance'])))),
-            *_rules_args(a),
-            '--via-size', str(a['via']), '--via-drill', str(a['drill']),
-            '--layers', *L, '--layer-costs', *costs,
-            '--grid-step', str(a['grid'])], 'diffpairs')
+
+        def lay(nets, tag='diffpairs_again', parent='diffpairs'):
+            return ch.run('diff', [
+                '{IN}', '{OUT}', '--nets', *[a['globs'][n] for n in nets],
+                '--track-width', str(a.get('pair_width', _num(max(0.1, a['track'])))),
+                '--diff-pair-gap', str(a.get('pair_gap', _num(max(0.1, a['clearance'])))),
+                *_rules_args(a),
+                '--via-size', str(a['via']), '--via-drill', str(a['drill']),
+                '--layers', *L, '--layer-costs', *costs,
+                '--grid-step', str(a['grid'])], tag, parent=parent)
+
+        out, s, _ = lay(pairs, 'diffpairs', None)
         pair_in = ch.cur
         ch.accept(out)
         if out:
             rip, reroute = pair_step_followups(ch, a, pair_in, out, s, before, pairs=pairs)
+            rip, reroute = pairs_again(ch, a, pair_in, s, rip, reroute, lay)
             singles = {n for n in pairs if a['globs'].get(n) in rip}
             laid = dict(before=pair_in, laid=[p for p in zip(pairs[::2], pairs[1::2]) if not singles & {*p}])
 
