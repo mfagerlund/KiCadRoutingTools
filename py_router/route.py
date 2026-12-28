@@ -2019,6 +2019,10 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                    + [v[0] or min(v[1], used_w.get(i, v[1]))
                       for (i, _l), v in rules.width_on.items()])
         after = unasked = None
+        # a finding in the mask opening of another net's pad: `opening_ok`, it
+        # refuses no join (the walk's last question); `in_opening`, _judge
+        # found nothing else against the board it judged last
+        opening_ok = in_opening = False
         # what the searches found, for all passes, and this stage run's name
         known = {}, {}, {}, _uuid.uuid4().hex
         src = output_file        # the board as it was
@@ -2036,8 +2040,8 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
             has failed: the router's DRC of it waits for _whole, which only a
             caller that needs all its reasons and all the nets to blame
             asks."""
-            nonlocal after, unasked
-            unasked = None
+            nonlocal after, unasked, in_opening
+            unasked, in_opening = None, False
             while len(asides) > n_stage:         # (of the board judged last)
                 asides.pop().drop()
             gone_s, gone_v, new_s, new_v = _sh.changes(bd)
@@ -2065,6 +2069,7 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                 _ahead(lambda: _drc(tmp, p, rules))))
             after = bad_a, fills_a
             blame, why, off = set(), [], []
+            openings = 0                         # (reasons of that kind)
             new = [(o, names.get(o.net)) for o in new_s + new_v]
 
             def _of(ids, pieces):
@@ -2102,11 +2107,13 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                     why.append(f"{names.get(job[0])} still open")
 
             def _ask_drc():
+                nonlocal openings
                 old = before.get()
                 for key, rows in found[0].get().items():
                     n = len(rows) - len(old.get(key, ()))
-                    if n <= 0:
+                    if n <= 0 or opening_ok and key[0] == 'mask-opening':
                         continue
+                    openings += key[0] == 'mask-opening'
                     ids = {i for i, nm in names.items() if nm in key[1:]}
                     at = [p for p in (_sh.pieces_at(new, r) for r in rows)
                           if p]
@@ -2146,6 +2153,11 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                                         else [(o.x1, o.y1), (o.x2, o.y2)]))]
                     ids = {i for i, nm in names.items()
                            if nm in kafter[1][key]}
+                    if key[0] == 'solder_mask_bridge' and not any(
+                            w[0] is None for w in kafter[3].get(key, ())):
+                        if opening_ok:
+                            continue
+                        openings += 1
                     if any(w[0] is None for w in kafter[3].get(key, ())):
                         at = _shove_on_openings(pcb_a, new_s + new_v)
                         ids = {o.net for o in at} or ids
@@ -2164,6 +2176,7 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                         why.append(f"KiCad: {nm} open {was} -> "
                                    f"{kafter[2][nm]}")
             shut = [i for i in bad if i not in bad_a]
+            in_opening = 0 < openings == len(why)
             return why, blame, off, shut, (
                 f"{len(won)} pad(s) joined, {len(shut)} net(s) closed, open "
                 f"pads {sum(map(len, bad.values()))} -> "
@@ -2459,8 +2472,15 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
             joined or `steps` are spent: a walk that finds a way finds it
             soon, and what another pad's moved may open one. A pad whose
             joins the checks refuse is left open after a few, and at once
-            when the join moved nothing: other lots find that way again."""
-            nonlocal closed, state
+            when the join moved nothing: other lots find that way again.
+
+            LAST OF ALL a pad refused for nothing but the mask opening of
+            another net's pad is joined through it: the opening is no copper,
+            and no net stays open for one (mask_openings). The rescue asks
+            that of its gaps itself, but under the board's order of work it
+            leaves them to the shove before (BOARD_ORDER, RESCUE_ASKS)."""
+            nonlocal closed, state, opening_ok
+            through = {}
             _was()
             bd, won, todo, line, turn = _board(avoid), {}, jobs, None, 0
             refused = Counter()
@@ -2502,6 +2522,8 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                         print(f"  Shove escape: {pad.ref} not kept "
                               f"({'; '.join(got[0][:6])})")
                         refused[job] += 1
+                        if in_opening:
+                            through[job] = pad.ref
                         if (len(trial[job]) == 1 or refused[job]
                                 >= defaults.SHOVE_WALK_REFUSALS):
                             left.pop()
@@ -2512,6 +2534,35 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
                     closed, state, line, won = got[3], 'as kept', got[4], trial
                     left.pop()
                 todo, turn = left, turn + 1
+            opening_ok = True
+            for job, ref in through.items():
+                i, x, y = job
+                pad = min((q for q in bd.pads if q.net == i),
+                          key=lambda q: (q.x - x) ** 2 + (q.y - y) ** 2)
+                if _sh._joined(bd, i, [pad]):
+                    continue
+                snap, pours, steps = bd.snapshot(), bd.pours, max(
+                    steps, defaults.SHOVE_WALK_TURN)
+                if not (_sh.close(bd, i, [pad], lambda n: names.get(n, str(n)))
+                        or _go(i, pad, defaults.SHOVE_WALK_TURN)[0]):
+                    bd.restore(snap)
+                    bd.pours = pours
+                    continue
+                trial = {**won, job: [i] + bd.moved}
+                _sh.note(bd, job)
+                got = _judge(bd, trial)
+                if got is None:
+                    return closed
+                if got[0]:
+                    print(f"  Shove escape: {ref} not kept through a mask "
+                          f"opening either ({'; '.join(got[0][:6])})")
+                    bd.restore(snap)
+                    bd.pours = pours
+                    continue
+                _keep()
+                print(f"  Shove escape: {ref} joined through the mask opening "
+                      f"of another net's pad, the only way it has")
+                closed, state, line, won = got[3], 'as kept', got[4], trial
             print(f"  Shove escape: the walk "
                   + (f"kept -- {line}" if line else "joined none")
                   + f", {_time.time() - t0:.1f} s")
