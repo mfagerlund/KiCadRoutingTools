@@ -1701,7 +1701,8 @@ def _file_digest(path):
         return None
 
 
-def _shove_first_stage(output_file, config, project_from=None, run_pcb=None):
+def _shove_first_stage(output_file, config, project_from=None, run_pcb=None,
+                       scope=None):
     """The negotiating lap of _shove_escape_stage on its own, for a board the
     reconciliation has not seen yet: what it joins, no lap has to. The same
     accept as the late stage; the late stage still runs, on what is open
@@ -1720,13 +1721,14 @@ def _shove_first_stage(output_file, config, project_from=None, run_pcb=None):
     about = {}
     print("\n  Shove escape: first, before the reconciliation")
     closed = _shove_lap(output_file, config, project_from, run_pcb,
-                        (joins, tries), about)
+                        (joins, tries), about, scope)
     print(f"  Shove escape: first: {len(closed)} net(s) closed, "
           f"{about.get('open', 0)} pad(s) open")
     return closed
 
 
-def _shove_walk_stage(output_file, config, project_from=None, run_pcb=None):
+def _shove_walk_stage(output_file, config, project_from=None, run_pcb=None,
+                      scope=None):
     """The pads the laps of _shove_escape_stage left open, one by one by
     shove_escape.walk, under the same accept. Returns the ids of the nets
     closed. --escalation board only; KICAD_SHOVE_WALK=0 or
@@ -1740,11 +1742,11 @@ def _shove_walk_stage(output_file, config, project_from=None, run_pcb=None):
         return []
     print("\n  Shove escape: the walk, for what the laps left open")
     return _shove_lap(output_file, config, project_from, run_pcb,
-                      about={'walk': steps})
+                      about={'walk': steps}, scope=scope)
 
 
 def _shove_escape_stage(output_file, config, project_from=None,
-                        run_pcb=None, negotiated=None):
+                        run_pcb=None, negotiated=None, scope=None):
     """Join the pads still open on the routed board `output_file` by moving
     other nets' tracks (_shove_lap). Where that leaves pads open, once more
     from the board as it was, the pads left open first and the moved nets
@@ -1781,7 +1783,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
                 print(f"  Shove escape: one lap only ({e})")
                 joins = 0
         closed = _shove_lap(output_file, config, project_from, run_pcb,
-                            about=first)
+                            about=first, scope=scope)
         left = first.get('open', 0) - first.get('held', 0)
         if not joins or left <= 0:
             return closed
@@ -1789,7 +1791,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
               f"start, these first, the moved nets negotiating")
         second.update(best=left, order=first.get('order'))
         more = _shove_lap(was, config, project_from or output_file, run_pcb,
-                          (joins, tries), second)
+                          (joins, tries), second, scope)
         if more and second['open'] < first['open']:
             os.replace(was, output_file)
             closed = more
@@ -1811,7 +1813,7 @@ def _shove_escape_stage(output_file, config, project_from=None,
 
 
 def _shove_lap(output_file, config, project_from=None, run_pcb=None,
-               again=(0, 0), about=None):
+               again=(0, 0), about=None, scope=None):
     """Join the pads still open on the routed board `output_file` by moving
     the pieces of other nets' tracks that wall them in (shove_escape). Signal
     pads come from the net grade, pour pads from KiCad's exact fill (without
@@ -1829,7 +1831,9 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
     one of `about`. `about` takes 'open', the pads open on the board it
     leaves, 'held', those of them no join may touch, and 'order', the order of
     joins that left the fewest open with the pads it left; it gives such a lap
-    'best', the pads open to beat."""
+    'best', the pads open to beat. `scope`: the ids of the nets this run
+    routes (None = all); a pad of another net is counted open and judged, and
+    left to the step that routes it."""
     import glob as _glob
     import shutil
     import time as _time
@@ -2004,7 +2008,7 @@ def _shove_lap(output_file, config, project_from=None, run_pcb=None,
         rules = _shove_rules(pcb, config, project_from)
         jobs = [(i, x, y) for i in sorted(bad, key=lambda i: (
             i not in fills, names.get(i, ''))) for x, y in bad[i]
-            if i not in hold]
+            if i not in hold and (scope is None or i in scope)]
         about['open'] = sum(map(len, bad.values()))
         about['held'] = about['open'] - len(jobs)
         print(f"  Shove escape: {len(jobs)} open pad(s) on "
@@ -11430,7 +11434,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             and not quick):
         _first_ids = set(_shove_first_stage(output_file, config,
                                             project_from=input_file,
-                                            run_pcb=pcb_data))
+                                            run_pcb=pcb_data,
+                                            scope=sweep_scope_ids))
         if _first_ids:
             _was = min(failed, _shove_settle(
                 _first_ids, [(failed_single, failed_single_ids),
@@ -12232,10 +12237,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             _nsh = set(_shove_escape_stage(output_file, config,
                                            project_from=input_file,
                                            run_pcb=pcb_data,
-                                           negotiated=_negotiated))
+                                           negotiated=_negotiated,
+                                           scope=sweep_scope_ids))
             _nsh |= set(_shove_walk_stage(output_file, config,
                                           project_from=input_file,
-                                          run_pcb=pcb_data))
+                                          run_pcb=pcb_data,
+                                          scope=sweep_scope_ids))
             _was = min(failed, _shove_settle(
                 _nsh, [(failed_single, failed_single_ids),
                        (open_single, open_single_ids)], failed_multipoint))

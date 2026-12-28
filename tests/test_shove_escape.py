@@ -53,7 +53,9 @@ Rows:
     join and kept, under fine and coarse rules.
  25. joins laid one by one are judged together: of three the one refused is
     found and taken back, the others stay, under fine and coarse rules.
-  In rows 2, 3, 11 to 15, 18, 19, 21, 24 and 25 kicad-cli's own DRC under the board's project finds nothing
+ 27. a step that routes some nets joins the open pads of those only, under fine
+    and coarse rules; the others stay open and counted.
+  In rows 2, 3, 11 to 15, 18, 19, 21, 24, 25 and 27 kicad-cli's own DRC under the board's project finds nothing
   open and nothing wrong (skipped, said so, where there is no kicad-cli).
 
     python3 tests/test_shove_escape.py [row number ...]
@@ -191,7 +193,8 @@ def _project(r):
 
 
 def _stage(tmp, r=FINE, pol='board', dru=None, wall_far=False,
-           vias=False, negated=(), twice=False, text=None):
+           vias=False, negated=(), twice=False, text=None,
+           scope=None):
     """(nets closed, log, file unchanged, path) of the stage on the board."""
     import route
     from design_rules import install_design_rules
@@ -221,7 +224,9 @@ def _stage(tmp, r=FINE, pol='board', dru=None, wall_far=False,
         from protected_nets import stash_hands_off
         stash_hands_off(run, negated)
         n = len(route._shove_escape_stage(path, cfg, project_from=path,
-                                          run_pcb=run))
+                                          run_pcb=run, scope=scope and {
+                                              i for i, n in run.nets.items()
+                                              if n.name in scope}))
     return n, buf.getvalue(), open(path, 'rb').read() == was, path
 
 
@@ -1055,6 +1060,27 @@ def _geometry(path):
             [(v.net_id, v.x, v.y, v.size, v.drill) for v in p.vias])
 
 
+def row27_scope(tmp):
+    print('27. the nets of the step only')
+    for tag, r in (('fine', FINE), ('coarse', COARSE)):
+        n, log, same, path = _stage(tmp, r=r, twice=True, scope={'A'})
+        nets = {s[0] for s in _copper(path)[0]} & {'A', 'C'}
+        check(n == 1 and not same and nets == {'A'}
+              and '1 open pad(s) on 1 net(s): A' in log and not _left(tmp),
+              f'{tag}: A joined, C left to its own step ({n}, {sorted(nets)})')
+        got = _referee(path)
+        if got is None:
+            print(f'SKIP {tag}: no kicad-cli')
+        else:
+            check(got == (1, []), f'{tag}: kicad-cli DRC (open, errors) {got}')
+        n, log, same, _p = _stage(tmp, r=r, twice=True, scope={'HOLD'})
+        check(n == 0 and same and not _left(tmp),
+              f'{tag}: no open pad of the step, file byte-identical')
+    with open(os.path.join(ROOT, 'py_router', 'route.py'), encoding='utf-8') as fh:
+        n = fh.read().count('scope=sweep_scope_ids)')
+    check(n == 3, f'route.py hands the three stages its own nets ({n})')
+
+
 def main():
     rows = (row1_default_path, row2_board, row3_hostile, row4_held,
                 row5_exception, row6_tie, row7_kicad, row8_held_by_the_run,
@@ -1064,7 +1090,7 @@ def main():
                 row19_fingers, row20_blame, row21_width_per_layer,
                 row22_groups, row23_from_the_start,
                 row24_order_repaired, row25_judged_together,
-                row26_two_gaps)
+                row26_two_gaps, row27_scope)
     want = set(sys.argv[1:])            # row numbers; none = all
     for n, row in enumerate(rows, 1):
         if not want or str(n) in want:

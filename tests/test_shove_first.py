@@ -83,7 +83,7 @@ def row4_one_lap(tmp):
     path = os.path.join(tmp, 'x.kicad_pcb')
     real, laps = route._shove_lap, []
 
-    def lap(_out, _cfg, _from=None, _run=None, again=(0, 0), about=None):
+    def lap(_out, _cfg, _from=None, _run=None, again=(0, 0), about=None, scope=None):
         laps.append(bool(again and again[0]))
         about.update(open=1, held=0, order=[])
         return []
