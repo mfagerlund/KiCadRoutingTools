@@ -16,6 +16,12 @@ NO NET STAYS OPEN FOR IT. The ring's room is kept free of every other net, so it
 found for is asked once more with the openings `lifted`, and the run names the nets that lie in one (`rows_of`, the count
 check_drc's `mask-opening` makes of a board too).
 
+AN OPENING SMALLER THAN ITS PAD (a negative expansion: a thermal pad opened over its middle) leaves no ring, yet KiCad
+reports copper beside such a pad all the same: it looks for copper within `kicad_search` of an opening, and takes the
+negative expansion for a distance without its sign. No copper lies bare there, but the board counts as faulty, so under
+--escalation board such a pad keeps other nets off by that distance too (never by more than its expansion's size, past which
+KiCad says nothing). `lifted` holds for it as for any opening.
+
 On by default with the mask artwork (mask_artwork.py), and off with it: route.py --no-mask-keepouts.
 """
 import contextlib
@@ -27,18 +33,33 @@ EPS = 5e-4
 _SIDES = {'F.Cu': ('F.Mask', '*.Mask', 'F&B.Mask'), 'B.Cu': ('B.Mask', '*.Mask', 'F&B.Mask')}
 
 
+def kicad_search(footprints, board_info) -> float:
+    """How far (mm) from an opening KiCad's solder-mask check looks for copper: twice the widest expansion of any pad and the
+    mask's least web, or the mask-to-copper or silk clearance where that is more (drc_test_provider_solder_mask.cpp,
+    m_largestClearance; tracks and drawings with an expansion of their own are not read)"""
+    from paste_apertures import resolve_mask_margin
+    widest = max((resolve_mask_margin(p, fp, board_info) for fp in footprints.values() for p in fp.pads
+                  if any(n.endswith(('.Mask', '.Cu')) for n in p.layers or ())), default=0.0)
+    return max(2 * max(widest, 0.0) + (getattr(board_info, 'mask_web_width', 0.0) or 0.0),
+               getattr(board_info, 'mask_to_copper_clearance', 0.0) or 0.0, getattr(board_info, 'silk_clearance', 0.0) or 0.0)
+
+
 def set_reach(footprints, board_info) -> None:
-    """`Pad.mask_reach` of every pad: its resolved mask expansion and the project's mask-to-copper distance. 0 for a pad
+    """`Pad.mask_reach` of every pad: its resolved mask expansion and the project's mask-to-copper distance; under
+    --escalation board, `kicad_search` for an opening smaller than its pad, at most by how much it is. 0 for a pad
     without copper, one no opening lies on, those of a footprint that allows such bridges (KiCad's check leaves its openings
     out), and for all of them in a run told not to keep out of the mask"""
+    from fab_tiers import get_escalation_policy
     from paste_apertures import pad_has_copper, resolve_mask_margin
     to_copper = float(getattr(board_info, 'mask_to_copper_clearance', 0.0) or 0.0)
     off = getattr(board_info, 'mask_keepouts', None) is False
+    search = kicad_search(footprints, board_info) if not off and get_escalation_policy()[0] == 'board' else 0.0
     for fp in footprints.values():
         allows = off or 'allow_soldermask_bridges' in (getattr(fp, 'attrs', None) or ())
         for pad in fp.pads:
             opens = not allows and pad_has_copper(pad) and any(n.endswith('.Mask') for n in pad.layers or ())
-            pad.mask_reach = max(0.0, resolve_mask_margin(pad, fp, board_info) + to_copper) if opens else 0.0
+            margin = resolve_mask_margin(pad, fp, board_info) if opens else 0.0
+            pad.mask_reach = max(0.0, margin + to_copper, min(search, -margin)) if opens else 0.0
 
 
 def keep(pad, layer=None) -> float:

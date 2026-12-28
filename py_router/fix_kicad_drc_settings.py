@@ -473,6 +473,26 @@ def read_project_mask_clearance(pcb_path: str) -> float:
         return 0.0
 
 
+def read_silk_clearance(pcb_path: str) -> float:
+    """The widest silk clearance (mm) of a board: its project's min_silk_clearance and the silk_clearance rules of its
+    .kicad_dru. 0 where neither says"""
+    from design_rules import parse_dru
+    widest = 0.0
+    try:
+        with open(find_project(pcb_path), 'r', encoding='utf-8') as f:
+            widest = float(json.load(f)['board']['design_settings']['rules']['min_silk_clearance'])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        with open(os.path.splitext(pcb_path)[0] + '.kicad_dru', 'r', encoding='utf-8') as f:
+            text = f.read()
+    except (OSError, ValueError):
+        return widest
+    if 'silk_clearance' not in text:
+        return widest
+    return max([widest] + [float((r.constraints.get('silk_clearance') or {}).get('min') or 0.0) for r in parse_dru(text)[0]])
+
+
 def read_project_edge_clearance(pcb_path: str):
     """min_copper_edge_clearance from a board's sibling .kicad_pro, or 0.0
     (missing project / unset value). Convenience wrapper used by the routing
