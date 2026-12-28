@@ -815,6 +815,36 @@ def _with_copper(pcb_data, tracks, vias):
     return board
 
 
+def _joined_copper(tracks, vias, ix):
+    """the pieces of piece `ix`'s net joined to it, itself among them -- two tracks that share an end, a track whose end
+    stands in a via: a set of indices into `tracks` + `vias` (copper dicts), as `ix` is"""
+    nt = len(tracks)
+    net = (tracks[ix] if ix < nt else vias[ix - nt])['net_id']
+    pieces = [(k, t_) for k, t_ in enumerate(tracks) if t_['net_id'] == net] \
+        + [(nt + k, v_) for k, v_ in enumerate(vias) if v_['net_id'] == net]
+
+    def joined(p1, p2):
+        for e1 in _copper_ends(p1[1]):
+            for e2 in _copper_ends(p2[1]):
+                r_ = max(p1[1].get('size', 0.0) / 2, p2[1].get('size', 0.0) / 2, 1e-4)
+                if math.hypot(e1[0] - e2[0], e1[1] - e2[1]) <= r_ + 1e-9:
+                    return True
+        return False
+    comp, todo = {ix}, [p_ for p_ in pieces if p_[0] == ix]
+    while todo:
+        cur = todo.pop()
+        for p_ in pieces:
+            if p_[0] not in comp and joined(cur, p_):
+                comp.add(p_[0])
+                todo.append(p_)
+    return comp
+
+
+def _copper_ends(o):
+    """where a copper dict's ends stand: a track's two, a via's middle"""
+    return [tuple(o['start']), tuple(o['end'])] if 'start' in o else [(o['x'], o['y'])]
+
+
 def _held_board(pcb_data, tracks, vias, grow):
     """(a shallow copy of the board with these vias (dicts) laid on it, these tracks as Segments beside it), each piece
     of net n grown by grow(n) a side where that is more than nothing: copper a lattice at a clearance below its net's
@@ -1409,29 +1439,7 @@ def _ladder(ctx, board, ref, partners=None, ends=None, cross=None, plan=True, pr
                 break
             ix, net, why = hit
             nt = len(tracks_)
-            # (every piece of that net joined to it: two tracks that share an end, a track whose end stands in a via)
-            pieces = [(k, t_) for k, t_ in enumerate(tracks_) if t_['net_id'] == net] \
-                + [(nt + k, v_) for k, v_ in enumerate(vias_) if v_['net_id'] == net]
-
-            def ends(it):
-                k, o = it
-                return [tuple(o['start']), tuple(o['end'])] if k < nt else [(o['x'], o['y'])]
-
-            def joined(p1, p2):
-                v1, v2 = p1[0] >= nt, p2[0] >= nt
-                for e1 in ends(p1):
-                    for e2 in ends(p2):
-                        r_ = max(p1[1]['size'] / 2 if v1 else 0.0, p2[1]['size'] / 2 if v2 else 0.0, 1e-4)
-                        if math.hypot(e1[0] - e2[0], e1[1] - e2[1]) <= r_ + 1e-9:
-                            return True
-                return False
-            comp, todo = {ix}, [p_ for p_ in pieces if p_[0] == ix]
-            while todo:
-                cur = todo.pop()
-                for p_ in pieces:
-                    if p_[0] not in comp and joined(cur, p_):
-                        comp.add(p_[0])
-                        todo.append(p_)
+            comp = _joined_copper(tracks_, vias_, ix)
             o_ = tracks_[ix] if ix < nt else vias_[ix - nt]
             at_xy = tuple(o_['start']) if ix < nt else (o_['x'], o_['y'])
             gone.append({'net': (pcb_data.nets.get(net).name if pcb_data.nets.get(net) else str(net)),
@@ -1443,6 +1451,63 @@ def _ladder(ctx, board, ref, partners=None, ends=None, cross=None, plan=True, pr
         rep2 = dict(rep_)
         rep2['supply'] = dict(rep_['supply'], vias=max(0, rep_['supply']['vias'] - (len(cop_['vias']) - len(vias_))), dropped=gone)
         return (rep2, {'tracks': tracks_, 'vias': vias_}, at_), gone
+
+    def supply_gives_way(base, sizes):
+        """A POURED SUPPLY'S COPPER GIVES WAY TO A LANE LEFT WITH NO WAY. A supply pin's via beside a pin can leave that
+        pin's lane no gap to go out by, at every rung and with every lane round it laid again: the lattices those take
+        hold the supply's copper. The pin of a net with a pour is served wherever a via of it stands, by the route
+        after too; a signal boxed in by copper no later step moves is an open net. So a lane still with no way is laid
+        again, alone, with the poured supply copper within the nearest area (AREA_PITCHES) of its pin taken off, at
+        `sizes` and then down the rungs; where that lets it out, each piece taken off that clears the lane goes back,
+        and the pins of the rest are left to the route. Returns (base, [{'net', 'at', 'pieces', 'why'}]), as drop_ties"""
+        poured = {z.net_id for z in pcb_data.zones if z.net_id}
+        gone = []
+        for k in [k for k in base[0]['no_way'] if k in names and base[0]['pins'].get(k) in pads_by]:
+            rep_, cop_, at_ = base
+            if k not in rep_['no_way']:
+                continue
+            pin = pads_by[rep_['pins'][k]]
+            lane_ids = {names[j] for j in set(rep_['exits']) | set(rep_['no_way']) if j in names}
+            all_ = cop_['tracks'] + cop_['vias']
+            off, seen = [], set()
+            for ix, o in enumerate(all_):
+                if ix in seen or o['net_id'] in lane_ids or o['net_id'] not in poured:
+                    continue
+                comp = _joined_copper(cop_['tracks'], cop_['vias'], ix)
+                seen |= comp
+                d = min(math.hypot(x - pin.global_x, y - pin.global_y) for c in comp for x, y in _copper_ends(all_[c]))
+                if d <= AREA_PITCHES[0] * pitch + 1e-9:
+                    off.append((d, sorted(comp)))
+            if not off:
+                continue
+            nt, out = len(cop_['tracks']), {c for _d, comp in off for c in comp}
+            bare = (rep_, {'tracks': [t_ for c, t_ in enumerate(cop_['tracks']) if c not in out],
+                           'vias': [v_ for c, v_ in enumerate(cop_['vias']) if nt + c not in out]}, at_)
+            ks = mates([k], rep_)
+            got = sub_lay(bare, ks, sizes, stage='a lane with no way laid where poured supply copper stood')
+            if k in got[0]['no_way']:
+                got = descend(got, sizes, among=set(ks))
+            if k in got[0]['no_way']:
+                continue
+            c_of, cop2, left = graded(got[2]), got[1], []
+            for d, comp in sorted(off, reverse=True):
+                t_, v_ = [all_[c] for c in comp if c < nt], [all_[c] for c in comp if c >= nt]
+                why = clearance_refusals(_with_copper(pcb_data, cop2['tracks'], cop2['vias']), t_, v_,
+                                         lambda na, nb: max(c_of(na), c_of(nb)), h2h, edge, limit=1, rules=ctx.rules)
+                if not why:
+                    cop2 = {'tracks': cop2['tracks'] + t_, 'vias': cop2['vias'] + v_}
+                    continue
+                o = all_[comp[0]]
+                left.append({'net': pcb_data.nets[o['net_id']].name if o['net_id'] in pcb_data.nets else str(o['net_id']),
+                             'at': [round(c, 4) for c in _copper_ends(o)[0]], 'pieces': len(comp),
+                             'why': f'it left {k} no way out: {why[0]}'})
+            trial = (dict(got[0], supply=dict(rep_['supply'], dropped=list(rep_['supply'].get('dropped') or ()) + left,
+                                              vias=rep_['supply']['vias'] - sum(1 for c in out if c >= nt)
+                                              + sum(1 for v_ in cop2['vias'] if any(v_ is all_[c] for c in out)))), cop2, got[2])
+            if not guard(trial):
+                base = trial
+                gone += left
+        return base, gone
 
     def class_relay(base):
         """THE CLASS RUNG, LOCAL: where the copper breaks a pairwise class clearance, the lanes it names laid again at
@@ -1564,6 +1629,10 @@ def _ladder(ctx, board, ref, partners=None, ends=None, cross=None, plan=True, pr
     lat_secs[0] = round(time.time() - lat_t0, 2)
     if took is None:
         return failed('clearance', "the lattice's copper does not clear " + ' | '.join(why_refused)[:400] + '; its copper dropped')
+    if rep['no_way']:
+        with contextlib.redirect_stdout(io.StringIO()), _ledger_kept():
+            (rep, cop, at), gone = supply_gives_way((rep, cop, at), sizes)
+        ties_dropped += gone
     if ties_dropped:
         print(f"QFN lattice method: {ref}: {len(ties_dropped)} piece(s) of supply copper did not clear and are not laid, "
               f"their pins left to the route: " + '; '.join(f"{g['net']} at ({g['at'][0]:g}, {g['at'][1]:g}): {g['why']}"
