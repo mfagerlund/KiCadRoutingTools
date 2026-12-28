@@ -553,8 +553,6 @@ def refresh() -> None:
     # moves, by every core there is (plan_together.found_at_once; 0: one after the other, as laid). The batches, and
     # so the copper, are the same at any number of cores.
     g['PLAN_BATCH'] = _i('KICAD_PLAN_BATCH', 0)
-    # ...and the same of the placing of the routes the rounds left (plan_together.place_).
-    g['PLACE_BATCH'] = _i('KICAD_PLACE_BATCH', 0)
     # A line with the run's clock at the start of each late stage, and the plan's rounds (printing only).
     g['STAGE_CLOCK'] = _opt_in('KICAD_STAGE_CLOCK')
     g['PLAN_ONLY'] = _s('KICAD_PLAN_ONLY')

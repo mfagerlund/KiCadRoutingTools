@@ -2144,14 +2144,12 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
                 out.append([s])
         return out
 
-    def found_at_once(batch, pf, team, hold_of, lanes=True):
-        """the routes of `batch` found, each on the ground as it stands before any of them moves: the same ways whoever finds
-        them (par.Team), and however many do -> [what `take_way` takes]. `hold_of(s)`: the legs of it that stand; `lanes`: its
-        net's lanes lifted while it is"""
+    def found_at_once(batch, pf, it, team):
+        """the routes of `batch` found, each on the ground as it stands before any of them moves, and then laid in their
+        order: the same ways whoever finds them (par.Team), and however many do"""
         def leave(s):
-            if s['path']:
-                stamp(s, -1)
-            if lanes and s['nid'] in lane_of:
+            stamp(s, -1)
+            if s['nid'] in lane_of:
                 lane(lane_of[s['nid']], -1)
 
         def work(i):
@@ -2161,7 +2159,7 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
             was, shut, boxed = dict(s), {k for k in no_way if k[0] == nid}, nid in boxed_in
             opens = pad_vias.get(nid)
             its_v = [(u, VOWN_LIST[u], VOWN_RUN[u]) for u in opens or ()]
-            hold = hold_of(s)
+            hold = clear_legs(s) if it and s['path'] and len(s['tparts']) > 1 else ()
             leave(s)
             s['path'] = search(s, pf, hold=hold)
             far = not s['path'] and farther(s)
@@ -2185,46 +2183,40 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
                 for key, arr in (('stamp', REACH), ('vstamp', VNEAR), ('tn', TNEAR), ('vstamp_s', VNEAR_S), ('tn_s', TNEAR_S)):
                     arr[s[key]] += 1
                 lift(s, +1)
-            if lanes and nid in lane_of:
+            if nid in lane_of:
                 lane(lane_of[nid], +1)
             return out
-        return team.share(len(batch), work)
+        for s, (new, far, shut, boxed, opened) in zip(batch, team.share(len(batch), work)):
+            nid = s['nid']
+            leave(s)
+            if far:
+                farther(s)
+            s.pop('small', None)
+            s.update(new)
+            no_way.difference_update([k for k in no_way if k[0] == nid])
+            no_way.update(shut)
+            (boxed_in.add if boxed else boxed_in.discard)(nid)
+            if opened:
+                for u in pad_vias.pop(nid):
+                    VOWN_LIST[u] = VOWN_RUN[u] = nid
+            if nid in lane_of:
+                lane(lane_of[nid], +1)
+            if s['path']:
+                stamp(s, +1)
 
-    def take_way(s, got):
-        """the route `s` takes the way `found_at_once` got for it, where the one it had is lifted; laid by the caller"""
-        nid = s['nid']
-        new, far, shut, boxed, opened = got
-        if far:
-            farther(s)
-        s.pop('small', None)
-        s.update(new)
-        no_way.difference_update([k for k in no_way if k[0] == nid])
-        no_way.update(shut)
-        (boxed_in.add if boxed else boxed_in.discard)(nid)
-        if opened:
-            for u in pad_vias.pop(nid):
-                VOWN_LIST[u] = VOWN_RUN[u] = nid
-
-    def by_team(most, serial, *args):
-        """`serial(*args)`, or, where `most` routes are to be found at once, `serial(*args, team, most)` by every core"""
+    def negotiate(first, floor=None):
+        """`negotiate_`, its routes found a batch at a time by every core where KICAD_PLAN_BATCH asks for that"""
         nonlocal watch
-        if most < 1 or fast is None or not cores.wanted():
-            return serial(*args)
+        most = env_knobs.PLAN_BATCH if fast is not None and cores.wanted() else 0
+        if most < 1:
+            return negotiate_(first, floor)
         team = cores.team(most)
         try:
             if team.rank:
                 watch = None
-            serial(*args, team, most)
+            negotiate_(first, floor, team, most)
         finally:
             team.close()
-
-    def negotiate(first, floor=None):
-        """`negotiate_`, its routes found a batch at a time where KICAD_PLAN_BATCH asks for that"""
-        by_team(env_knobs.PLAN_BATCH, negotiate_, first, floor)
-
-    def place(asked):
-        """`place_`, its routes found a batch at a time where KICAD_PLACE_BATCH asks for that"""
-        by_team(env_knobs.PLACE_BATCH, place_, asked)
 
     def negotiate_(first, floor=None, team=None, most=0):
         """the rounds: the routes `first` found, then each route on shared ground found again, a round at a time.
@@ -2256,13 +2248,7 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
             n_b = 0
             for b_ in batches(todo, most) if team is not None else ():
                 tell(n_b + 1, len(todo), f"Planning the nets together, round {rep['rounds']}")
-                for s, got in zip(b_, found_at_once(b_, pf, team, lambda s: clear_legs(s) if it and s['path'] and len(  # noqa: B023
-                        s['tparts']) > 1 else ())):
-                    if s['path']:
-                        stamp(s, -1)
-                    take_way(s, got)
-                    if s['path']:
-                        stamp(s, +1)
+                found_at_once(b_, pf, it, team)
                 n_b += len(b_)
             for k, s in enumerate(todo if team is None else ()):
                 tell(k + 1, len(todo), f"Planning the nets together, round {rep['rounds']}")
@@ -2337,7 +2323,7 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
         if path:
             stamp(o, +1)
 
-    def place_(asked, team=None, most=0):
+    def place(asked):
         """WHO IS LEFT IS PLACED, one at a time: the route in turn is found on the ground as it stands, may stand on
         another's at that one's price (weight), and lifts it; the lifted one waits for its turn. Each placing makes that
         route's ground dearer for good, and each cell fought over dearer still, so two that lift one another part. In the
@@ -2346,10 +2332,7 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
         the others wait too. A tree (yields) waits until no other does. A route with no way at all does not wait: it stays as far
         as it reaches. ONE THAT HAS HAD ITS TURNS and has no way yet but over another's ground is left, a supply's sooner
         than a signal's -- two pads of a part, neither with a way beside the other's at this grid, lifted one another five
-        hundred times --, and asked once more for free ground when the others are settled.
-        BY A TEAM the next `most` that wait are found at once, each on the ground as it stands, and laid in their turn. One
-        whose own legs were lifted since, or whose way meets one laid since, has not seen that one's price: it is not laid,
-        and is asked first in the next batch. So each route laid has known all it lifts, as one at a time"""
+        hundred times --, and asked once more for free ground when the others are settled."""
         if not in_turn[0]:
             for s in starts:
                 if s['path']:
@@ -2375,7 +2358,7 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
         out = {id(s) for s in q}                 # (who waits, or is left: a tree that does may still stand in part)
         left = [s for s in starts if s.get('waits') and id(s) not in out]
         out.update(map(id, left))
-        turns, n, first, again = collections.Counter(), 0, len(q), 0
+        turns, n, first = collections.Counter(), 0, len(q)
 
         def ask(s, pf):
             """the route found from the legs it has, at `pf`, and laid -> True where it has one"""
@@ -2385,10 +2368,6 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
             s['path'] = search(s, pf, hold=hold)
             if not s['path'] and farther(s):
                 s['path'] = search(s, pf)
-            return lay(s)
-
-        def lay(s):
-            """the route just found laid -> True where it has one"""
             if not s['path'] and s.get('old'):
                 # (a via found again has no way to the pour as the routes leave it: it stays where it stood)
                 path, s['tap'] = s.pop('old')
@@ -2397,36 +2376,9 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
             if s['path']:
                 stamp(s, +1)
             return bool(s['path'])
-
-        def settle(s, on, foes):
-            """the route just laid lifts the `foes` it stands on -- or, its turns had, is left where it stands clear"""
-            for u in on:
-                hist[u] = hist.get(u, 0.0) + 1.0
-                if fast is not None:
-                    if isinstance(u, tuple):
-                        VHIST_A[u[1]] = hist[u]
-                    else:
-                        HIST_A[u] = hist[u]
-            if foes and turns[id(s)] >= TURNS * (1 if s.get('tap') else 2):
-                take_up(s)
-                left.append(s)
-                out.add(id(s))
-                for o in foes:                 # (its turns were spent on this one)
-                    turns[id(o)] = 0
-                moment('left', name=s['name'], wait=len(qs[0]) + len(qs[1]))
-                return
-            for o in sorted(foes, key=lambda o: (-turns[id(o)], o['nid'], o['name'])):
-                take_up(o)
-                if id(o) not in out:
-                    out.add(id(o))
-                    qs[yields(o)].append(o)
-            moment('placed', name=s['name'], off=len(foes), wait=len(qs[0]) + len(qs[1]))
-            if n % 50 == 0:
-                log(f'  plan placing {n}: {len(qs[0])} + {len(qs[1])} wait, {len(left)} left, {time.time() - t0:.1f} s')
-
-        def begin(s):
-            """the route's turn"""
-            nonlocal n
+        while any(qs):
+            tell(len(starts) - len(qs[0]) - len(qs[1]) + 1, len(starts), 'Planning the nets together, placing the last')
+            s = (qs[0] or qs[1]).popleft()
             out.discard(id(s))
             n, turns[id(s)] = n + 1, turns[id(s)] + 1
             s['placed'], s['contested'] = s.get('placed', 0) + 1, s.get('contested', 0) + 1
@@ -2435,56 +2387,33 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
                 s['path'] = s.pop('first')
                 stamp(s, +1)
                 take_up(s)
-
-        def not_yet(s):
-            """...which it has not had after all: it waits before the others"""
-            nonlocal n, again
-            n, turns[id(s)], again = n - 1, turns[id(s)] - 1, again + 1
-            s['placed'], s['contested'] = s['placed'] - 1, s['contested'] - 1
-            back.append(s)
-
-        while any(qs):
-            tell(len(starts) - len(qs[0]) - len(qs[1]) + 1, len(starts), 'Planning the nets together, placing the last')
-            wait = qs[0] or qs[1]
-            if team is None:
-                s = wait.popleft()
-                begin(s)
-                if ask(s, PLACE):
-                    settle(s, shared(s), foes_of(s))
+            if not ask(s, PLACE):
                 continue
-            batch, later = [], []
-            while wait and len(batch) < most:
-                s = wait.popleft()
-                (later if any(o['nid'] == s['nid'] for o in batch) else batch).append(s)
-            wait.extendleft(reversed(later))
-            for s in batch:
-                begin(s)
-            out.update(id(s) for s in batch)       # (until its way is laid: who lifts its legs does not queue it twice)
-            had, laid, back = [s['path'] for s in batch], [], []
-            for s, was, got in zip(batch, had, found_at_once(batch, PLACE, team, lambda s: _legs(s['path']) if s['path'] else (),
-                                                             lanes=False)):
-                if s['path'] is not was:
-                    not_yet(s)
-                    continue
-                if was:
-                    stamp(s, -1)
-                out.discard(id(s))
-                before = {k: s.get(k) for k in ('path', 'full', 'tiny')}
-                take_way(s, got)
-                if not lay(s):
-                    continue
-                on, foes = shared(s), foes_of(s)
-                if any(o is k for o in foes for k in laid):
-                    stamp(s, -1)
-                    s.update(before)
-                    if was:
-                        stamp(s, +1)
-                    out.add(id(s))
-                    not_yet(s)
-                    continue
-                settle(s, on, foes)
-                laid.append(s)
-            wait.extendleft(reversed(back))
+            on = shared(s)
+            for u in on:
+                hist[u] = hist.get(u, 0.0) + 1.0
+                if fast is not None:
+                    if isinstance(u, tuple):
+                        VHIST_A[u[1]] = hist[u]
+                    else:
+                        HIST_A[u] = hist[u]
+            foes = foes_of(s)
+            if foes and turns[id(s)] >= TURNS * (1 if s.get('tap') else 2):
+                take_up(s)
+                left.append(s)
+                out.add(id(s))
+                for o in foes:                 # (its turns were spent on this one)
+                    turns[id(o)] = 0
+                moment('left', name=s['name'], wait=len(qs[0]) + len(qs[1]))
+                continue
+            for o in sorted(foes, key=lambda o: (-turns[id(o)], o['nid'], o['name'])):
+                take_up(o)
+                if id(o) not in out:
+                    out.add(id(o))
+                    qs[yields(o)].append(o)
+            moment('placed', name=s['name'], off=len(foes), wait=len(qs[0]) + len(qs[1]))
+            if n % 50 == 0:
+                log(f'  plan placing {n}: {len(qs[0])} + {len(qs[1])} wait, {len(left)} left, {time.time() - t0:.1f} s')
         for s in left:
             had = s['path']
             s['waits'] = not ask(s, WALL) or bool(foes_of(s)) or not s['full']
@@ -2493,8 +2422,7 @@ def plan_routes(pcb, config, net_ids, base, rounds=ROUNDS, log=None, search=None
             if had and not s['path']:
                 s['path'] = had
                 stamp(s, +1)
-        asked_again = f' ({again} asked again)' if again else ''
-        log(f'  plan placed: {first} waited, {n} placings{asked_again}, {sum(bool(s.get("waits")) for s in left)} left '
+        log(f'  plan placed: {first} waited, {n} placings, {sum(bool(s.get("waits")) for s in left)} left '
             f'{[s["name"] for s in left if s.get("waits")][:12]}, {time.time() - t0:.1f} s')
         rep['placed'] = tuple(a + b for a, b in zip(rep.get('placed', (0, 0)), (first, n)))
 
