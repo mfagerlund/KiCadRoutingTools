@@ -508,3 +508,9 @@ PARAM_RANGES = {
     'repair_min_track_width': {'min': 0.05, 'max': 5.0, 'inc': 0.05, 'digits': 2},
     'repair_analysis_grid_step': {'min': 0.1, 'max': 2.0, 'inc': 0.1, 'digits': 1},
 }
+
+# TRIAL ONLY (branch krt-last-try): KICAD_SHOVE_WALK_SET=TURN:6;JOINS:60
+import os as _os
+for _kv in filter(None, _os.environ.get('KICAD_SHOVE_WALK_SET', '').split(';')):
+    _k, _v = _kv.split(':')
+    globals()['SHOVE_WALK_' + _k] = type(globals()['SHOVE_WALK_' + _k])(float(_v))
