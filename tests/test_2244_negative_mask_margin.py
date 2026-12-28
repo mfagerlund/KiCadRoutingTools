@@ -8,11 +8,14 @@ beside such a pad, within twice the board's widest expansion, though none of it 
 rules still gives a faulty board.
 
 1. how far the pad reaches: that distance under --escalation board, the least mask web and the silk clearance (project and
-   .kicad_dru) read, never more than the size of the expansion; nothing under any other policy;
+   .kicad_dru) read, never more than the size of the expansion; nothing under any other policy; and the same where the board
+   was read before the policy was set, as the plugin's Differential and Planes tabs do;
 2. under fine and under coarse rules, a track goes round it with --escalation board and kicad-cli's DRC finds nothing at all of
    copper or mask; under --escalation fab it goes straight past;
 3. a net whose only way lies there is still joined.
 """
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -53,9 +56,9 @@ def check(ok, what):
         BAD.append(what)
 
 
-def board(path, r, margin=-2.0, widest=None, web=0.0, silk=0.0, dru='', walls=False):
+def board(path, r, margin=-2.0, widest=None, web=0.0, silk=0.0, dru='', walls=False, own=0):
     """A from left to right; the thermal pad of B 0.03 mm past the clearance from its straight way, one pad of A opened by
-    WIDEST. WALLS: B's locked tracks leave no other way"""
+    WIDEST. WALLS: B's locked tracks leave no other way. OWN: the board's expansion, which no pad has"""
     widest = r['clearance'] if widest is None else widest
     top = 10 + r['track'] / 2 + r['clearance'] + 0.03
     b = RoutingBoard(w=40, h=20)
@@ -69,8 +72,8 @@ def board(path, r, margin=-2.0, widest=None, web=0.0, silk=0.0, dru='', walls=Fa
         b.seg(20, 0.6, 20, 19.4, 'B', w=0.4, layer='B.Cu', locked=True)
         b.via(20, 0.9, 'B', size=r['via'], drill=r['drill'], locked=True)
         b.via(20, 19.1, 'B', size=r['via'], drill=r['drill'], locked=True)
-    t = b.text().replace('(pad_to_mask_clearance 0)', f'(pad_to_mask_clearance 0) (solder_mask_min_width {web})')
-    for ref, m in (('R1', widest), ('U1', margin)):
+    t = b.text().replace('(pad_to_mask_clearance 0)', f'(pad_to_mask_clearance {own}) (solder_mask_min_width {web})')
+    for ref, m in (('R1', widest), ('U1', margin)) + ((('R2', widest),) if own else ()):
         t = t.replace(f'(property "Reference" "{ref}"', f'(solder_mask_margin {m})\n    (property "Reference" "{ref}"')
     with open(path, 'w', encoding='utf-8') as f:
         f.write(t)
@@ -89,6 +92,20 @@ def reach(path, policy):
     fab_tiers._ESCALATION = policy
     try:
         return round(parse_kicad_pcb(path).footprints['U1'].pads[0].mask_reach, 4)
+    finally:
+        fab_tiers._ESCALATION = was
+
+
+def reach_read_first(path, run):
+    """The same under --escalation board for a board read under 'off' and handed to RUN"""
+    was = fab_tiers._ESCALATION
+    fab_tiers._ESCALATION = 'off'
+    try:
+        pcb = parse_kicad_pcb(path)
+        fab_tiers._ESCALATION = 'board'
+        with contextlib.redirect_stdout(io.StringIO()):
+            run(path, pcb)
+        return round(pcb.footprints['U1'].pads[0].mask_reach, 4)
     finally:
         fab_tiers._ESCALATION = was
 
@@ -128,12 +145,21 @@ def main():
         for i, (kw, want) in enumerate([(dict(widest=0.1), 0.2), (dict(widest=0.1, web=0.05), 0.25),
                                         (dict(widest=0.1, silk=0.3), 0.3), (dict(widest=0.1, dru=rule), 0.4),
                                         (dict(widest=0.1, margin=-0.12), 0.12), (dict(widest=0), 0.0),
-                                        (dict(widest=0.1, margin=0.07), 0.07)]):
+                                        (dict(widest=0.1, margin=0.07), 0.07),
+                                        (dict(widest=0.01, own=0.15), 0.3)]):
             p = board(os.path.join(td, f'r{i}.kicad_pcb'), r, **kw)
             got = reach(p, 'board')
             check(got == want, f'1. {kw}: reaches {got}, expected {want}')
             other = [reach(p, q) for q in ('off', 'fab')]
             check(other == [max(kw.get('margin', -2), 0)] * 2, f'1. {kw}: other policies {other}')
+        from route_diff import batch_route_diff_pairs
+        from route_planes import create_plane
+        p = board(os.path.join(td, 'first.kicad_pcb'), r, widest=0.1)
+        out = os.path.join(td, 'out.kicad_pcb')
+        for what, run in (('pairs', lambda f, pcb: batch_route_diff_pairs(f, out, ['A'], layers=['F.Cu', 'B.Cu'], pcb_data=pcb)),
+                          ('planes', lambda f, pcb: create_plane(f, out, ['B'], ['B.Cu'], pcb_data=pcb, dry_run=True))):
+            got = reach_read_first(p, run)
+            check(got == 0.2, f'1. {what}, board read before the policy: reaches {got}, expected 0.2')
         jobs = []
         for tag, r in RULES.items():
             for walls in (False, True):

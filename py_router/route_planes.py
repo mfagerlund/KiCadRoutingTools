@@ -3448,6 +3448,10 @@ def create_plane(
     if pcb_data is None:
         print(f"Loading PCB from {input_file}...")
         pcb_data = parse_kicad_pcb(input_file)
+    # (a board read before this run's --escalation was set, as the plugin does: what a mask opening keeps off goes by it)
+    import mask_openings
+    mask_openings.set_reach(pcb_data.footprints, pcb_data.board_info)
+    pcb_data.__dict__.pop('_foreign_pad_arr_cache', None)
 
     # Same canonicalisation as route.batch_route and
     # repair_planes: the two fronts hand this engine identical
