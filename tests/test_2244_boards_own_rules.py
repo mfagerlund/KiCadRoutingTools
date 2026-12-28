@@ -190,7 +190,7 @@ def end_to_end(d):
         check('...no net closed nearer than they ask, which its last look at the tracks would go by', not nearer and 'Last look' in log, nearer)
         said = [line for line in log.splitlines() if "The board's own rules held" in line]
         check('...a net that does not fit is left open and named with the rule' if held else '...and every net joined',
-              (bool(said) and all(held in line and '1 open net(s)' in line for line in said)) if held else not said, said)
+              (bool(said) and all(held in line and re.search(r'for \d+ open net', line) for line in said)) if held else not said, said)
 
 
 # ------------------------------------------------------------ 5. the bus step

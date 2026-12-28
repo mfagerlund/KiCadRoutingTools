@@ -105,7 +105,7 @@ def row3_only_better(tmp):
     def run(first, second, held=0):
         calls = []
 
-        def lap(path, _c, _p=None, _r=None, again=(0, 0), about=None):
+        def lap(path, _c, _p=None, _r=None, again=(0, 0), about=None, scope=None):
             calls.append(again)
             if again[0]:
                 check(about.get('order') == 'the order'
