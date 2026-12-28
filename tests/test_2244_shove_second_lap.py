@@ -160,7 +160,7 @@ def row5_price(_tmp):
     price = sh.Board.price
     old, new, held = (types.SimpleNamespace(net=1, new=n, locked=k)
                       for n, k in ((False, False), (True, False), (True, True)))
-    bd = types.SimpleNamespace(cuts=None)
+    bd = types.SimpleNamespace(cuts=None, base=None)
     check([price(bd, o) for o in (old, new, held)] == [1, None, None],
           'first lap: what it laid is a wall')
     bd.cuts = Counter()
