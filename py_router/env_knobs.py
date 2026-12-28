@@ -557,6 +557,9 @@ def refresh() -> None:
     g['PLAN_BATCH'] = _i('KICAD_PLAN_BATCH', 0)
     # ...and the same of the placing of the routes the rounds left (plan_together.place_).
     g['PLACE_BATCH'] = _i('KICAD_PLACE_BATCH', 0)
+    # Under --escalation board only: a plane tap joins what its pad was already joined to, and a queued pad it
+    # joined is not tapped again (on by default; 0: every queued pad gets its own tap, as before 87b01cef0).
+    g['JOINED_PADS'] = _on_default('KICAD_JOINED_PADS')
     # A line with the run's clock at the start of each late stage, and the plan's rounds (printing only).
     g['STAGE_CLOCK'] = _opt_in('KICAD_STAGE_CLOCK')
     g['PLAN_ONLY'] = _s('KICAD_PLAN_ONLY')

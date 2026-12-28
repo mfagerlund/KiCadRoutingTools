@@ -93,6 +93,15 @@ LAST_NET_CLEARANCES_BY_NAME: Dict[str, float] = {}
 LAST_NET_WIDTHS_BY_NAME: Dict[str, dict] = {}
 
 
+def joined_pads_join() -> bool:
+    """False where a tap must not speak for the pads its own was joined to:
+    KICAD_JOINED_PADS=0 on a board routed under `--escalation board`."""
+    if env_knobs.JOINED_PADS:
+        return True
+    from pair_exchange import board_run
+    return not board_run()
+
+
 def plane_tap_launch_layers(pad, zone_layers, routing_layers) -> List[str]:
     """Copper layers a last-resort plane tap may launch from, in
     deterministic routing-layer order (#494).
@@ -1958,6 +1967,7 @@ def _repair_planes_all(
                 # MAIN plane component are rejected, so two pads can no longer
                 # strap to each other's floating island and both report success.
                 plane_oracle = PlaneComponentOracle(pcb_data, net_id)
+                plane_oracle.joins_component = joined_pads_join()
                 if plane_oracle.n_floating_items:
                     print(f"    (plane oracle: {plane_oracle.n_floating_items} "
                           f"floating same-net item(s) excluded as tap targets)")
@@ -2169,7 +2179,8 @@ def _repair_planes_all(
                     # its connection rests on that earlier tap's copper, which
                     # the graze cleanup must protect the same way. An inert
                     # oracle answers True for every pad, so it never skips.
-                    if not plane_oracle.inert and plane_oracle.pad_on_plane(pad):
+                    if (not plane_oracle.inert and plane_oracle.joins_component
+                            and plane_oracle.pad_on_plane(pad)):
                         total_pads_repaired += 1
                         print(f"    Pad {pad.component_ref}.{pad.pad_number} "
                               f"({pad_layer})... already reaches the plane "
@@ -3420,6 +3431,7 @@ def _repair_planes_all(
             # repair pass): forces the last-resort via into a MAIN zone outline
             # and keeps the #373 track fallback off floating same-net copper.
             sweep_oracle = PlaneComponentOracle(pcb_data, net_id)
+            sweep_oracle.joins_component = joined_pads_join()
             reported = False
             # Custody baseline (#494): the pad's floating-entry count from
             # the most recent authoritative verdict, advanced as repairs

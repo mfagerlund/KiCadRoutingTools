@@ -86,6 +86,9 @@ class PlaneComponentOracle:
         # No zone = no plane to be disconnected from: stay inert (permissive),
         # preserving pre-oracle behavior for pure trace/via repair nets.
         self.inert = not zones
+        # False: a tap credits its own pad and copper alone, not what the pad
+        # was joined to before it (repair_planes' KICAD_JOINED_PADS=0).
+        self.joins_component = True
         self._main_via_keys: Set[Tuple[float, float]] = set()
         self._main_pad_keys: Set[Tuple] = set()
         self._main_seg_keys: Set[Tuple] = set()
@@ -269,6 +272,7 @@ class PlaneComponentOracle:
             return
         if pad is not None:
             self._add_main_pad(pad)
+        if pad is not None and self.joins_component:
             root = self._other_pad_root.get(_pad_key(pad))
             comp_pads, comp_vias, comp_segs = self._other_components.pop(
                 root, ((), (), ()))
