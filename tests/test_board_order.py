@@ -12,6 +12,9 @@ Rows:
      own window alone, not the far window after it (KICAD_RESCUE_ASKS), the copper is the same at 1 and 4 cores, no more
      is open than with KICAD_BOARD_ORDER=0, and DRC finds no fault.
   4. --escalation fab: the copper of a run with KICAD_BOARD_ORDER=0.
+  5. ...on five nets, two of a class with twice the clearance (fine and hostile rules): the joint plan leaves the two to the
+     search (KICAD_PLAN_WIDE_CLASSES), and =1 or KICAD_BOARD_ORDER=0 or --escalation fab plans all five; every net joined
+     and kicad-cli's DRC clean both ways.
 
     python3 tests/test_board_order.py [row ...]
 """
@@ -46,14 +49,19 @@ def _gap_board(r):
     return b.text()
 
 
-def _run(tmp, tag, text, r, policy='board', **env):
+def _run(tmp, tag, text, r, policy='board', wide=(), **env):
     """route.py on the board -> (log, copper, path)"""
     src, out = (os.path.join(tmp, f'{tag}{s}.kicad_pcb') for s in ('', '-out'))
     with open(src, 'w', encoding='utf-8') as fh:
         fh.write(text)
     for p in (src, out):
         with open(p[:-4] + '_pro', 'w', encoding='utf-8') as fh:
-            json.dump(base._project(r), fh)
+            pro = base._project(r)
+            if wide:
+                nets = pro['net_settings']
+                nets['classes'].append(dict(nets['classes'][0], name='Wide', clearance=2 * r['clearance'], priority=0))
+                nets['netclass_patterns'] = [dict(netclass='Wide', pattern=n) for n in wide]
+            json.dump(pro, fh)
     e = {k: v for k, v in os.environ.items() if not k.startswith(('KICAD_', 'KRT_')) or k == 'KICAD_CLI'}
     p = subprocess.run([sys.executable, '-X', 'utf8', ROUTE, src, out, '--nets', '*', '--escalation', policy],
                        env=dict(e, KICAD_STAGE_CLOCK='1', **env), capture_output=True, text=True, encoding='utf-8',
@@ -166,9 +174,34 @@ def row4_fab(tmp):
     check(new is not None and new == old and 'Shove escape' not in log, 'the switch changes nothing')
 
 
+def _classes_board(r):
+    """Five nets A to E, each from a pad on the left to one on the right, two of them in another order there"""
+    k = r['track'] / 0.2
+    b = RoutingBoard(w=24 * k, h=16 * k)
+    for i, (n, j) in enumerate(zip('ABCDE', (0, 2, 1, 3, 4))):
+        b.pad(f'U{i}', 4 * k, (3 + 2.5 * i) * k, n, sx=0.8 * k, sy=0.8 * k)
+        b.pad(f'V{i}', 20 * k, (3 + 2.5 * j) * k, n, sx=0.8 * k, sy=0.8 * k)
+    return b.text()
+
+
+def row5_classes(tmp):
+    print('5. the nets of a wider class')
+    for tag, r in RULES:
+        text = _classes_board(r)
+        for name, planned, kw in (('board', 3, {}), ('all', 5, dict(KICAD_PLAN_WIDE_CLASSES='1')),
+                                  ('old', 5, dict(KICAD_BOARD_ORDER='0')), ('fab', 5, dict(policy='fab'))):
+            log, _c, path = _run(tmp, f'{tag}-{name}', text, r, wide='BD', **kw)
+            if base._referee(path) is None and name == 'board':
+                print('SKIP: no kicad-cli, the order stays off')
+                break
+            first = [ln.strip() for ln in log.splitlines() if 'plan round 1:' in ln]
+            check(first and all(f': {planned} route(s) found' in ln for ln in first[:1]), f'{tag}, {name}: {planned} of 5 planned {first[:1]}')
+            _drc(path, f'{tag}, {name}', 0)
+
+
 def main():
     want = {int(a) for a in sys.argv[1:] if a.isdigit()}
-    for i, row in enumerate((row1_switch, row2_row, row3_gap, row4_fab), 1):
+    for i, row in enumerate((row1_switch, row2_row, row3_gap, row4_fab, row5_classes), 1):
         if not want or i in want:
             base._in_tmp(row)
     print(f'\n{len(base.FAILS)} failure(s)')

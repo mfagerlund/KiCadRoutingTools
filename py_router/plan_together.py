@@ -201,7 +201,7 @@ import numpy as np
 import env_knobs
 import par as cores
 from progress_stages import loops, tick, ticking, upto
-from pair_exchange import plan_batch
+from pair_exchange import order, plan_batch
 
 SQ2 = math.sqrt(2.0)
 INF = float('inf')
@@ -3525,7 +3525,8 @@ def plannable_ids(pcb_data, config, nids, net_clearances):
     for its nets (--guide-corridor) plans none. plan_run plans these and no other
     net; a re-plan (net_rescue.plan_gives_way) takes up these and no other. The width of a supply or of a wider net class is
     no bar: its route is found at the run's track and drawn as wide as it fits (draw_wide); nor is a class's clearance, which
-    the plan keeps for each net (plan_routes' `net_clearances`)."""
+    the plan keeps for each net (plan_routes' `net_clearances`) -- but under --escalation board, which leaves such a net to the
+    search (pair_exchange.BOARD_ORDER's PLAN_WIDE_CLASSES)."""
     from kicad_parser import plane_net_ids
     poured = plane_net_ids(pcb_data)
     if getattr(config, 'corridor_waypoints', None):
@@ -3534,8 +3535,10 @@ def plannable_ids(pcb_data, config, nids, net_clearances):
     def ruled_via(nid):
         got = config.rule_floors(nid) or {}
         return any(got.get('rule_' + k, 0.0) > v + 1e-9 for k, v in (('via_diameter', config.via_size), ('via_drill', config.via_drill)))
+    wide = order('PLAN_WIDE_CLASSES')
     ids = [nid for nid in nids
            if nid in pcb_data.nets and nid not in poured and not _held_wide(config, nid)
+           and (wide or net_clearances.get(nid, config.clearance) <= config.clearance + 1e-9)
            and len(pcb_data.nets[nid].pads) >= 2 and not ruled_via(nid)]
     apart = _kept_apart(pcb_data, config, ids, net_clearances)
     ids = [nid for nid in ids if nid not in apart]

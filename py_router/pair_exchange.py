@@ -289,11 +289,13 @@ _RUN_DEPTH = [0]
 # (the rescue's wider asks, the plan giving way a second time, the finalize's
 # rips, the reconciliation laps, a boxed pad's other turns) do not run. On a
 # board of 452 nets they took over half the run and joined what the shove joins
-# too. Only where the shove can run (`order_reset`). KICAD_BOARD_ORDER=0: the
+# too. Nor is a net of a class with a larger clearance planned with the others:
+# on a board of 85 nets, four of them in such a class, that plan left eight open
+# for three. Only where the shove can run (`order_reset`). KICAD_BOARD_ORDER=0: the
 # order before it; a knob named in the environment has its own value.
 BOARD_ORDER = dict(SHOVE_FIRST=True, BOXED_ONCE=True, LATE_GIVE_WAY=False,
                    FINALIZE_RIP=False, RESCUE_ASKS=0, RECONCILE_LAPS=0,
-                   PLAN_BATCH=24, PLACE_BATCH=24)
+                   PLAN_BATCH=24, PLACE_BATCH=24, PLAN_WIDE_CLASSES=False)
 # ...the batches only for a plan of this many nets or more. On two boards of 52
 # and 79 nets they gained no time and left one and three nets more open; on one
 # of 437 a fifth of the run and no net.
