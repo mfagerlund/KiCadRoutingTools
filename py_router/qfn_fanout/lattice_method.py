@@ -1169,7 +1169,7 @@ def _first_lay(ctx, board, ref, partners=None, ends=None, cross=None, plan=True,
     return dict(ok=True, rep=rep, cop=cop, at={})
 
 
-def _ladder(ctx, board, ref, partners=None, ends=None, cross=None, plan=True, prog=None):
+def _ladder(ctx, board, ref, partners=None, ends=None, cross=None, plan=True, prog=None, aside=False):
     """Part `ref` laid by the lattice on `board` -- THE CLEARANCE LADDER, LOCAL ESCALATION, the supply copper that does
     not clear, the pairs (this module's docstring); `partners`, `ends`, `cross` and `plan` as lay_part takes them (a
     partner group's: PARTNERS). Returns {'ok': True, 'rep', 'cop', 'at' ({lane: the sizes it was laid at, where not the
@@ -1455,6 +1455,35 @@ def _ladder(ctx, board, ref, partners=None, ends=None, cross=None, plan=True, pr
         rep2['supply'] = dict(rep_['supply'], vias=max(0, rep_['supply']['vias'] - (len(cop_['vias']) - len(vias_))), dropped=gone)
         return (rep2, {'tracks': tracks_, 'vias': vias_}, at_), gone
 
+    def via_aside(base, sizes):
+        """ONE SUPPLY VIA OUT OF THE WAY OF A BOXED PIN: a lane with no way whose pin stands between two supply pins, a
+        via of each in front of the part and no room for a lane between the two: ONE of the vias is laid at one other
+        place (_via_places: its own pin's tap, as wide and no longer), then that lane alone at the part's own sizes,
+        once, everything else held. Kept where the lane is out and the whole clears; `base` as it was otherwise"""
+        rep_, cop_, at_ = base
+        lane_ids = {names[k] for k in set(rep_['exits']) | set(rep_['no_way']) if k in names}
+        c_of = graded(at_)
+        for k in rep_['no_way']:
+            pad = pads_by.get(rep_['pins'].get(k))
+            if pad is None or k not in names or len(mates({k}, rep_)) > 1:
+                continue
+            need = sizes['track_width'] + 2 * max(c_of(names[k]), sizes['clearance'])
+            for vias_, tap, new_v, new_t in _via_places(footprint, pad, cop_, lane_ids, need, pitch):
+                rest = {'tracks': [t_ for t_ in cop_['tracks'] if all(t_ is not o for o in tap)], 'vias': vias_}
+                board_ = _with_copper(pcb_data, rest['tracks'], rest['vias'])
+                if clearance_refusals(board_, new_t, [new_v], lambda na, nb: max(c_of(na), c_of(nb)), h2h, edge, limit=1,
+                                      rules=ctx.rules):
+                    continue
+                moved = (rep_, {'tracks': rest['tracks'] + new_t, 'vias': vias_ + [new_v]}, at_)
+                got = sub_lay(moved, [k], sizes, stage=f'a supply via aside for {k}')
+                if got is not moved and not guard(got):
+                    print(f"QFN lattice method: {ref}: {k} had no way out between two supply vias; the one of "
+                          f"{pcb_data.nets[new_v['net_id']].name} laid at ({new_v['x']:g}, {new_v['y']:g}) lets it out",
+                          file=said, flush=True)
+                    return got
+                break
+        return base
+
     def class_relay(base):
         """THE CLASS RUNG, LOCAL: where the copper breaks a pairwise class clearance, the lanes it names laid again at
         that clearance -- the lane whose own net asks it, else every lane of the two -- and only they, everything else
@@ -1575,6 +1604,15 @@ def _ladder(ctx, board, ref, partners=None, ends=None, cross=None, plan=True, pr
     lat_secs[0] = round(time.time() - lat_t0, 2)
     if took is None:
         return failed('clearance', "the lattice's copper does not clear " + ' | '.join(why_refused)[:400] + '; its copper dropped')
+    before = None
+    if aside and rep['no_way']:
+        said = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), _ledger_kept():
+            got_ = via_aside((rep, cop, at), sizes)
+        if got_[0] is not rep:
+            before, (rep, cop, at) = (rep, cop, at), got_
+            print(said.getvalue(), end='', flush=True)
+        lat_secs[0] = round(time.time() - lat_t0, 2)
     if ties_dropped:
         print(f"QFN lattice method: {ref}: {len(ties_dropped)} piece(s) of supply copper did not clear and are not laid, "
               f"their pins left to the route: " + '; '.join(f"{g['net']} at ({g['at'][0]:g}, {g['at'][1]:g}): {g['why']}"
@@ -1595,7 +1633,73 @@ def _ladder(ctx, board, ref, partners=None, ends=None, cross=None, plan=True, pr
             if v.get('ok') and v.get('together') and v.get('nets') and not pair_ok(rep, nm_):
                 rep['pairs'][nm_] = dict(v, ok=False, why='a lane laid apart from it between its two exits')
     return dict(ok=True, rep=rep, cop=cop, at=at, took=took, relaid=relaid, ties_dropped=list(ties_dropped),
-                sizes=sizes, lat_secs=lat_secs[0], graded=graded, rules_at=rules_at, grid=grid)
+                sizes=sizes, lat_secs=lat_secs[0], graded=graded, rules_at=rules_at, grid=grid, before=before)
+
+
+def _via_places(footprint, pad, cop, lane_ids, need, pitch):
+    """the other places of ONE of the two supply vias that flank `pad`'s way out (via_aside), the widest gap first: each
+    (the other vias, the tap's tracks as laid, the via there, its tap's tracks). A flanking via: of a net no lane carries,
+    in front of the part, alone on the tap of one pin of the pad's own row, within two pitches of it, one on each side.
+    A place: straight out of its pin, then a 45 degree jog away from `pad`, the tap as wide as it was and no longer, the
+    gap to the other via `need` at least. [] where the two leave that already: they do not box the pin"""
+    row = sorted((p for p in footprint.pads if p is not pad), key=lambda p: math.hypot(p.global_x - pad.global_x, p.global_y - pad.global_y))
+    if not row:
+        return []
+    ux, uy = row[0].global_x - pad.global_x, row[0].global_y - pad.global_y
+    d_ = math.hypot(ux, uy)
+    if d_ < 1e-6:
+        return []
+    ux, uy = ux / d_, uy / d_
+    out_ = (pad.global_x - footprint.x) * -uy + (pad.global_y - footprint.y) * ux
+    nx, ny = (-uy, ux) if out_ > 0 else (uy, -ux)
+
+    def uv(q):
+        dx, dy = q[0] - pad.global_x, q[1] - pad.global_y
+        return dx * ux + dy * uy, dx * nx + dy * ny
+    flank = {}
+    for p in row:
+        u, v = uv((p.global_x, p.global_y))
+        if abs(v) > 0.05 or abs(u) > 2 * pitch + 1e-6 or p.net_id in lane_ids:
+            continue
+        # (the tap: the tracks from the pin's middle, end to end, to its one via)
+        at_, tap, way = (p.global_x, p.global_y), [], None
+        mine = [t for t in cop['tracks'] if t['net_id'] == p.net_id]
+        while way is None:
+            way = next((w for w in cop['vias'] if w['net_id'] == p.net_id and math.hypot(w['x'] - at_[0], w['y'] - at_[1]) < 1e-3), None)
+            on = [(t, b) for t in mine if all(t is not o for o in tap) for a, b in ((t['start'], t['end']), (t['end'], t['start']))
+                  if math.hypot(a[0] - at_[0], a[1] - at_[1]) < 1e-3]
+            if len(on) != (0 if way else 1):
+                way = None
+                break
+            if way is None:
+                tap.append(on[0][0])
+                at_ = tuple(on[0][1])
+        if way is not None and tap and uv(at_)[1] > 0 and len({t['width'] for t in tap}) == 1:
+            side = 1 if u > 0 else -1
+            if side not in flank or abs(u) < abs(flank[side][0]):
+                flank[side] = (u, way, tap)
+    if len(flank) < 2:
+        return []
+    a, b = (flank[s_][1] for s_ in (-1, 1))
+    need += (a['size'] + b['size']) / 2
+    if math.hypot(a['x'] - b['x'], a['y'] - b['y']) >= need - 1e-9:
+        return []
+    out = []
+    for side in (-1, 1):
+        u, way, tap = flank[side]
+        o_ = uv((flank[-side][1]['x'], flank[-side][1]['y']))
+        long_ = sum(math.hypot(t['end'][0] - t['start'][0], t['end'][1] - t['start'][1]) for t in tap)
+        for i in range(int(long_ / 0.05 + 1e-6) + 1):
+            for j in range(int(2 * pitch / 0.05 + 1e-6) + 1):
+                if (i + j * math.sqrt(2)) * 0.05 > long_ + 1e-9 or not i + j:
+                    continue
+                pts = [(u, 0.0), (u, i * 0.05), (u + side * j * 0.05, (i + j) * 0.05)]
+                gap = math.hypot(pts[2][0] - o_[0], pts[2][1] - o_[1])
+                if gap >= need - 1e-9:
+                    xy = [(round(pad.global_x + q * ux + w * nx, 4), round(pad.global_y + q * uy + w * ny, 4)) for q, w in pts]
+                    out.append((-gap, len(out), [w for w in cop['vias'] if w is not way], tap, dict(way, x=xy[2][0], y=xy[2][1]),
+                                [dict(tap[0], start=p_, end=q_) for p_, q_ in zip(xy, xy[1:]) if p_ != q_]))
+    return [o[2:] for o in sorted(out, key=lambda o: o[:2])]
 
 
 def _stub_no_way(ctx, footprint, board, res, c_of, skip=(), prog=None):
@@ -2410,21 +2514,30 @@ def lattice_fanout(footprint, pcb_data, args, kwargs):
     if dd:
         pcb_data = _with_copper(pcb_data, dt, dv)
     # (where a partner group was tried and could not be laid, the part alone from where the bar stands)
-    res = _ladder(ctx, pcb_data, ref, prog=prog.span(0.01, 0.9) if len(group) < 2 else prog.creep(share=0.85))
+    res = _ladder(ctx, pcb_data, ref, prog=prog.span(0.01, 0.9) if len(group) < 2 else prog.creep(share=0.85),
+                  aside=True)
     lat_secs[0] = res['lat_secs']
     if not res['ok']:
         ctx.dive_pins = {}
         pcb_data = board0
         return stubs(res['fallback'], res['why'])
     # ---- the pairs left to the route: their copper the legs' stubs (qfn_lattice.leave_pairs_to_route)
-    res['cop'] = QL.leave_pairs_to_route(res['rep'], res['cop'])[0]
-    tracks, vias = list(res['cop']['tracks']), list(res['cop']['vias'])
-    # ---- the lanes' ends on the route's grid (_grid_tips)
-    tracks, off_grid, moved = _grid_tips(ctx, pcb_data, [ref], tracks, vias, res['graded'](res['at']),
-                                         pairs=_left_pairs(ctx, [res['rep']]))
-    # ---- the lanes with no way: the stub fanout for those nets alone, kept where each net's stubs clear
-    st, sv, stubbed, still, _board = _stub_no_way(ctx, footprint, _with_copper(pcb_data, tracks, vias), res,
-                                                  res['graded'](res['at']), prog=prog.span(0.9, 0.98))
+    def ends_and_stubs(res):
+        res['cop'] = QL.leave_pairs_to_route(res['rep'], res['cop'])[0]
+        tracks, vias = list(res['cop']['tracks']), list(res['cop']['vias'])
+        # ---- the lanes' ends on the route's grid (_grid_tips)
+        tracks, _off_grid, moved = _grid_tips(ctx, pcb_data, [ref], tracks, vias, res['graded'](res['at']),
+                                              pairs=_left_pairs(ctx, [res['rep']]))
+        # ---- the lanes with no way: the stub fanout for those nets alone, kept where each net's stubs clear
+        return (res, tracks, vias, moved) + _stub_no_way(ctx, footprint, _with_copper(pcb_data, tracks, vias), res,
+                                                         res['graded'](res['at']), prog=prog.span(0.9, 0.98))
+    got = ends_and_stubs(res)
+    if res['before'] and got[7]:
+        # (a lane let out by a supply via laid aside may stand where a later pin's stub went: kept only where no more
+        # pins are left with nothing for it)
+        old = ends_and_stubs(dict(res, **dict(zip(('rep', 'cop', 'at'), res['before']))))
+        got = old if len(old[7]) < len(got[7]) else got
+    res, tracks, vias, moved, st, sv, stubbed, still, _board = got
     tracks += st
     vias += sv
     grid_ends = _note_grid(ctx, pcb_data, [ref], tracks, vias, moved)
