@@ -1963,7 +1963,8 @@ def _underpad_via_escape(footprint, pcb_data, pad_infos, layout, layer,
         offsets = candidate_offsets(pi.pad_width, mode)
         if toward is not None:
             out = pi.escape_direction[0] * toward[0] + pi.escape_direction[1] * toward[1]
-            offsets = sorted(offsets, key=lambda d: d * out <= 0)
+            if abs(out) > max(grid_step, POSITION_TOLERANCE):    # (else it is centred on its pad but for the grid: no side)
+                offsets = sorted(offsets, key=lambda d: d * out < 0)
         for d in offsets:
             (vx, vy), its = via_site(pi, d)
             for way in its:

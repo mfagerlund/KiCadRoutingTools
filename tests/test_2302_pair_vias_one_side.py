@@ -10,6 +10,8 @@ board rules:
 * every pad gets its via, and both of a pair lie on the same side of the row;
 * where copper takes the room for the second via on that side, it still gets one,
   across the row, as before: the wish costs no pad its escape;
+* where the pitch lets every via lie on its own pad, off the grid as pads are, they
+  all lie there: a via off its pad's middle by the grid alone is on no side;
 * KiCad's own DRC under the board's rules finds nothing on the laid copper
   (exit 77, skipped, without kicad-cli, once the rest has passed).
 """
@@ -113,12 +115,15 @@ def main():
     errs, no_kicad = [], False
     with tempfile.TemporaryDirectory(prefix='t_2302_') as d:
         for rules, q in (('plain', PLAIN), ('hostile', HOSTILE)):
-            for case in ('open', 'walled'):
+            for case in ('open', 'walled', 'roomy'):
                 path, what = os.path.join(d, f'{rules}_{case}.kicad_pcb'), f'{rules} rules, {case}'
+                if case == 'roomy':
+                    q = dict(q, pitch=2.5 * q['via'], wide=1.2 * q['via'], half=q['half'] + 0.01)
                 board(path, q, wall=case == 'walled')
                 off, dropped, ours = fan(path, q)
                 pairs = sorted({n[:-1] for n in off})
-                split = [p[:-1] for p in pairs if off.get(p + 'P', 0) * off.get(p + 'N', 0) <= 0]
+                split = [p[:-1] for p in pairs if off.get(p + 'P', 0) * off.get(p + 'N', 0) <= 0] if case != 'roomy' else []
+                stray = [n for n, d in sorted(off.items()) if abs(d) > 0.025 + 1e-6] if case == 'roomy' else []
                 bad = kicad_drc(path, ours)
                 no_kicad |= bad is None
                 print(f"  {what}: {len(off)} vias, dropped {dropped or 'none'}, pairs with a via on each side of the row: "
@@ -127,6 +132,8 @@ def main():
                     errs.append(f'{what}: a pad got no via')
                 if split != (['D00'] if case == 'walled' else []):
                     errs.append(f'{what}: split pairs {split}')
+                if stray:
+                    errs.append(f'{what}: vias off their pads {stray}')
                 if bad:
                     errs.append(f'{what}: KiCad DRC {bad}')
     if errs:
