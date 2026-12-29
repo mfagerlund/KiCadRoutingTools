@@ -21,7 +21,8 @@ continued by a track and a via, the third net untouched):
    fallback's copper alone and is taken up; a summary that gives no reasons takes up every net it lists;
 7. a pair the step could not couple, whose fallback copper runs side by side for more than half of the two members'
    length together, keeps it too, at the pair gap of plain and of hostile rules; one further apart, or with a short
-   leg beside a long lone one, is taken up, and so is a pair with one member laid;
+   leg beside a long lone one, is taken up, and so is a pair with one member laid, and one that runs side by side
+   but whose one line takes a long way round to a connector's second contact;
 8. ...but not where it would shut a net in: side by side along the inner ends of an edge connector's fingers, which can neither be passed
    between nor drilled, it is taken up, and the net is named; a hand's breadth further in it is kept. By plain and by hostile rules.
 
@@ -58,7 +59,8 @@ def via(x, y, net, u):
             f'\t\t(net "{net}")\n\t\t(uuid "{u}")\n\t)\n')
 
 
-def board(items):
+def board(items, contacts=()):
+    """CONTACTS: [(net, x, y)], pads of a second part"""
     pads = ''.join(f'\t\t(pad "{i}" smd rect (at 0 {i * 2}) (size 1 0.6) (layers "F.Cu") (net "{n}"))\n'
                    for i, n in enumerate(('A', 'B', 'C'), 1))
     return ('(kicad_pcb\n\t(version 20241229)\n\t(generator "test")\n'
@@ -68,6 +70,10 @@ def board(items):
             '\t\t(layer "Edge.Cuts")\n\t)\n'
             '\t(footprint "t:u"\n\t\t(layer "F.Cu")\n\t\t(at 5 5)\n'
             '\t\t(property "Reference" "U1"\n\t\t\t(at 0 0)\n\t\t\t(layer "F.SilkS")\n\t\t)\n' + pads + '\t)\n'
+            + ('\t(footprint "t:j"\n\t\t(layer "F.Cu")\n\t\t(at 0 0)\n'
+               '\t\t(property "Reference" "J1"\n\t\t\t(at 0 0)\n\t\t\t(layer "F.SilkS")\n\t\t)\n'
+               + ''.join(f'\t\t(pad "{i}" smd rect (at {x} {y}) (size 0.3 0.3) (layers "F.Cu") (net "{n}"))\n'
+                         for i, (n, x, y) in enumerate(contacts, 1)) + '\t)\n' if contacts else '')
             + ''.join(items) + ')\n')
 
 
@@ -203,6 +209,20 @@ def main():
                                                     both, set())
                 expect((ch7.cur == after) == stays and rip == ([] if stays else ['/A', '/B'])
                        and ('side by side' in ch7.said[-1][2]) == stays, f"{rules} rules, {what} (rip {rip})")
+            # (a line's two contacts at the pair's far end, 4 mm apart; B's joined straight, or round three sides of a square)
+            far = [(n, x, y) for n, y in (('A', 15), ('B', 15 + step)) for x in (6, 26, 30)]
+            for detour, stays, what in ((0, True, "both lines straight to their second contacts: kept"),
+                                        (8, False, "one line a long way round to its second contact: taken up")):
+                y2 = 15 + step
+                loop = [(26, y2), (26, y2 + detour), (30, y2 + detour), (30, y2)] if detour else [(26, y2), (30, y2)]
+                open(before, 'w').write(board([], far))
+                open(after, 'w').write(board([l('A', 6, 15, 26, w), l('A', 26, 15, 30, w), l('B', 6, y2, 26, w)] + [
+                    seg(*p, *q, 'B', 'b1').replace('(width 0.15)', f'(width {w})') for p, q in zip(loop, loop[1:])], far))
+                ch7 = Ch(td, cur=after)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rip, _ = AP.pair_step_followups(ch7, dict(a, pair_nets=['A', 'B'], clearance=gap), before, after,
+                                                    both, set())
+                expect((ch7.cur == after) == stays and rip == ([] if stays else ['/A', '/B']), f"{rules} rules, {what} (rip {rip})")
         # 8. An edge connector: its fingers end at y = 25, and the pair runs past them just clear of them, or far enough in.
         for kind, r in (('plain', dict(track=0.15, clearance=0.15, via=0.5, drill=0.3, finger=0.4, grid=0.05)),
                          ('hostile', dict(track=0.5, clearance=0.45, via=1.2, drill=0.6, finger=1.0, grid=0.1))):

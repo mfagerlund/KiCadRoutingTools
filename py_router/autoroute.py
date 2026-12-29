@@ -3338,12 +3338,27 @@ def refan_served_pairs(ch, a, h, ref, pitch, L, costs, rungs):
     return None
 
 
+def long_way_round(pcb, p, n):
+    """Whether one of the nets P and N of a pair (ids) takes a long way round between two of its pads that the other does not (match_lengths.ROUND).
+    Way for way, shortest first: a line's total copper would not do, for a stub to a connector's second contact adds to it and delays nothing. A net with
+    ways its partner has not (a pad more, or one still to join) is asked for its longest alone."""
+    from itertools import combinations
+    from match_lengths import ROUND
+    from net_queries import pin_pair_path_length
+    ways = [sorted(l for a, b in combinations(pcb.pads_by_net.get(i, ()), 2)
+                   for l in (pin_pair_path_length(pcb, i, a, b),) if l is not None) for i in (p, n)]
+    if len(ways[0]) != len(ways[1]):
+        ways = [w[-1:] for w in ways]
+    return any(max(two) > ROUND[0] * min(two) and max(two) - min(two) > ROUND[1] for two in zip(*ways))
+
+
 def side_by_side_fallback(board, pairs, gap):
     """Those of PAIRS [(P, N)] whose copper on BOARD runs side by side for
     more than half of the two members' length together, at up to
     COUPLED_GAP_FACTOR times the pair gap GAP. A member with no copper is no
     pair. The length is both members', so a short leg beside a long lone one
-    does not pass for a pair."""
+    does not pass for a pair; nor does one whose one line takes a long way
+    round (long_way_round), which no later step evens out."""
     from diff_pair_custody import COUPLED_GAP_FACTOR
     from kicad_parser import parse_kicad_pcb
     from net_queries import diff_pair_coupling
@@ -3357,7 +3372,8 @@ def side_by_side_fallback(board, pairs, gap):
             continue
         c = diff_pair_coupling(pcb, ids[p], ids[n], gap_max=COUPLED_GAP_FACTOR * gap)
         both = c['length_p_mm'] + c['length_n_mm']
-        if min(c['length_p_mm'], c['length_n_mm']) > 0 and 2 * c['coupled_mm'] > 0.5 * both:
+        if min(c['length_p_mm'], c['length_n_mm']) > 0 and 2 * c['coupled_mm'] > 0.5 * both \
+                and not long_way_round(pcb, ids[p], ids[n]):
             kept.append((p, n))
     return kept
 
