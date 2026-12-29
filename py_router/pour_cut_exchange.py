@@ -109,6 +109,17 @@ def _net_islands(isl, name):
     return [(layer, poly) for (n, layer), polys in (isl or {}).items() if n == name for poly in polys]
 
 
+def _thinner(gone, new, joined):
+    """whether a net laid again, `joined` aside, has more of its way in tracks thinner than those it had"""
+    for n in {o.net_id for o in gone} - {joined}:
+        was, now = ([(s.width, math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)) for s in some
+                     if s.net_id == n and not hasattr(s, 'drill')] for some in (gone, new))
+        for own in {w for w, _mm in was}:
+            if sum(mm for w, mm in now if w < own - 1e-6) > sum(mm for w, mm in was if w < own - 1e-6) + 0.01:
+                return True
+    return False
+
+
 def _stage(board_file, tmpdir, content):
     """`content` written as a board in `tmpdir` with `board_file`'s siblings -> its path"""
     stem = os.path.splitext(os.path.basename(board_file))[0]
@@ -491,7 +502,7 @@ def repair_cut_pieces(board_file, links, movable, config, project_from=None, net
                     if after is None or after[name] > before[name] or any(after[n] > before[n] for n in after):
                         return None, None
                     if after[name] < before[name]:
-                        return (text, after), None
+                        return None if every_net and _thinner(gone, new, pid) else (text, after), None
                     isl2, st2 = _quiet(refill_islands_ex, staged, project_from=src)
                     if not getattr(st2, 'ok', False) or isl2 is None:
                         return None, None

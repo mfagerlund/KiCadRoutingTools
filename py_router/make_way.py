@@ -8,8 +8,10 @@ given to it, none locked, and none of a pair, a matched net or one of a declared
 """
 import argparse
 import json
+import math
 import os
 import sys
+from collections import Counter
 
 KRT_TOOL = {'scope': ['routing'], 'kind': 'actor'}
 
@@ -55,7 +57,13 @@ def main():
     config = rules_of(pcb, args.output, args.clearance)
     config.track_width, config.via_size, config.via_drill, config.grid_step = args.track_width, args.via_size, args.via_drill, args.grid_step
     may = movable(pcb, args.output, parse_kicad_pcb(args.given) if args.given else None)
-    got = repair_cut_pieces(args.output, [(n, None, None) for n in args.nets], may, config, every_net=True)
+    # (laid again as wide as most of it lies: the board names no width for what the run was told of its power nets)
+    runs = {}
+    for s in pcb.segments:
+        if s.net_id in pcb.nets and pcb.nets[s.net_id].name in may:
+            runs.setdefault(pcb.nets[s.net_id].name, Counter())[s.width] += math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
+    got = repair_cut_pieces(args.output, [(n, None, None) for n in args.nets], may, config, every_net=True,
+                            net_widths_by_name={'net_track_widths': {n: max(mm, key=mm.get) for n, mm in runs.items()}})
     if got['new_vias']:
         ship_via_protection_file(args.output, was, 'make_way')       # (a via laid in a pad is declared filled and capped)
     said = {'nets': len(args.nets), 'joined': sorted(set(got['whole'])), 'tried': got['tried'], 'seconds': got['time']}

@@ -18,6 +18,7 @@ middle stands in a pocket between the routes A and B. No way leads out of it but
   6. autoroute.make_way: the board ships with fewer nets open and no violation more, else the one before; with no net open
      nothing runs, and the step says why; nor for a net that no track can join as the board is drawn.
   7. a via it lays in a pad is declared filled and capped, as each routing step declares its own.
+  8. wider routes are laid again as wide as they were; a plan that has them come back thinner is no way.
 
 Needs KiCad; exits 77 (a skip, not a pass) without it.
 """
@@ -42,11 +43,12 @@ from test_pour_cut_exchange import BAD, N, WIDTH, check, copper, links, parsed  
 SIZES = ['--track-width', str(WIDTH), '--via-size', '0.6', '--via-drill', '0.3', '--grid-step', '0.1']
 
 
-def build(path, clearance=0.2, dru='', drop='', **how):
-    """the pocket without the pour, with a project of its own; `drop`: a net whose tracks are left out"""
+def build(path, clearance=0.2, dru='', drop='', wide=WIDTH, **how):
+    """the pocket without the pour, with a project of its own; `drop`: a net whose tracks are left out; `wide`: its tracks"""
     T.build(path, **how)
     text = open(path, encoding='utf-8').read()
     text = text[:text.index('\t(zone ')] + ')\n'
+    text = text.replace(f'(width {WIDTH})', f'(width {wide})')
     if drop:
         text = ''.join(ln for ln in text.splitlines(True) if not (ln.startswith('\t(segment') and f'(net "{drop}")' in ln))
     with open(path, 'w', encoding='utf-8') as f:
@@ -196,6 +198,18 @@ def main():
         via = marked(board, path('marked'))
         check('7. a via laid in a pad is declared filled and capped', '(filling yes)' in via and '(capping yes)' in via, via[:400])
         the_step()
+        wide = build(path('wide'), wide=0.3, without='G3')
+        before = open(wide, 'rb').read()
+        with every_net():
+            out, log = T.run(wide, ('A', 'B'))
+        check('8. where the routes would come back thinner the board is the one that went in', not out['repaired'] and out['tried'] >= 1
+              and open(wide, 'rb').read() == before, f"tried {out['tried']}; {log[-1:]}")
+        was = parsed(wide)
+        with every_net(net_widths_by_name={'net_track_widths': {'A': 0.3, 'B': 0.3}}):
+            out, log = T.run(wide, ('A', 'B'))
+        now = parsed(wide)
+        check('8. told their widths it lays them again as wide as they were', out['whole'] == ['GND'] and not links(wide)
+              and all(copper(now, n) != copper(was, n) and {t[-1] for t in copper(now, n)} == {0.3} for n in 'AB'), f'{links(wide)} {log[-1:]}')
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f'{N[0] - len(BAD)}/{N[0]} checks passed')
