@@ -74,11 +74,13 @@ def way(board, out, *more):
 
 
 @contextlib.contextmanager
-def every_net():
-    """T.run's repair asked for every net"""
+def every_net(**more):
+    """T.run's repair asked for every net (a repair that cannot be asked is left as it is, and check 1 says so)"""
+    import inspect
     import pour_cut_exchange as X
     real = X.repair_cut_pieces
-    X.repair_cut_pieces = lambda *a, **k: real(*a, every_net=True, **k)
+    asked = {'every_net': True, **more} if 'every_net' in inspect.signature(real).parameters else {}
+    X.repair_cut_pieces = lambda *a, **k: real(*a, **asked, **k)
     try:
         yield
     finally:
@@ -160,6 +162,8 @@ def main():
         with every_net():
             out, log = T.run(board, ('A', 'B'))
         check('1. asked for every net it joins it, and the routes are whole', out['whole'] == ['GND'] and not links(board), f'{links(board)} {log[-1:]}')
+        if BAD:
+            return 1
 
         build(board, without='G3')
         said, text = way(board, path('joined'))
