@@ -23,12 +23,11 @@ continued by a track and a via, the third net untouched):
    length together, keeps it too, at the pair gap of plain and of hostile rules; one further apart, or with a short
    leg beside a long lone one, is taken up, and so is a pair with one member laid, and one that runs side by side
    but whose one line takes a long way round to a connector's second contact;
-8. ...but not where it would shut a net in: side by side along the inner ends of an edge connector's fingers, which can neither be passed
-   between nor drilled, it is taken up, and the net is named; a hand's breadth further in it is kept. By plain and by hostile rules;
-9. ...nor where it shuts them in only together: a little further in than that each finger still has its way when asked alone, but one's way takes the
-   next one's. The whole chain is run, the pair step's output given: the first pass ends with nets open, the plan has fewer open without the pair, so it is
-   taken up and every net is joined. Where the first pass joins them all, it is not. kicad-cli's DRC finds nothing on either
-   (exit 77, skipped, without kicad-cli, once the rest has passed).
+8. ...but not where it keeps other nets from their way: side by side along the inner ends of an edge connector's fingers, which can neither be passed
+   between nor drilled, or a little further in, where each finger has its way alone but one's takes the next one's. The whole chain is run, the pair step's
+   output given: the first pass ends with nets open, the plan has fewer open without the pair, so it is taken up and every net is joined. Where the first
+   pass joins them all, it is not. By plain and by hostile rules; kicad-cli's DRC finds nothing on any of them (exit 77, skipped, without kicad-cli, once
+   the rest has passed).
 
     python3 tests/test_autoroute_take_up_laid.py
 """
@@ -105,9 +104,9 @@ RULES = {'plain': dict(track=0.15, clearance=0.15, via=0.5, drill=0.3, finger=0.
          'hostile': dict(track=0.5, clearance=0.45, via=1.2, drill=0.6, finger=1.0, grid=0.1)}
 
 
-TOGETHER = "each finger has its way alone, not all together: taken up, all joined"
-CHAINS = (('plain', 0.56, 7, True, TOGETHER), ('plain', 0.8, 7, False, "the first pass joins them all: not taken up"),
-          ('hostile', 1.7, 12, True, TOGETHER), ('hostile', 2.2, 7, False, "the first pass joins them all: not taken up"))
+TAKEN, STAYS = "the pair keeps the fingers from their way: taken up, all joined", "the first pass joins them all: not taken up"
+CHAINS = (('plain', 0.56, 7, True, TAKEN), ('plain', 0.8, 7, False, STAYS),
+          ('hostile', 0.73, 7, True, TAKEN), ('hostile', 1.7, 12, True, TAKEN), ('hostile', 2.2, 7, False, STAYS))
 
 
 def project(path, r):
@@ -182,10 +181,6 @@ class Ch:
 
     def decide(self, tag, kept, why, **kw):
         self.said.append((tag, kept, why, kw))
-
-    def shut_by_pairs(self, board, before, pairs, gone, sizes):
-        import ways_on
-        return ways_on.shut_by_pairs(board, before, pairs, gone, **sizes)
 
 
 def main():
@@ -294,24 +289,7 @@ def main():
                     rip, _ = AP.pair_step_followups(ch7, dict(a, pair_nets=['A', 'B'], clearance=gap), before, after,
                                                     both, set())
                 expect((ch7.cur == after) == stays and rip == ([] if stays else ['/A', '/B']), f"{rules} rules, {what} (rip {rip})")
-        # 8. An edge connector: its fingers end at y = 25, and the pair runs past them just clear of them, or far enough in.
-        for kind, r in RULES.items():
-            for off, stays, what in ((r['clearance'] + r['track'] / 2 + 0.03, False, "along the fingers' inner ends: taken up"),
-                                     (8.0, True, "further in, room for a via before it: kept")):
-                r['y'] = 25 - off
-                w, y2 = r['track'], r['y'] - r['track'] - r['clearance']
-                open(before, 'w').write(edge_connector(r, []))
-                for b in (before, after):
-                    project(b, r)
-                open(after, 'w').write(edge_connector(r, [l('A', 3, r['y'], 37, w), l('B', 3, y2, 37, w)]))
-                ch8 = Ch(td, cur=after)
-                a8 = dict(a, pair_nets=['A', 'B'], pair_gap=r['clearance'], board_rules=True,
-                          **{k: r[k] for k in ('track', 'clearance', 'via', 'drill', 'grid')})
-                with contextlib.redirect_stdout(io.StringIO()):
-                    rip, _ = AP.pair_step_followups(ch8, a8, before, after, both, set())
-                expect((ch8.cur == after) == stays and rip == ([] if stays else ['/A', '/B'])
-                       and ('shut in S' in ch8.said[-1][2]) != stays, f"{kind} rules, {what} ({ch8.said[-1][2][:150]})")
-        # 9. The same board through the whole chain (four at a time, half a minute each).
+        # 8. An edge connector: its fingers end at y = 25, the pair runs past them that far in. The whole chain, all at once, half a minute each.
         runs = []
         for kind, off, k, taken, what in CHAINS:
             work = tempfile.mkdtemp(dir=td)
