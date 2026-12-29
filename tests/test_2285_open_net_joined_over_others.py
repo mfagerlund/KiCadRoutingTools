@@ -17,7 +17,8 @@ middle stands in a pocket between the routes A and B. No way leads out of it but
      0.6 mm apart), on two layers, KiCad finds the net joined and no violation.
   6. autoroute.make_way: the board ships with fewer nets open and no violation more, else the one before; with no net open
      nothing runs, and the step says why; nor for a net that no track can join as the board is drawn.
-  7. a via it lays in a pad is declared filled and capped, as each routing step declares its own.
+  7. a via it lays in a pad is declared filled and capped, as each routing step declares its own;
+  8. a track of a net with a pour of its own makes way only where no other way was found, and that net stays whole.
 
 Needs KiCad; exits 77 (a skip, not a pass) without it.
 """
@@ -59,6 +60,19 @@ def build(path, clearance=0.2, dru='', drop='', **how):
     if dru:
         with open(path[:-3] + 'dru', 'w', encoding='utf-8') as f:
             f.write(dru)
+    return path
+
+
+def pours(path, *nets):
+    """a small pour of each of NETS laid over the pad its route starts at"""
+    text = open(path, encoding='utf-8').read().rstrip()
+    for n in nets:
+        x, y = T.PADS[n + '1']
+        text = text.rstrip()[:-1] + (f'\t(zone (net "{n}") (layer "B.Cu") (uuid "{T._u()}") (hatch edge 0.5) (connect_pads yes (clearance 0.2))\n'
+                            '\t\t(min_thickness 0.2) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))\n\t\t(polygon (pts '
+                            + ' '.join(f'(xy {x + a} {y + b})' for a, b in ((-.2, -.2), (.2, -.2), (.2, .2), (-.2, .2))) + ')))\n)\n')
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(text)
     return path
 
 
@@ -191,6 +205,17 @@ def main():
         check('5. ... and none of clearance, holes or widths at all', not [k for k in kinds if re.search('clearance|hole|width|short|cross|annular', k)], str(kinds))
         via = marked(board, path('marked'))
         check('7. a via laid in a pad is declared filled and capped', '(filling yes)' in via and '(capping yes)' in via, via[:400])
+        supplies = pours(build(path('supplies'), without='G3'), 'A', 'B')
+        first = links(supplies)
+        with every_net():
+            out, log = T.run(supplies, ('A', 'B'))          # (on the one layer: no way under them either)
+        now = parsed(supplies)
+        check('8. with nothing but tracks of poured nets in the way they are moved, and stay whole', first == {'GND': 1} and out['repaired']
+              and not links(supplies) and any(copper(now, n) != copper(was, n) for n in 'AB'), f'{first} -> {links(supplies)}; {log[-2:]}')
+        one = pours(build(path('one'), without='G3'), 'A')
+        said, text = way(one, path('other'))
+        check('8. with another way the poured net stays as it is', said.get('joined') == ['GND'] and not links(path('other'))
+              and copper(parsed(path('other')), 'A') == copper(was, 'A'), text[-600:])
         the_step()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

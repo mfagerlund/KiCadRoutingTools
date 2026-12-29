@@ -453,7 +453,7 @@ def repair_cut_pieces(board_file, links, movable, config, project_from=None, net
             content = f.read()
         cfg = _install(pcb)
         for name in [n for n in names if before[n]]:
-            given_up = set()
+            given_up, taps = set(), False
             while before[name] and len(given_up) < PIECES:
                 isl, st = _quiet(refill_islands_ex, board_file, project_from=src)
                 if not getattr(st, 'ok', False) or isl is None:
@@ -464,14 +464,18 @@ def repair_cut_pieces(board_file, links, movable, config, project_from=None, net
                 pieces = _clusters(pcb, pid, islands)
                 piece = next((c for c in pieces[1:] if _pads_key(c) not in given_up), None)
                 if piece is None:
-                    break
+                    if taps or not every_net:
+                        break
+                    given_up, taps = set(), True                # (once more, with the poured nets' tracks movable)
+                    continue
                 ncl = getattr(cfg, 'net_clearances', None)
                 # (the neck at the run's track, whatever width the net's own tracks are given)
                 thin = replace(cfg, **{f: {n: w for n, w in getattr(cfg, f).items() if n != pid}
                                        for f in (net_widths_by_name or {}) if isinstance(getattr(cfg, f, None), dict)})
                 ids = {n.name: i for i, n in pcb.nets.items()}
-                # (a net with a pour of its own stays as it is: its pads hang on the pour by taps no plan of routes reads)
-                moves = {ids[n]: sv for n, sv in movable.items() if n in ids and n not in poured}
+                # (a net with a pour of its own stays as it is: its pads hang on the pour by taps no plan of routes reads.
+                #  Only where no other way was found are they moved too, and KiCad says whether its pads still hang on it)
+                moves = {ids[n]: sv for n, sv in movable.items() if n in ids and (taps or n not in poured)}
                 old = {id(o) for o in list(pcb.segments) + list(pcb.vias)}
 
                 def may(o):
