@@ -3716,8 +3716,10 @@ def run_plan(board, output, a, work, finish=False, effort_factor=2.0, keep_place
         ch.accept(out)
         if out:
             rip, reroute = pair_step_followups(ch, a, pair_in, out, s, before, pairs=pairs)
+            from diff_pair_custody import laid_coupled_followups
             singles = {n for n in pairs if a['globs'].get(n) in rip}
-            laid = dict(before=pair_in, laid=[p for p in zip(pairs[::2], pairs[1::2]) if not singles & {*p}])
+            laid = dict(before=pair_in, laid=[p for p in zip(pairs[::2], pairs[1::2]) if not singles & {*p}],
+                        beside={*((s or {}).get('single_ended_followup_nets') or ())} - {*laid_coupled_followups(s)} - singles)
 
     return route_passes(ch, a, L, costs, effort_factor, rip=rip, reroute=reroute, pairs=laid)
 
@@ -4596,6 +4598,44 @@ def route_passes(ch, a, L, costs, effort_factor=2.0, finish=False, rip=(), rerou
         the board has a bus (WithTheBuses.turn): whether that chain's board is whole, so that this one ends"""
         w = ch.buses
         return bool(w and best and best[0] and best[0]['open'] and w.turn(Routed(ch, w.a, w.plan, w.work, best[1], best[0]), finer=True))
+
+    def in_the_way(its, args, g):
+        """The pairs ITS (kept for running side by side: side_by_side_fallback) that keep other nets from their way TOGETHER, each with one of its own
+        (ways_on.shut_by_pairs asks one by one, a pass lays them all). Asked where the first pass, with ARGS, has ended with nets open (G), as each plan is
+        one more: those without which the plan leaves fewer nets out than the pass did, or than it does with them. The one alone that frees as many as all do,
+        else all of them; [] where they cost no net"""
+        def out(ps):
+            got = plan_leaves(start, args, (), pairs['before'], [n for p in ps for n in p])
+            return math.inf if got is None else len(got)
+        free = out(its)
+        if free >= g['open']:
+            said = ch.plan_leaves(start, args) if free < math.inf else None
+            if said is None or free >= len(said['left']):
+                return []
+        return next(([p] for p in its[:routing_defaults.PLAN_ASKED] if out([p]) <= free), its) if len(its) > 1 else its
+
+    def without(took, g, tag):
+        """The first pass once more, from its start without the pairs TOOK (in_the_way): (grade, board) where it leaves fewer nets open than G, the first
+        one's board, has; else None, and all is as it was"""
+        nonlocal rip, start
+        was, at = (rip, start), best
+        ch.cur = start
+        start = take_up_laid(ch, pairs['before'], start, [n for p in took for n in p], 'pairs_beside', 'diffpairs', said=lambda _nets, _t, _v: (
+            f"{', '.join(map('/'.join, took))}: side by side, but the pass leaves {g['open']} net(s) open with that copper, and the plan fewer without"))
+        rip = [*rip, *(a['globs'][n] for p in took for n in p if n in a['globs'])]
+        ch.cur = start
+        row, parent = row_tag(tag)
+        out = route_pass(first_args(), row, g['open'], parent)
+        g2 = graded(out) if out else None
+        if g2 is not None and kept(g2, out, row, at, fewer=True):
+            pairs['laid'] = [p for p in pairs['laid'] if p not in took]
+            return g2, out
+        (rip, start), ch.cur = was, at[1]
+        return None
+
+    def first_args():
+        return base_for(rungs[0]) + ['--layers', *L, '--layer-costs', *rung_costs(a, rungs[0], L, costs)]
+    beside = [p for p in (pairs or {}).get('laid', ()) if {*p} <= pairs.get('beside', set())]
     done, ch.starts = False, []        # (STARTS: the best board of every rung and its grade: ship_by_supplies)
     for k, r in enumerate(rungs):
         if repeats(k):
@@ -4679,6 +4719,9 @@ def route_passes(ch, a, L, costs, effort_factor=2.0, finish=False, rip=(), rerou
                                  f'at these sizes')
                 break
             rung_best = (g, out)
+            if beside and not i and not k and g['open'] and (took := in_the_way(beside, args, g)):
+                rung_best = without(took, g, passes[i]) or rung_best
+                g, out = rung_best
             ch.cur = out                   # the rung's next pass starts here
             if g['open'] == 0:
                 skip_from(k, i + 1, 'no open net left')

@@ -24,7 +24,11 @@ continued by a track and a via, the third net untouched):
    leg beside a long lone one, is taken up, and so is a pair with one member laid, and one that runs side by side
    but whose one line takes a long way round to a connector's second contact;
 8. ...but not where it would shut a net in: side by side along the inner ends of an edge connector's fingers, which can neither be passed
-   between nor drilled, it is taken up, and the net is named; a hand's breadth further in it is kept. By plain and by hostile rules.
+   between nor drilled, it is taken up, and the net is named; a hand's breadth further in it is kept. By plain and by hostile rules;
+9. ...nor where it shuts them in only together: a little further in than that each finger still has its way when asked alone, but one's way takes the
+   next one's. The whole chain is run, the pair step's output given: the first pass ends with nets open, the plan has fewer open without the pair, so it is
+   taken up and every net is joined. Where the first pass joins them all, it is not. kicad-cli's DRC finds nothing on either
+   (exit 77, skipped, without kicad-cli, once the rest has passed).
 
     python3 tests/test_autoroute_take_up_laid.py
 """
@@ -32,6 +36,8 @@ import contextlib
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -77,22 +83,86 @@ def board(items, contacts=()):
             + ''.join(items) + ')\n')
 
 
-def edge_connector(r, items):
-    """a row of seven fingers at the board's edge, their gaps too narrow for a track and they for a via, each net (S1..S7) with a pad inside the
+def edge_connector(r, items, k=7):
+    """a row of K fingers at the board's edge, their gaps too narrow for a track and they for a via, each net (S1..) with a pad inside the
     board; A and B with a pad on either side"""
     w, pitch = r['finger'], r['finger'] + r['clearance'] * 1.2
-    nets = ['A', 'B'] + [f'S{i}' for i in range(1, 8)]
-    row = [(f'S{i}', 20 + (i - 4) * pitch, 27, w, 4) for i in range(1, 8)]
-    pads = row + [(f'S{i}', 8 + 3 * i, 5, 1, 1) for i in range(1, 8)]
-    pads += [(n, x, y, 0.4, 0.4) for n, y in (('A', r['y']), ('B', r['y'] - r['track'] - r['clearance'])) for x in (3, 37)]
+    nets = ['A', 'B'] + [f'S{i}' for i in range(1, k + 1)]
+    row = [(f'S{i}', 20 + (i - (k + 1) / 2) * pitch, 27, w, 4) for i in range(1, k + 1)]
+    pads = row + [(f'S{i}', 20 + 3 * (i - (k + 1) / 2), 5, 1, 1) for i in range(1, k + 1)]
+    pads += [(n, x, y, 0.4, r['track']) for n, y in (('A', r['y']), ('B', r['y'] - r['track'] - r['clearance'])) for x in (3, 37)]
     return ('(kicad_pcb\n\t(version 20241229)\n\t(generator "test")\n'
             '\t(layers\n\t\t(0 "F.Cu" signal)\n\t\t(2 "B.Cu" signal)\n\t\t(25 "Edge.Cuts" user)\n\t)\n\t(net 0 "")\n'
             + ''.join(f'\t(net {i} "{n}")\n' for i, n in enumerate(nets, 1))
             + '\t(gr_rect\n\t\t(start 0 0)\n\t\t(end 40 29.3)\n\t\t(stroke\n\t\t\t(width 0.1)\n\t\t)\n\t\t(layer "Edge.Cuts")\n\t)\n'
             '\t(footprint "t:j"\n\t\t(layer "F.Cu")\n\t\t(at 0 0)\n'
             '\t\t(property "Reference" "J1"\n\t\t\t(at 0 0)\n\t\t\t(layer "F.SilkS")\n\t\t)\n'
-            + ''.join(f'\t\t(pad "{k}" smd rect (at {x:.4f} {y:.4f}) (size {a:.4f} {b}) (layers "F.Cu") (net "{n}"))\n'
-                      for k, (n, x, y, a, b) in enumerate(pads, 1)) + '\t)\n' + ''.join(items) + ')\n')
+            + ''.join(f'\t\t(pad "{j}" smd rect (at {x:.4f} {y:.4f}) (size {a:.4f} {b}) (layers "F.Cu") (net "{n}"))\n'
+                      for j, (n, x, y, a, b) in enumerate(pads, 1)) + '\t)\n' + ''.join(items) + ')\n')
+
+
+RULES = {'plain': dict(track=0.15, clearance=0.15, via=0.5, drill=0.3, finger=0.4, grid=0.05),
+         'hostile': dict(track=0.5, clearance=0.45, via=1.2, drill=0.6, finger=1.0, grid=0.1)}
+
+
+TOGETHER = "each finger has its way alone, not all together: taken up, all joined"
+CHAINS = (('plain', 0.56, 7, True, TOGETHER), ('plain', 0.8, 7, False, "the first pass joins them all: not taken up"),
+          ('hostile', 1.7, 12, True, TOGETHER), ('hostile', 2.2, 7, False, "the first pass joins them all: not taken up"))
+
+
+def project(path, r):
+    """the board's own rules, beside it"""
+    rules = {'min_clearance': r['clearance'], 'min_track_width': r['track'], 'min_via_diameter': r['via'], 'min_through_hole_diameter': r['drill'],
+             'min_via_annular_width': 0.05, 'min_copper_edge_clearance': 0.1}
+    cls = {'name': 'Default', 'clearance': r['clearance'], 'track_width': r['track'], 'via_diameter': r['via'], 'via_drill': r['drill']}
+    with open(path[:-3] + 'pro', 'w') as fh:
+        json.dump({'board': {'design_settings': {'rules': rules}}, 'net_settings': {'classes': [cls]}}, fh)
+
+
+def chain(kind, off, k, work):
+    """(in a process of its own) autoroute on the edge connector's board with the pair OFF inside the fingers' ends, route_diff's place taken by that copper:
+    routed.kicad_pcb in WORK, and the last line printed says the nets open and whether the pair was taken up"""
+    from check_connected import run_connectivity_check
+    r = dict(RULES[kind], y=25 - off)
+    y2 = r['y'] - r['track'] - r['clearance']
+    name = lambda t: t.replace('"A"', '"D_P"').replace('"B"', '"D_N"')                                    # noqa: E731
+    src, dst = os.path.join(work, 'in.kicad_pcb'), os.path.join(work, 'routed.kicad_pcb')
+    open(src, 'w').write(name(edge_connector(r, [], k)))
+    project(src, r)
+    laid = name(edge_connector(r, [seg(3, y, 37, y, n, u).replace('(width 0.15)', f"(width {r['track']})")
+                                   for n, y, u in (('A', r['y'], 'a1'), ('B', y2, 'b1'))], k))
+    run = AP.Chain.run
+
+    def pair_step(self, kind_, args, tag, *more, **kw):
+        if kind_ != 'diff':
+            return run(self, kind_, args, tag, *more, **kw)
+        self.n += 1
+        out = os.path.join(self.work, f'step{self.n:02d}_{tag}.kicad_pcb')
+        open(out, 'w').write(laid)
+        shutil.copy(self.cur[:-3] + 'pro', out[:-3] + 'pro')
+        self.started.add(tag)
+        return out, {'single_ended_followup_nets': ['D_P', 'D_N']}, None
+    AP.Chain.run = pair_step
+    sys.argv = ['autoroute.py', src, dst, '--no-bus-step', '--board-rules']
+    AP.main()
+    taken = any(f.endswith(('_pairs_beside.kicad_pcb', '_diffpairs_uncoupled.kicad_pcb')) for f in os.listdir(dst + '.autoroute'))
+    with contextlib.redirect_stdout(io.StringIO()):
+        left = run_connectivity_check(dst, quiet=True)
+    print('CHAIN: ' + json.dumps([len(left), taken]), flush=True)
+    return 0
+
+
+def kicad_drc(path):
+    """kinds of copper violation kicad-cli finds on the board under its own project's rules; None without kicad-cli"""
+    from kicad_oracle import find_kicad_cli
+    cli = find_kicad_cli(warn=False)
+    if not cli:
+        return None
+    rep = path + '.drc.json'
+    subprocess.run([cli, 'pcb', 'drc', '--format', 'json', '--severity-error', '--output', rep, path], capture_output=True,
+                   check=True, timeout=300, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    with open(rep, encoding='utf-8') as fh:
+        return sorted(v['type'] for v in json.load(fh)['violations'])
 
 
 class Ch:
@@ -122,6 +192,7 @@ def main():
     stubs = [seg(5, 7, 6, 7, 'A', 'a0'), seg(5, 9, 6, 9, 'B', 'b0'), seg(5, 11, 20, 11, 'C', 'c0')]
     laid = [seg(6, 7, 15, 7, 'A', 'a1'), via(15, 7, 'A', 'a2'), seg(6, 9, 15, 9, 'B', 'b1'), via(15, 9, 'B', 'b2'),
             seg(20, 11, 25, 11, 'C', 'c1')]
+    no_kicad = False
     with tempfile.TemporaryDirectory() as td:
         before, after = os.path.join(td, 'in.kicad_pcb'), os.path.join(td, 'pairs.kicad_pcb')
         open(before, 'w').write(board(stubs))
@@ -224,19 +295,14 @@ def main():
                                                     both, set())
                 expect((ch7.cur == after) == stays and rip == ([] if stays else ['/A', '/B']), f"{rules} rules, {what} (rip {rip})")
         # 8. An edge connector: its fingers end at y = 25, and the pair runs past them just clear of them, or far enough in.
-        for kind, r in (('plain', dict(track=0.15, clearance=0.15, via=0.5, drill=0.3, finger=0.4, grid=0.05)),
-                         ('hostile', dict(track=0.5, clearance=0.45, via=1.2, drill=0.6, finger=1.0, grid=0.1))):
+        for kind, r in RULES.items():
             for off, stays, what in ((r['clearance'] + r['track'] / 2 + 0.03, False, "along the fingers' inner ends: taken up"),
                                      (8.0, True, "further in, room for a via before it: kept")):
                 r['y'] = 25 - off
                 w, y2 = r['track'], r['y'] - r['track'] - r['clearance']
                 open(before, 'w').write(edge_connector(r, []))
-                rules = {'min_clearance': r['clearance'], 'min_track_width': r['track'], 'min_via_diameter': r['via'], 'min_through_hole_diameter': r['drill'],
-                         'min_via_annular_width': 0.05, 'min_copper_edge_clearance': 0.1}
-                cls = {'name': 'Default', 'clearance': r['clearance'], 'track_width': r['track'], 'via_diameter': r['via'], 'via_drill': r['drill']}
                 for b in (before, after):
-                    with open(b[:-3] + 'pro', 'w') as fh:
-                        json.dump({'board': {'design_settings': {'rules': rules}}, 'net_settings': {'classes': [cls]}}, fh)
+                    project(b, r)
                 open(after, 'w').write(edge_connector(r, [l('A', 3, r['y'], 37, w), l('B', 3, y2, 37, w)]))
                 ch8 = Ch(td, cur=after)
                 a8 = dict(a, pair_nets=['A', 'B'], pair_gap=r['clearance'], board_rules=True,
@@ -245,12 +311,26 @@ def main():
                     rip, _ = AP.pair_step_followups(ch8, a8, before, after, both, set())
                 expect((ch8.cur == after) == stays and rip == ([] if stays else ['/A', '/B'])
                        and ('shut in S' in ch8.said[-1][2]) != stays, f"{kind} rules, {what} ({ch8.said[-1][2][:150]})")
+        # 9. The same board through the whole chain (four at a time, half a minute each).
+        runs = []
+        for kind, off, k, taken, what in CHAINS:
+            work = tempfile.mkdtemp(dir=td)
+            runs.append((f'{kind} rules, {what}', taken, work, subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), '--chain', kind, str(off), str(k), work], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                encoding='utf-8', errors='replace')))
+        for what, taken, work, p in runs:
+            text = p.communicate()[0]
+            got = [json.loads(t[7:]) for t in text.splitlines() if t.startswith('CHAIN: ')]
+            expect(got == [[0, taken]], f"{what} ([nets open, pair taken up] {got or text[-600:]})")
+            bad = kicad_drc(os.path.join(work, 'routed.kicad_pcb')) if got else []
+            no_kicad = no_kicad or bad is None
+            expect(not bad, f"...and kicad-cli's DRC finds nothing ({bad})")
     if FAILS:
         print(f"FAIL: {len(FAILS)} check(s)")
         return 1
-    print("PASS: autoroute takes up the copper the pair step laid for a pair it could not couple")
-    return 0
+    print("PASS: autoroute takes up the copper the pair step laid for a pair it could not couple" + (" (no kicad-cli: its DRC not run)" if no_kicad else ""))
+    return 77 if no_kicad else 0
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    raise SystemExit(chain(sys.argv[2], float(sys.argv[3]), int(sys.argv[4]), sys.argv[5]) if sys.argv[1:2] == ['--chain'] else main())
