@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Discussion #2302: the under-pad fan-out drops both vias of a pair on one side
-of its pad row.
+"""The under-pad fan-out drops both vias of a pair on one side of its pad row.
 
 A row whose vias are wider than the pitch lets them alternate, one pad outward,
 the next inward. For the two pads of a pair that put the row itself between the
@@ -61,7 +60,7 @@ def board(path, q, wall=False):
                        f'(layer "B.Cu") (net {ids["WALL"]}) (uuid "00000000-0000-0000-0000-00000000000{k}"))\n')
     half = n * q['pitch'] + 3
     with open(path, 'w', encoding='utf-8', newline='\n') as f:
-        f.write('(kicad_pcb (version 20241229) (generator "test_2302") (general (thickness 1.6))\n'
+        f.write('(kicad_pcb (version 20241229) (generator "test_pair_vias") (general (thickness 1.6))\n'
                 '(layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal)'
                 ' (1 "F.Mask" user) (13 "F.Paste" user) (25 "Edge.Cuts" user) (35 "F.Fab" user))\n(net 0 "")\n'
                 + ''.join(f'(net {v} "{k}")\n' for k, v in ids.items()) + parts + copper
@@ -113,7 +112,7 @@ def kicad_drc(path, ours):
 
 def main():
     errs, no_kicad = [], False
-    with tempfile.TemporaryDirectory(prefix='t_2302_') as d:
+    with tempfile.TemporaryDirectory(prefix='t_pair_vias_') as d:
         for rules, q in (('plain', PLAIN), ('hostile', HOSTILE)):
             for case in ('open', 'walled', 'roomy'):
                 path, what = os.path.join(d, f'{rules}_{case}.kicad_pcb'), f'{rules} rules, {case}'
