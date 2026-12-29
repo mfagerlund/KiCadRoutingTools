@@ -828,6 +828,7 @@ KiCadRoutingTools/
 │   ├── run_plan.py               # Run a GUI routing plan headless, through the real plugin dialog
 │   ├── autoroute.py              # Build a routing chain from the board itself and run it, no agent
 │   ├── supply_blocks.py          # Last steps: an area of an inner layer for each supply that lies in tracks
+│   ├── make_way.py               # Last steps: a net still open joined over others' ground, those laid again round it
 │   ├── pull_straight.py          # Last steps: the stairs pulled out of the tracks, each end in the middle
 │   ├── match_lengths.py          # Last steps: the nets of a DDR memory, a fast pair or a length rule matched
 │   ├── switch_patches.py         # Last steps: patches of copper at a voltage converter and its coil
@@ -1156,7 +1157,7 @@ for `GridRouteConfig` fields. The tool-specific guides go deeper on their area:
 | `render_power.py` | A board's power components over its rails | [Utilities](docs/utilities.md#power-view-render_powerpy) |
 | `make_plan.py` / `run_plan.py` | Build a GUI routing plan from a recorded chain / run one headless | [Plans from the CLI](docs/claude-skills.md#plans-from-the-command-line) |
 | `autoroute.py` | Route a board end to end with no agent: a plane, fanout, decap, diff-pair and route chain built from the board itself; `--finish`: its last steps on a board routed another way | [Utilities](docs/utilities.md#deterministic-plan-router-autoroutepy) |
-| `supply_blocks.py`, `pull_straight.py`, `match_lengths.py`, `switch_patches.py`, `route.py --rails-only`, `pour_last.py` | Those last steps one by one | [Utilities](docs/utilities.md#its-last-steps-by-themselves), [Power and Ground](docs/power-nets.md#power-and-ground-on-a-whole-board), [Matched Lengths](docs/matched-lengths.md) |
+| `supply_blocks.py`, `make_way.py`, `pull_straight.py`, `match_lengths.py`, `switch_patches.py`, `route.py --rails-only`, `pour_last.py` | Those last steps one by one | [Utilities](docs/utilities.md#its-last-steps-by-themselves), [Power and Ground](docs/power-nets.md#power-and-ground-on-a-whole-board), [Matched Lengths](docs/matched-lengths.md) |
 
 ```bash
 # Full option list for any tool

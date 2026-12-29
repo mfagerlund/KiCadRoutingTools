@@ -253,6 +253,7 @@ TOOLS = {
     'supply_blocks': os.path.join(HERE, 'supply_blocks.py'),
     'switch_patches': os.path.join(HERE, 'switch_patches.py'),
     'pour_last': os.path.join(HERE, 'pour_last.py'),
+    'make_way': os.path.join(HERE, 'make_way.py'),
     'pull_straight': os.path.join(HERE, 'pull_straight.py'),
     'match_lengths': os.path.join(HERE, 'match_lengths.py'),
 }
@@ -1163,6 +1164,25 @@ def _finish_clearance(a):
     the board keeps its own rules (pull_straight.CLEARANCE_HELP). Else none: the project's, which may say no more than one narrowed net
     has left of it."""
     return ['--clearance', str(a['clearance'])] if a.get('board_rules') else []
+
+
+def make_way(ch, a, board, grade):
+    """THE NETS STILL OPEN JOINED OVER OTHERS' GROUND (make_way.py) on BOARD, the board to ship: the tracks in the way of each are moved and laid
+    again round it. Nothing runs where no net is open. (the board to ship, its grade): with fewer nets open and no more violations, or BOARD"""
+    nets = sorted(set(grade['open_nets'] if grade else ()) - set(_as_drawn(grade).get('nets', ())))
+    if not nets:
+        ch.started.add('make_way')
+        emit('AUTOROUTE_STEP', under(ch, {'tag': 'make_way', 'tool': 'make_way', 'parent': None, 'state': 'skipped', 't': round(time.time(), 3),
+                                          'reason': 'no net is open'}))
+        return board, grade
+    ch.cur = board
+    out, said, _ = ch.run('make_way', ['{IN}', '{OUT}', '--nets', *nets, *_given_args(ch), *_finish_clearance(a), '--track-width', str(a['track']), '--via-size',
+                                       str(a['via']), '--via-drill', str(a['drill']), '--grid-step', str(a['grid'])], 'make_way', hold=True)
+    got = ch.grade(out, before=grade) if out and said and said['joined'] else None
+    kept = bool(got) and got['open'] < grade['open'] and got['drc'] <= grade['drc']
+    ch.end_step(result=(f"{', '.join(said['joined']) or 'none'} joined of {len(nets)}" if said else 'the step failed')
+                       + (f"; {got['open']} open, {got['drc']} DRC" if got else '') + (': kept' if kept else ': not kept'), grade=got, kept=kept)
+    return (out, got) if kept else (board, grade)
 
 
 def pull_straight(ch, a, board, grade):
@@ -2757,6 +2777,8 @@ def plan_steps(a, finish=False, effort_factor=2.0, keep_placement=False, by_itse
             'nothing else is touched, and the board ships only where it grades no worse; one of them that is open still is asked for '
             'once more, with the signal in its way moved; with a net still open then the best board '
             'of another start goes through both steps too, where fewer of its open nets are none of theirs', optional=True)
+    row('make_way', 'make_way', 'join the nets still open over ground that other nets hold, and lay those again round them',
+        'only while a net is open; a net joined so is kept where KiCad finds it joined and no other net cut', optional=True)
     row('straight', 'pull_straight', 'take the stairs out of the tracks, and end each in the middle of its pad or via',
         'each lane was laid in the room there was and stepped where its neighbour stepped; now that every net is laid, a '
         'straight run and a diagonal take the place of the steps wherever they are clear')
@@ -4877,7 +4899,7 @@ def whole_chain(args, a, plan, src, out, work, row=None, stands=None, buses=None
     # Every planned step that never started, with why.
     for p in plan['steps']:
         # (the last steps come below, on the board to ship; what became of the second chain, WithTheBuses says)
-        if p['tag'] not in ch.started and p['tag'] != WITH_BUS and not (p['tag'] in ('supplies', 'route_supplies', 'straight', 'lengths', 'switch_nodes',
+        if p['tag'] not in ch.started and p['tag'] != WITH_BUS and not (p['tag'] in ('supplies', 'route_supplies', 'make_way', 'straight', 'lengths', 'switch_nodes',
                                                                                     'rails', 'ground', 'kicad_links')
                                                                        and final and not ch.over):
             emit('AUTOROUTE_STEP', under(ch, {'tag': p['tag'], 'tool': p['tool'], 'parent': None,
@@ -4889,7 +4911,7 @@ def whole_chain(args, a, plan, src, out, work, row=None, stands=None, buses=None
         return r
     ch.ships_from = final
     # (before the plan and the summary are written: they name the board that ships)
-    for last, called_for in ((ship_by_supplies, len(a['layers']) > 2), (pull_straight, True), (match_lengths, a.get('lengths') or a.get('equal_pairs')),
+    for last, called_for in ((ship_by_supplies, len(a['layers']) > 2), (make_way, True), (pull_straight, True), (match_lengths, a.get('lengths') or a.get('equal_pairs')),
                              (finish_with_patches, a['power_nets'] or a['switch_nodes']), (pour_ground, a.get('grounds'))):
         if final and called_for:
             final, grade = last(ch, a, final, grade)

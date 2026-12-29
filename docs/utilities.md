@@ -75,7 +75,7 @@ Documented elsewhere: the routing CLIs `route.py` / `route_diff.py` /
 `check_floorplan.py` in [Floorplan Intent](floorplan-intent.md); `make_plan.py` /
 `run_plan.py` in [Claude Skills](claude-skills.md); `analyze_power_paths.py`, the
 analysis behind `/analyze-power-nets`, in [Power Nets](power-nets.md); the
-last steps of a whole-board route (`supply_blocks.py`, `pull_straight.py`,
+last steps of a whole-board route (`supply_blocks.py`, `make_way.py`, `pull_straight.py`,
 `match_lengths.py`, `switch_patches.py`, `pour_last.py`) and `board_frame.py` under
 [the autorouter](#its-last-steps-by-themselves) below;
 the placer's internals in [the placement README](../py_placer/placement/README.md);
@@ -3536,6 +3536,16 @@ to make, and runs each step as its own process in `<output>.autoroute/`:
    best board of the other sizes goes through this step too, when fewer of its open
    nets are ones the step cannot join, and the board with fewer nets open ships
    (`autoroute.ship_by_supplies`).
+7b. **The nets still open, over ground others hold** (`autoroute.make_way`, `make_way.py`):
+   only while a net is open. Each is asked for the cheapest way over ground that other
+   nets' tracks and vias hold; what it takes there is taken up, and those nets are laid
+   again round it, a net that is then in their way with them. It is the repair that joins
+   the cut-off pieces of a pour (`pour_cut_exchange.py`), asked for every net. A net
+   joined so is kept only where KiCad finds fewer of its links missing and none more of
+   any other net, else every track is back where it was. Stays: the copper of the board
+   given (`--given`), what is locked, pairs, matched nets and nets of a declared
+   impedance. The board is kept with fewer nets open and no violation more. A net that has
+   no such way costs some seconds for each place asked, minutes on a board that is too full.
 8. **The last look at the tracks: the stairs taken out, each end in the middle**
    (`autoroute.pull_straight`, `pull_straight.py`): a lane
    that goes along and aside is drawn in small steps wherever others lie beside
@@ -3840,6 +3850,7 @@ number above.
 |------|---------|---------|
 | 2b. shift the board | `py_router/board_frame.py IN OUT --shift DX DY` | `--shift` (required): mm, at most six decimals. Everything on the board moves together; the opposite shift gives the board back to the digit |
 | 7. areas for supplies in tracks | `py_router/supply_blocks.py IN OUT [--track MM] [--leave NET ...]` | `--track` (default 0.3): the width of the tracks that could join a small supply on its own face, which then gets no area. `--leave`: supplies that stay in their tracks |
+| 7b. the open nets, over ground others hold | `py_router/make_way.py IN OUT --nets NET ... --track-width MM --via-size MM --via-drill MM --grid-step MM [--given BOARD] [--clearance MM]` | `--nets`: the open nets, by their exact names. The four sizes: those the board was routed with. `--given`: a track or via this board has too stays. `--clearance`: as in 8. Needs KiCad |
 | 8. the last look at the tracks | `py_router/pull_straight.py IN OUT [--given BOARD] [--clearance MM]` | `--given`: a track this board has too stays as it is drawn, and a lock it has not is taken for the run's own. Without it every track may be straightened and led to the middle of its pad or via, but a locked one. `--clearance`: the Default net class's, on a board that keeps [its own rules](configuration.md#the-boards-own-rules---escalation-board), whose distance from holes the tracks then keep too; without it the project's, which a step before that narrowed one net has written down |
 | 9. the lengths matched | `py_router/match_lengths.py IN OUT [--given BOARD] [--tolerance PS] [--clearance MM]` | [Matched Lengths](matched-lengths.md#ways-to-run-it) |
 | 10. patches at converters | `py_router/switch_patches.py IN OUT [--at-least MM] [--via-size MM --via-drill MM] [--clearance MM]` | `--at-least` (default 0.3): lay a patch only where it is this wide at its neck. `--via-size` with `--via-drill`: vias from the patch behind a coil into its net's pours on other layers (needs KiCad; without them, none). `--clearance`: as in 8. |

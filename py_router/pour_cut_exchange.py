@@ -366,11 +366,11 @@ def _pads_key(cluster):
 
 
 def repair_cut_pieces(board_file, links, movable, config, project_from=None, net_clearances_by_name=None,
-                      net_widths_by_name=None, net_ids_by_name=None, log=print) -> dict:
+                      net_widths_by_name=None, net_ids_by_name=None, log=print, every_net=False) -> dict:
     """The module's transaction for each poured net among `links` (the oracle's remaining links, [(net name, end,
     end), ...]) -> {'repaired': [net names joined], 'whole': [those with no link left], 'tried': necks tried, 'time': s,
     'new_segments', 'new_vias', 'removed_segments', 'removed_vias'}. `movable` is movable_copper's map, `config` the
-    oracle's (never mutated)."""
+    oracle's (never mutated). `every_net`: a net without a pour is joined as well, its pads being its pieces."""
     from design_rules import install_hole_spacing
     from kicad_exact_fill import refill_islands_ex
     from kicad_oracle import oracle_custom_rules, rekey_by_name
@@ -445,7 +445,7 @@ def repair_cut_pieces(board_file, links, movable, config, project_from=None, net
     try:
         pcb = _quiet(parse_kicad_pcb, board_file)
         poured = {pcb.nets[z.net_id].name for z in pour_zones(pcb.zones or ()) if z.net_id in pcb.nets}
-        names = [n for n in names if n in poured]
+        names = [n for n in names if every_net or n in poured]
         before = _links(board_file, src) if names else None
         if before is None:
             return out

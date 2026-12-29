@@ -195,6 +195,11 @@ REFUSED_TOOLS = {
         'lays a patch on each switch node of the finished board, one of '
         'autoroute\'s last steps; the plan\'s `finish` step (autoroute.py --finish) '
         'runs it. By itself: run it on the CLI over the board the plan leaves'),
+    'make_way.py': (
+        'joins the nets the finished board has left open over ground that other '
+        'nets\' tracks hold (autoroute\'s step before the tracks are pulled straight); '
+        'the plan\'s `finish` step (autoroute.py --finish) runs it. By itself: run it on '
+        'the CLI over the board the plan leaves, with --given the board the plan started from'),
     'pull_straight.py': (
         'takes the stairs out of the signal tracks of the finished board '
         '(autoroute\'s step before the power tracks are drawn wide); the plan\'s '
