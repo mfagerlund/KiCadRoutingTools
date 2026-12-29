@@ -48,6 +48,8 @@ DEEP_MM = 0.2              # a neck begins and ends on copper, or on fill this f
                            # fill may go with the routes laid again
 PIECES = 4                 # pieces of a net tried
 DEARER = 4                 # a route a neck crossed in vain costs the next so many times more
+TRIES = 12                 # `every_net`: necks tried for one piece, those asked for in turn among them,
+ALL_TRIES = 72             # ...and for all nets together
 
 
 def _seg_key(s):
@@ -286,9 +288,10 @@ def _take_over(out, gone, new):
 class _Search:
     """THE NECK OF ONE PIECE of the net `pid`, looked for on the parsed board `pcb` (which every way out leaves as it was)"""
 
-    def __init__(self, pcb, pid, cfg, thin, ncl, may, verdict, out):
+    def __init__(self, pcb, pid, cfg, thin, ncl, may, verdict, out, last=math.inf):
         self.pcb, self.pid, self.cfg, self.thin, self.ncl, self.may = pcb, pid, cfg, thin, ncl, may
         self.verdict, self.out, self.necks_asked = verdict, out, 0
+        self.last = last                            # (how many tries `out` may count when it gives up)
         self.first = list(pcb.segments), list(pcb.vias)
         self.was = {id(o) for o in self.first[0] + self.first[1]}
 
@@ -329,6 +332,8 @@ class _Search:
                 way, nets = necks[k]
                 if nets is None:
                     continue
+                if self.out['tried'] >= self.last:
+                    return None
                 self.out['tried'] += 1
                 found = [*rungs, way[3]]
                 left = self.lay(segs, vias, way, nets, box_mm, found)
@@ -464,8 +469,8 @@ def repair_cut_pieces(board_file, links, movable, config, project_from=None, net
             content = f.read()
         cfg = _install(pcb)
         for name in [n for n in names if before[n]]:
-            given_up = set()
-            while before[name] and len(given_up) < PIECES:
+            given_up, most = set(), ALL_TRIES if every_net else math.inf
+            while before[name] and len(given_up) < PIECES and out['tried'] < most:
                 isl, st = _quiet(refill_islands_ex, board_file, project_from=src)
                 if not getattr(st, 'ok', False) or isl is None:
                     log(f"  Cut-piece repair: no exact fill ({getattr(st, 'why', st)}) -- not tried")
@@ -510,7 +515,8 @@ def repair_cut_pieces(board_file, links, movable, config, project_from=None, net
                     return None, (_clusters(pcb, pid, fill), fill)
                 at = f"{piece['pads'][0].component_ref}.{piece['pads'][0].pad_number}"
                 doing(f"a neck for {name}'s piece at {at}")
-                search = _Search(pcb, pid, cfg, thin, ncl, may, verdict, out)
+                search = _Search(pcb, pid, cfg, thin, ncl, may, verdict, out,
+                                 min(most, out['tried'] + TRIES) if every_net else math.inf)
                 got = search.join(piece, pieces, islands, DEEPER)
                 if got is None:
                     log(f"  Cut-piece repair: {name}'s piece at {at} has no neck round which every route comes back "

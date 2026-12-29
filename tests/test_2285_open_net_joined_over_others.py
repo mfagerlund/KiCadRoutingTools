@@ -12,7 +12,7 @@ middle stands in a pocket between the routes A and B. No way leads out of it but
   2. the command does the same, on the board as KiCad reads it from the disk, and says what it joined.
   3. a route that the board given has too stays as it is drawn: with A in it, A's copper is as it was. With both in it
      nothing moves: the file is the one that went in.
-  4. where the routes have no way back, all copper stands where it was.
+  4. where the routes have no way back, all copper stands where it was; the tries for one piece and for all nets have an end.
   5. under rules of the board that are wider than the router's own (copper 0.3 mm from copper, holes 0.45 mm from copper and
      0.6 mm apart), on two layers, KiCad finds the net joined and no violation.
   6. autoroute.make_way: the board ships with fewer nets open and no violation more, else the one before; with no net open
@@ -185,6 +185,16 @@ def main():
             out, log = T.run(shut, ('B',))                  # (on the one layer: A stays, GND's pads fill the rest)
         check('4. where no route has a way back the board is the one that went in', not out['repaired'] and out['tried'] >= 1
               and open(shut, 'rb').read() == before and not out['new_segments'], f"tried {out['tried']}; {log[-1:]}")
+        import pour_cut_exchange as X
+        for limit in ('TRIES', 'ALL_TRIES'):
+            real = getattr(X, limit)
+            setattr(X, limit, 1)
+            try:
+                with every_net():
+                    cut, log = T.run(shut, ('B',))
+            finally:
+                setattr(X, limit, real)
+            check(f'4. {limit} ends the search', cut['tried'] == 1 < out['tried'], f"{cut['tried']} of {out['tried']}; {log[-1:]}")
 
         rules = ('(version 1)\n(rule "hole to copper"\n  (constraint hole_clearance (min 0.45mm))\n  (condition "A.NetName != B.NetName"))\n'
                  '(rule "hole to hole"\n  (constraint hole_to_hole (min 0.6mm)))\n')
