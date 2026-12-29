@@ -18,18 +18,24 @@ continued by a track and a via, the third net untouched):
 6. a pair the step laid COUPLED, of which only pads beyond the trunk are still open (route_diff lists its nets among
    those left single-ended too, their reason 'peeled-terminals'), keeps its copper and is not on the route step's
    rip list, beside a pair the step could not couple, whose copper is taken up; a pair too short to couple has the
-   fallback's copper alone and is taken up; a summary that gives no reasons takes up every net it lists.
+   fallback's copper alone and is taken up; a summary that gives no reasons takes up every net it lists;
+7. a pair the step could not couple, whose fallback copper runs side by side for more than half of the two members'
+   length together, keeps it too, at the pair gap of plain and of hostile rules; one further apart, or with a short
+   leg beside a long lone one, is taken up, and so is a pair with one member laid;
+8. ...but not where it would shut a net in: side by side along the inner ends of an edge connector's fingers, which can neither be passed
+   between nor drilled, it is taken up, and the net is named; a hand's breadth further in it is kept. By plain and by hostile rules.
 
     python3 tests/test_autoroute_take_up_laid.py
 """
 import contextlib
 import io
+import json
 import os
 import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, 'py_router'))
+sys.path[:0] = [os.path.join(ROOT, 'py_router'), os.path.join(ROOT, 'rust_router')]
 import autoroute as AP                                        # noqa: E402
 from kicad_parser import parse_kicad_pcb                      # noqa: E402
 
@@ -65,6 +71,24 @@ def board(items):
             + ''.join(items) + ')\n')
 
 
+def edge_connector(r, items):
+    """a row of seven fingers at the board's edge, their gaps too narrow for a track and they for a via, each net (S1..S7) with a pad inside the
+    board; A and B with a pad on either side"""
+    w, pitch = r['finger'], r['finger'] + r['clearance'] * 1.2
+    nets = ['A', 'B'] + [f'S{i}' for i in range(1, 8)]
+    row = [(f'S{i}', 20 + (i - 4) * pitch, 27, w, 4) for i in range(1, 8)]
+    pads = row + [(f'S{i}', 8 + 3 * i, 5, 1, 1) for i in range(1, 8)]
+    pads += [(n, x, y, 0.4, 0.4) for n, y in (('A', r['y']), ('B', r['y'] - r['track'] - r['clearance'])) for x in (3, 37)]
+    return ('(kicad_pcb\n\t(version 20241229)\n\t(generator "test")\n'
+            '\t(layers\n\t\t(0 "F.Cu" signal)\n\t\t(2 "B.Cu" signal)\n\t\t(25 "Edge.Cuts" user)\n\t)\n\t(net 0 "")\n'
+            + ''.join(f'\t(net {i} "{n}")\n' for i, n in enumerate(nets, 1))
+            + '\t(gr_rect\n\t\t(start 0 0)\n\t\t(end 40 29.3)\n\t\t(stroke\n\t\t\t(width 0.1)\n\t\t)\n\t\t(layer "Edge.Cuts")\n\t)\n'
+            '\t(footprint "t:j"\n\t\t(layer "F.Cu")\n\t\t(at 0 0)\n'
+            '\t\t(property "Reference" "J1"\n\t\t\t(at 0 0)\n\t\t\t(layer "F.SilkS")\n\t\t)\n'
+            + ''.join(f'\t\t(pad "{k}" smd rect (at {x:.4f} {y:.4f}) (size {a:.4f} {b}) (layers "F.Cu") (net "{n}"))\n'
+                      for k, (n, x, y, a, b) in enumerate(pads, 1)) + '\t)\n' + ''.join(items) + ')\n')
+
+
 class Ch:
     def __init__(self, work, drc=None, cur=None):
         self.work, self.n, self.said = work, 3, []
@@ -82,6 +106,10 @@ class Ch:
 
     def decide(self, tag, kept, why, **kw):
         self.said.append((tag, kept, why, kw))
+
+    def shut_by_pairs(self, board, before, pairs, gone, sizes):
+        import ways_on
+        return ways_on.shut_by_pairs(board, before, pairs, gone, **sizes)
 
 
 def main():
@@ -118,7 +146,8 @@ def main():
         expect(same == after and not ch2.said, "a step that laid the named nets nothing: its own board, no decision")
         # 5. A and B are the members the pair step could not couple; C is a coupled pair net. On the step's own board
         # A's laid track violates C; the take-up removes it.
-        a = {'globs': {'A': '/A', 'B': '/B', 'C': '/C'}, 'pair_nets': ['A', 'B', 'C']}
+        a = {'globs': {'A': '/A', 'B': '/B', 'C': '/C'}, 'pair_nets': ['A', 'B', 'C'], 'track': 0.15, 'clearance': 0.15, 'via': 0.45, 'drill': 0.2,
+             'grid': 0.1}
         summ = {'single_ended_followup_nets': ['A', 'B']}
         for taken_drc, want, what in (
                 ((), [], "a violation only the taken-up copper made: nothing laid again first"),
@@ -155,6 +184,47 @@ def main():
                    and rip == [a['globs'][n] for n in ('A', 'B') if n not in stays] and reroute == []
                    and (ch6.cur == after) == (stays == {'A', 'B'}),
                    f"{what} (kept {sorted(kept)}, rip {rip})")
+        # 7. The same two nets, their fallback copper beside each other or not, by the board's own pair gap.
+        def l(net, x1, y, x2, w):
+            return seg(x1, y, x2, y, net, f'{net.lower()}1').replace('(width 0.15)', f'(width {w})')
+        for rules, w, gap in (('plain', 0.15, 0.15), ('hostile', 0.5, 0.45)):
+            step = w + gap
+            for copper, stays, what in (
+                    ([l('A', 6, 15, 26, w), l('B', 6, 15 + step, 26, w)], True, "side by side all the way: kept"),
+                    ([l('A', 6, 15, 26, w), l('B', 6, 15 + step + 2 * gap, 26, w)], False, "three gaps apart: taken up"),
+                    ([l('A', 6, 15, 36, w), l('B', 6, 15 + step, 12, w)], False,
+                     "a short leg beside a long one: taken up"),
+                    ([l('A', 6, 15, 26, w)], False, "one member laid: taken up")):
+                open(before, 'w').write(board([]))
+                open(after, 'w').write(board(copper))
+                ch7 = Ch(td, cur=after)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rip, _ = AP.pair_step_followups(ch7, dict(a, pair_nets=['A', 'B'], clearance=gap), before, after,
+                                                    both, set())
+                expect((ch7.cur == after) == stays and rip == ([] if stays else ['/A', '/B'])
+                       and ('side by side' in ch7.said[-1][2]) == stays, f"{rules} rules, {what} (rip {rip})")
+        # 8. An edge connector: its fingers end at y = 25, and the pair runs past them just clear of them, or far enough in.
+        for kind, r in (('plain', dict(track=0.15, clearance=0.15, via=0.5, drill=0.3, finger=0.4, grid=0.05)),
+                         ('hostile', dict(track=0.5, clearance=0.45, via=1.2, drill=0.6, finger=1.0, grid=0.1))):
+            for off, stays, what in ((r['clearance'] + r['track'] / 2 + 0.03, False, "along the fingers' inner ends: taken up"),
+                                     (8.0, True, "further in, room for a via before it: kept")):
+                r['y'] = 25 - off
+                w, y2 = r['track'], r['y'] - r['track'] - r['clearance']
+                open(before, 'w').write(edge_connector(r, []))
+                rules = {'min_clearance': r['clearance'], 'min_track_width': r['track'], 'min_via_diameter': r['via'], 'min_through_hole_diameter': r['drill'],
+                         'min_via_annular_width': 0.05, 'min_copper_edge_clearance': 0.1}
+                cls = {'name': 'Default', 'clearance': r['clearance'], 'track_width': r['track'], 'via_diameter': r['via'], 'via_drill': r['drill']}
+                for b in (before, after):
+                    with open(b[:-3] + 'pro', 'w') as fh:
+                        json.dump({'board': {'design_settings': {'rules': rules}}, 'net_settings': {'classes': [cls]}}, fh)
+                open(after, 'w').write(edge_connector(r, [l('A', 3, r['y'], 37, w), l('B', 3, y2, 37, w)]))
+                ch8 = Ch(td, cur=after)
+                a8 = dict(a, pair_nets=['A', 'B'], pair_gap=r['clearance'], board_rules=True,
+                          **{k: r[k] for k in ('track', 'clearance', 'via', 'drill', 'grid')})
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rip, _ = AP.pair_step_followups(ch8, a8, before, after, both, set())
+                expect((ch8.cur == after) == stays and rip == ([] if stays else ['/A', '/B'])
+                       and ('shut in S' in ch8.said[-1][2]) != stays, f"{kind} rules, {what} ({ch8.said[-1][2][:150]})")
     if FAILS:
         print(f"FAIL: {len(FAILS)} check(s)")
         return 1

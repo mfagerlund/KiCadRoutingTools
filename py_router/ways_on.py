@@ -863,6 +863,43 @@ def no_way(board, nets, **sizes):
     return out
 
 
+def _half_sides(pad):
+    """half the length and half the width of a pad, as vectors on the board"""
+    turn = np.radians(getattr(pad, 'rect_rotation', 0) or 0)
+    return (pad.size_x / 2 * np.cos(turn), pad.size_x / 2 * np.sin(turn)), (-pad.size_y / 2 * np.sin(turn), pad.size_y / 2 * np.cos(turn))
+
+
+def shut_by_pairs(board, before, pairs, gone, **sizes):
+    """{'P N': [the nets, in words, that pair would shut in]}: OF PAIRS [(P, N)] BY NAME WHOSE COPPER ON A BOARD FILE IS TO STAY. That copper, what the board BEFORE does not
+    have (by uuid), counts as copper no pass moves: two such tracks side by side, ripped one at a time, free nothing. One is asked after another, beside those that may stay.
+    GONE: the nets whose own such copper is taken up, and that are open again"""
+    from kicad_parser import parse_kicad_pcb
+    first, out = parse_kicad_pcb(before), {}
+    had = {o.uuid for o in [*first.segments, *first.vias] if o.uuid}
+    with _of_file(board, {*gone, *(n for pair in pairs for n in pair)}, **sizes) as (pcb, config):
+        ids = {n.name: i for i, n in pcb.nets.items()}
+        def laid(names):
+            its = {ids[n] for n in names if n in ids}
+            return [[o for o in lst if o.net_id in its and o.uuid not in had] for lst in (pcb.segments, pcb.vias)]
+        its = [(pair, *laid(pair)) for pair in pairs]
+        off = {id(o) for lst in [*laid(gone), *(q for _pair, *two in its for q in two)] for o in lst}
+        pcb.segments, pcb.vias = [o for o in pcb.segments if id(o) not in off], [o for o in pcb.vias if id(o) not in off]
+        ways, stay = WaysOn(pcb, config), ([], [])
+        theirs = {ids[n] for pair in pairs for n in pair if n in ids}
+        # (a finger of an edge connector is long: what runs past its inner end is near that end, and far from its middle)
+        ends = [(p.global_x + k * u, p.global_y + k * v, n) for n in ways.nets if n not in theirs for p in pcb.pads_by_net[n] for u, v in _half_sides(p) if np.hypot(u, v) > REACH / 2 for k in (-1, 1)]
+        ways.at, ways.net_at = np.concatenate([ways.at, np.array([q[:2] for q in ends], float).reshape(-1, 2)]), np.concatenate([ways.net_at, np.array([q[2] for q in ends], int)])
+        for pair, segs, vias in its:
+            with_it = stay[0] + segs, stay[1] + vias
+            # (past what stays alone: what a later pass can rip is not asked about, half of cut_by's work)
+            shut = sorted({ways.called(n) for n, _way in ways.good.cut(ways.near(*with_it, but=theirs), with_it, ways._entries(*with_it))[0]})
+            if shut:
+                out[' '.join(pair)] = shut
+            else:
+                stay = with_it
+    return out
+
+
 def _pin(piece):
     p = piece.pads[0][0]
     return f'{p.component_ref}.{p.pad_number} at ({p.global_x:.2f}, {p.global_y:.2f})'

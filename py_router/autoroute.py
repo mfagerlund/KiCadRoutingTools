@@ -2369,6 +2369,13 @@ class Chain(ChainEvents):
             mm[pcb.nets[s.net_id].name if s.net_id else ''] += math.dist((s.start_x, s.start_y), (s.end_x, s.end_y))
         return sorted((p for p in pairs if all(why.get(n, 'diff-pair') == 'diff-pair' and n not in ohms and n not in drawn for n in p)), key=lambda p: sum(mm[n] for n in p))
 
+    def shut_by_pairs(self, board, before, pairs, gone, sizes):
+        """{'P N': [nets]}: those of PAIRS whose copper of the step from BEFORE to BOARD, kept, would shut a net in for good, with that of the nets
+        GONE taken up (ways_on.shut_by_pairs); every pair, where the question fails"""
+        self.say('Which pairs laid side by side shut a net in...')
+        got = self._ways('shut_by_pairs', board, [before, [list(p) for p in pairs], list(gone)], sizes)
+        return {' '.join(p): ['(not known)'] for p in pairs} if got is None else got
+
     def _ways(self, what, board, args, sizes):
         """the answer of that question of ways_on about BOARD, asked in a child (_WAY_PROBE); None where it fails, which is said"""
         r = subprocess.run([sys.executable, '-X', 'utf8', '-c', _WAY_PROBE, HERE, what, board, json.dumps(args), json.dumps(sizes)],
@@ -3331,6 +3338,30 @@ def refan_served_pairs(ch, a, h, ref, pitch, L, costs, rungs):
     return None
 
 
+def side_by_side_fallback(board, pairs, gap):
+    """Those of PAIRS [(P, N)] whose copper on BOARD runs side by side for
+    more than half of the two members' length together, at up to
+    COUPLED_GAP_FACTOR times the pair gap GAP. A member with no copper is no
+    pair. The length is both members', so a short leg beside a long lone one
+    does not pass for a pair."""
+    from diff_pair_custody import COUPLED_GAP_FACTOR
+    from kicad_parser import parse_kicad_pcb
+    from net_queries import diff_pair_coupling
+    if not pairs or not gap:
+        return []
+    pcb = parse_kicad_pcb(board)
+    ids = {n.name: i for i, n in pcb.nets.items()}
+    kept = []
+    for p, n in pairs:
+        if p not in ids or n not in ids:
+            continue
+        c = diff_pair_coupling(pcb, ids[p], ids[n], gap_max=COUPLED_GAP_FACTOR * gap)
+        both = c['length_p_mm'] + c['length_n_mm']
+        if min(c['length_p_mm'], c['length_n_mm']) > 0 and 2 * c['coupled_mm'] > 0.5 * both:
+            kept.append((p, n))
+    return kept
+
+
 def pair_step_followups(ch, a, pair_in, out, s, before, pairs=None):
     """What the chain does after the pair step OUT (from PAIR_IN; S its
     summary, BEFORE the DRC nets of its input): returns (rip, reroute), the
@@ -3353,13 +3384,24 @@ def pair_step_followups(ch, a, pair_in, out, s, before, pairs=None):
     single-ended (reroute) -- graded on the board AFTER the take-up, so a
     member whose violating copper was taken up is not laid alone first after
     all, and a coupled pair whose only violation was against that copper keeps
-    its route. PAIRS: the pair nets the step was given (all of a['pair_nets']
-    when None); a pair the bus step handed on routed is none of them, and is
+    its route. Fallback copper of a pair that runs side by side all the same
+    (side_by_side_fallback) is kept as a coupled pair's is: taken up, its two
+    members were routed one at a time and came back apart. Not where, left
+    there, it shuts another net in for good (ways_on.shut_by_pairs), as a
+    track along the inner ends of an edge connector's fingers does.
+    PAIRS: the pair nets the step was given (all of a['pair_nets'] when
+    None); a pair the bus step handed on routed is none of them, and is
     never laid again single-ended."""
     from diff_pair_custody import laid_coupled_followups
     pairs = list(a['pair_nets']) if pairs is None else list(pairs)
     coupled = laid_coupled_followups(s)
     left = [n for n in (s or {}).get('single_ended_followup_nets') or [] if n not in coupled]
+    beside = side_by_side_fallback(
+        out, [p for p in zip(pairs[::2], pairs[1::2]) if {*p} <= {*left}],
+        a.get('pair_gap') or max(0.1, a.get('clearance') or 0))
+    shut = beside and ch.shut_by_pairs(out, pair_in, beside, [n for n in left if not any(n in p for p in beside)], finest_sizes(a))
+    beside = {n for p in beside if ' '.join(p) not in shut for n in p}
+    left = [n for n in left if n not in beside]
     rip = [a['globs'][n] for n in left if n in a['globs']]
     if left:
         ch.accept(take_up_laid(ch, pair_in, out, left, 'diffpairs_uncoupled', 'diffpairs'))
@@ -3376,6 +3418,10 @@ def pair_step_followups(ch, a, pair_in, out, s, before, pairs=None):
                   if rip else '',
                   f"{len(coupled)} net(s) of pairs laid coupled keep their copper, "
                   f"pads beyond it left to the route step" if coupled else '',
+                  f"{len(beside)} net(s) of pairs routed one leg at a time, yet "
+                  f"side by side, keep their copper" if beside else '',
+                  *(f"{p.replace(' ', ' and ')} run side by side, but shut in {', '.join(q)}"
+                    for p, q in sorted((shut or {}).items())),
                   f"{len(reroute)} pair net(s) left in a DRC violation, "
                   f"routed again single-ended: {', '.join(reroute)}"
                   if reroute else '') if x) or 'every pair kept as routed',
